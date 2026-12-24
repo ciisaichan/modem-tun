@@ -1,0 +1,142 @@
+//! Real-time 48 kHz in-memory Virtual Wire audio bus with live AWGN SNR simulation.
+//!
+//! Allows full-stack testing, interactive constellation degradation demos, and automated
+//! end-to-end tests without requiring BlackHole or audio hardware permissions.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use cpal::Stream;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::HeapRb;
+
+use crate::audio::coreaudio::start_monitor_only_stream;
+use crate::audio::{allocate_ring_pairs, AudioEndpoints, LiveAudioParams, AUDIO_RING_CAPACITY};
+use crate::config::DuplexMode;
+use crate::dsp::SAMPLE_RATE;
+
+/// Active Virtual Wire simulator session; dropping stops the pacing thread cleanly.
+pub struct VirtualWireSession {
+    pub label: String,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+    _monitor_stream: Option<Stream>,
+}
+
+impl Drop for VirtualWireSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Start a real-time paced 48 kHz Virtual Wire bus.
+///
+/// Set `enable_speaker_monitor` to `false` inside automated unit tests to avoid opening
+/// CoreAudio output streams.
+pub fn start_virtual_wire(
+    duplex: DuplexMode,
+    params: LiveAudioParams,
+    enable_speaker_monitor: bool,
+) -> (VirtualWireSession, AudioEndpoints) {
+    let (endpoints, mut tx0_c, mut tx1_c, mut mon_extra_c, mut rx0_p, mut rx1_p) =
+        allocate_ring_pairs();
+
+    let (mut mon_mix_p, mon_mix_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY * 2).split();
+    let monitor_stream = if enable_speaker_monitor {
+        start_monitor_only_stream(mon_mix_c).map(|(s, _)| s)
+    } else {
+        None
+    };
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let is_fdd = duplex == DuplexMode::FddMono;
+
+    let worker = thread::Builder::new()
+        .name("virtual-wire-audio".to_string())
+        .spawn(move || {
+            let mut rng = StdRng::seed_from_u64(0x1995_04_80);
+            // Process in 5 ms blocks (240 frames at 48 kHz) for smooth low-latency pacing.
+            const BLOCK: usize = 240;
+            let block_dur = Duration::from_micros(5_000);
+            let mut next_tick = Instant::now();
+
+            // Nominal signal RMS of our 0.72-amplitude sine carrier is 0.72 / sqrt(2) ~= 0.509.
+            const NOMINAL_SIG_RMS: f32 = 0.509;
+
+            while !stop_flag.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                if now < next_tick {
+                    thread::sleep(next_tick - now);
+                }
+                next_tick += block_dur;
+                if next_tick + Duration::from_millis(40) < Instant::now() {
+                    next_tick = Instant::now();
+                }
+
+                let snr_db = params.get_snr_db();
+                let sigma = if snr_db >= 50.0 {
+                    0.0
+                } else {
+                    NOMINAL_SIG_RMS / 10.0f32.powf(snr_db / 20.0)
+                };
+                let mon_on = params.get_monitor_enabled();
+                let mon_vol = params.get_monitor_volume();
+
+                for _ in 0..BLOCK {
+                    let s0 = tx0_c.try_pop().unwrap_or(0.0);
+                    let s1 = tx1_c.try_pop().unwrap_or(0.0);
+                    let extra = mon_extra_c.try_pop().unwrap_or(0.0);
+
+                    let (n0, n1) = if sigma > 0.0 {
+                        let u1 = rng.gen::<f32>().clamp(1e-7, 1.0);
+                        let u2 = rng.gen::<f32>();
+                        let r = (-2.0 * u1.ln()).sqrt() * sigma;
+                        let theta = std::f32::consts::TAU * u2;
+                        (r * theta.cos(), r * theta.sin())
+                    } else {
+                        (0.0, 0.0)
+                    };
+
+                    let (out0, out1) = if is_fdd {
+                        let mono = ((s0 + s1) * 0.5 + extra + n0).clamp(-1.0, 1.0);
+                        (mono, mono)
+                    } else {
+                        (
+                            (s0 + extra + n0).clamp(-1.0, 1.0),
+                            (s1 + extra + n1).clamp(-1.0, 1.0),
+                        )
+                    };
+
+                    let _ = rx0_p.try_push(out0);
+                    let _ = rx1_p.try_push(out1);
+
+                    if mon_on {
+                        let ml = ((out0 * 0.72 + out1 * 0.28) * mon_vol).clamp(-0.95, 0.95);
+                        let mr = ((out0 * 0.28 + out1 * 0.72) * mon_vol).clamp(-0.95, 0.95);
+                        let _ = mon_mix_p.try_push(ml);
+                        let _ = mon_mix_p.try_push(mr);
+                    }
+                }
+            }
+        })
+        .expect("Failed to spawn virtual wire thread");
+
+    let label = format!("Virtual Wire Simulator ({} Hz)", SAMPLE_RATE);
+    (
+        VirtualWireSession {
+            label,
+            stop,
+            worker: Some(worker),
+            _monitor_stream: monitor_stream,
+        },
+        endpoints,
+    )
+}

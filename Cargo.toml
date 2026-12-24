@@ -1,0 +1,32 @@
+[package]
+name = "modem-tun"
+version = "0.1.0"
+edition = "2021"
+description = "IP-over-Audio acoustic/virtual dial-up modem demo for macOS (utun + CPFSK + BlackHole + Dear ImGui)"
+
+[dependencies]
+# CLI and logging
+clap = { version = "4.5", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# Audio and concurrency
+cpal = "0.18"
+ringbuf = "0.4"
+crossbeam-channel = "0.5"
+
+# DSP and checksums
+rustfft = "6.2"
+crc32fast = "1.4"
+rand = "0.8"
+
+# Native macOS syscalls (utun)
+libc = "0.2"
+
+# Dear ImGui + native Metal rendering via wgpu
+imgui = { version = "0.12", features = ["tables-api", "docking"] }
+imgui-wgpu = "0.28"
+imgui-winit-support = "0.13"
+wgpu = "29"
+winit = "0.30"
+pollster = "0.4"

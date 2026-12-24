@@ -1,0 +1,1633 @@
+//! Modular Dear ImGui Docking cockpit styled after a retro 585nm Amber Electroluminescent
+//! (EL) flat-panel instrument display.
+//!
+//! Every functional area is an independent dockable window that can be freely moved, resized,
+//! split-tiled, or merged into tab groups inside the main viewport dockspace.
+
+use std::ffi::CString;
+use std::ptr::null;
+use std::time::Instant;
+
+use imgui::{sys, TableColumnFlags, TableFlags, Ui};
+
+use crate::config::{DuplexMode, ModemPreset};
+use crate::dsp::fsk::FskProfile;
+use crate::dsp::SAMPLE_RATE;
+use crate::engine::ModemEngine;
+use crate::telemetry::{ConstellationPoint, LinkState, NodeTelemetry, TelemetrySnapshot};
+
+// ============================================================================
+// 585nm ZnS:Mn Amber Electroluminescent (EL) Phosphor Palette
+// ============================================================================
+const EL_BG_GLASS: [f32; 4] = [0.026, 0.017, 0.004, 1.0];
+const EL_GRID: [f32; 4] = [0.28, 0.18, 0.03, 0.55];
+const EL_AXIS: [f32; 4] = [0.56, 0.37, 0.06, 0.85];
+const EL_BRIGHT: [f32; 4] = [1.00, 0.76, 0.10, 1.0]; // Primary luminous amber-yellow (#FFC21A)
+const EL_HOT: [f32; 4] = [1.00, 0.91, 0.48, 1.0]; // Hot phosphor highlight (#FFE87A)
+const EL_ORANGE: [f32; 4] = [0.96, 0.47, 0.07, 1.0]; // Secondary warm amber-orange (#F57812)
+const EL_MID: [f32; 4] = [0.80, 0.52, 0.05, 1.0]; // Medium phosphor amber
+const EL_MUTED: [f32; 4] = [0.54, 0.36, 0.07, 1.0]; // Dim glass / secondary labels
+const EL_CRIT: [f32; 4] = [1.00, 0.28, 0.08, 1.0]; // Scorching orange-red fault/error
+
+// Dockable window title constants (shared between window creation and DockBuilder).
+const WIN_CONTROL: &str = "Control";
+const WIN_LEDS: &str = "Status LEDs";
+const WIN_OSC: &str = "Oscilloscope";
+const WIN_FFT: &str = "FFT Spectrum";
+const WIN_CONSTELLATION: &str = "Constellation";
+const WIN_NODE_A: &str = "Node A (Caller)";
+const WIN_NODE_B: &str = "Node B (Answerer)";
+const WIN_PACKETS: &str = "Packets";
+const WIN_LOGS: &str = "Event Log";
+const WIN_HELP: &str = "Help";
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConstellationSource {
+    NodeBRx,
+    NodeARx,
+    Both,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LayoutPreset {
+    DefaultInstrument,
+    SignalAnalyzerFocus,
+}
+
+/// Persistent interactive UI state across frames, including window open flags and dock triggers.
+pub struct DashboardState {
+    pub constellation_source: ConstellationSource,
+    pub constellation_color_by_symbol: bool,
+    pub auto_scroll_logs: bool,
+    pub auto_scroll_packets: bool,
+    pub last_error_banner: Option<String>,
+    pub layout_initialized: bool,
+    pub pending_layout_reset: Option<LayoutPreset>,
+    // Sub-window visibility toggles (accessible from the "Windows" menu and close buttons).
+    pub show_control: bool,
+    pub show_leds: bool,
+    pub show_osc: bool,
+    pub show_fft: bool,
+    pub show_constellation: bool,
+    pub show_node_a: bool,
+    pub show_node_b: bool,
+    pub show_packets: bool,
+    pub show_logs: bool,
+    pub show_help: bool,
+    pub copied_hint: Option<(&'static str, Instant)>,
+}
+
+impl Default for DashboardState {
+    fn default() -> Self {
+        Self {
+            constellation_source: ConstellationSource::Both,
+            constellation_color_by_symbol: false,
+            auto_scroll_logs: true,
+            auto_scroll_packets: true,
+            last_error_banner: None,
+            layout_initialized: false,
+            pending_layout_reset: None,
+            show_control: true,
+            show_leds: true,
+            show_osc: true,
+            show_fft: true,
+            show_constellation: true,
+            show_node_a: true,
+            show_node_b: true,
+            show_packets: true,
+            show_logs: true,
+            show_help: false,
+            copied_hint: None,
+        }
+    }
+}
+
+/// Apply an authentic 1980s Amber Electroluminescent (EL) flat-panel pixel theme to Dear ImGui.
+///
+/// Disables line/fill anti-aliasing and all corner rounding so every border, widget, LED,
+/// and plot matches ImGui's crisp bitmap font aesthetic.
+pub fn apply_el_amber_theme(style: &mut imgui::Style) {
+    // Pure pixel-sharp 90-degree corners, zero rounding, and zero anti-aliasing.
+    style.window_rounding = 0.0;
+    style.child_rounding = 0.0;
+    style.popup_rounding = 0.0;
+    style.frame_rounding = 0.0;
+    style.scrollbar_rounding = 0.0;
+    style.grab_rounding = 0.0;
+    style.tab_rounding = 0.0;
+
+    style.window_border_size = 1.0;
+    style.child_border_size = 1.0;
+    style.popup_border_size = 1.0;
+    style.frame_border_size = 1.0;
+    style.tab_border_size = 1.0;
+
+    style.anti_aliased_lines = false;
+    style.anti_aliased_lines_use_tex = false;
+    style.anti_aliased_fill = false;
+
+    style.window_padding = [6.0, 6.0];
+    style.frame_padding = [6.0, 3.0];
+    style.item_spacing = [6.0, 4.0];
+
+    use imgui::StyleColor::*;
+    style[Text] = EL_BRIGHT;
+    style[TextDisabled] = EL_MUTED;
+    style[WindowBg] = [0.036, 0.024, 0.005, 1.0];
+    style[ChildBg] = [0.044, 0.029, 0.006, 1.0];
+    style[PopupBg] = [0.052, 0.035, 0.008, 0.98];
+    style[Border] = [0.46, 0.30, 0.05, 0.85];
+    style[BorderShadow] = [0.0, 0.0, 0.0, 0.0];
+
+    style[FrameBg] = [0.10, 0.066, 0.012, 1.0];
+    style[FrameBgHovered] = [0.18, 0.12, 0.022, 1.0];
+    style[FrameBgActive] = [0.26, 0.17, 0.030, 1.0];
+
+    style[TitleBg] = [0.07, 0.045, 0.009, 1.0];
+    style[TitleBgActive] = [0.16, 0.105, 0.018, 1.0];
+    style[TitleBgCollapsed] = [0.05, 0.032, 0.006, 0.90];
+    style[MenuBarBg] = [0.06, 0.040, 0.008, 1.0];
+
+    style[ScrollbarBg] = [0.03, 0.02, 0.004, 1.0];
+    style[ScrollbarGrab] = [0.36, 0.24, 0.04, 1.0];
+    style[ScrollbarGrabHovered] = [0.58, 0.39, 0.06, 1.0];
+    style[ScrollbarGrabActive] = EL_BRIGHT;
+
+    style[CheckMark] = EL_HOT;
+    style[SliderGrab] = EL_BRIGHT;
+    style[SliderGrabActive] = EL_HOT;
+
+    style[Button] = [0.15, 0.098, 0.018, 1.0];
+    style[ButtonHovered] = [0.27, 0.18, 0.030, 1.0];
+    style[ButtonActive] = [0.40, 0.26, 0.042, 1.0];
+
+    style[Header] = [0.20, 0.13, 0.022, 0.90];
+    style[HeaderHovered] = [0.32, 0.21, 0.036, 0.95];
+    style[HeaderActive] = [0.44, 0.29, 0.048, 1.0];
+
+    style[Separator] = [0.38, 0.25, 0.04, 0.80];
+    style[SeparatorHovered] = EL_BRIGHT;
+    style[SeparatorActive] = EL_HOT;
+
+    style[ResizeGrip] = [0.42, 0.28, 0.04, 0.55];
+    style[ResizeGripHovered] = EL_BRIGHT;
+    style[ResizeGripActive] = EL_HOT;
+
+    style[Tab] = [0.09, 0.06, 0.012, 1.0];
+    style[TabHovered] = [0.26, 0.17, 0.028, 1.0];
+    style[TabActive] = [0.20, 0.135, 0.022, 1.0];
+    style[TabUnfocused] = [0.07, 0.045, 0.009, 1.0];
+    style[TabUnfocusedActive] = [0.14, 0.092, 0.016, 1.0];
+
+    style[DockingPreview] = [1.00, 0.72, 0.08, 0.55];
+    style[DockingEmptyBg] = [0.020, 0.013, 0.003, 1.0];
+
+    style[PlotLines] = EL_BRIGHT;
+    style[PlotLinesHovered] = EL_HOT;
+    style[PlotHistogram] = EL_ORANGE;
+    style[PlotHistogramHovered] = EL_HOT;
+
+    style[TableHeaderBg] = [0.13, 0.086, 0.016, 1.0];
+    style[TableBorderStrong] = [0.42, 0.28, 0.05, 0.90];
+    style[TableBorderLight] = [0.24, 0.16, 0.03, 0.75];
+    style[TableRowBg] = [0.032, 0.021, 0.005, 1.0];
+    style[TableRowBgAlt] = [0.052, 0.034, 0.008, 1.0];
+
+    style[TextSelectedBg] = [0.65, 0.44, 0.06, 0.45];
+    style[NavHighlight] = EL_HOT;
+}
+
+/// Render the dockspace host, main menu bar, and all modular dockable windows.
+pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut DashboardState) {
+    let snap = engine.telemetry.snapshot();
+
+    // 1. Main menu bar at top of viewport.
+    render_main_menu_bar(ui, engine, &snap, state);
+
+    // 2. Full-viewport DockSpace allowing arbitrary dragging, splitting, tiling, and tabbing.
+    let dockspace_id = unsafe {
+        sys::igDockSpaceOverViewport(
+            sys::igGetMainViewport(),
+            sys::ImGuiDockNodeFlags_None as i32,
+            null(),
+        )
+    };
+
+    // Build initial tiled layout on first launch (when no ini existed) or when user resets layout.
+    if !state.layout_initialized {
+        state.layout_initialized = true;
+        build_dock_layout(dockspace_id, LayoutPreset::DefaultInstrument, snap.node_b.is_some());
+    } else if let Some(preset) = state.pending_layout_reset.take() {
+        state.show_control = true;
+        state.show_leds = true;
+        state.show_osc = true;
+        state.show_fft = true;
+        state.show_constellation = true;
+        state.show_node_a = true;
+        state.show_node_b = true;
+        state.show_packets = true;
+        state.show_logs = true;
+        build_dock_layout(dockspace_id, preset, snap.node_b.is_some());
+    }
+
+    // 3. Render every modular component as its own dockable Dear ImGui window.
+    if state.show_leds {
+        let mut open = state.show_leds;
+        ui.window(WIN_LEDS).opened(&mut open).build(|| {
+            render_led_strip_content(ui, &snap);
+        });
+        state.show_leds = open;
+    }
+
+    if state.show_control {
+        let mut open = state.show_control;
+        ui.window(WIN_CONTROL).opened(&mut open).build(|| {
+            render_controls_content(ui, engine, &snap, state);
+        });
+        state.show_control = open;
+    }
+
+    if state.show_osc {
+        let mut open = state.show_osc;
+        ui.window(WIN_OSC).opened(&mut open).build(|| {
+            render_oscilloscope_content(ui, &snap);
+        });
+        state.show_osc = open;
+    }
+
+    if state.show_fft {
+        let mut open = state.show_fft;
+        ui.window(WIN_FFT).opened(&mut open).build(|| {
+            render_fft_content(ui, engine, &snap);
+        });
+        state.show_fft = open;
+    }
+
+    if state.show_constellation {
+        let mut open = state.show_constellation;
+        ui.window(WIN_CONSTELLATION).opened(&mut open).build(|| {
+            render_constellation_content(ui, engine, &snap, state);
+        });
+        state.show_constellation = open;
+    }
+
+    if state.show_node_a {
+        let mut open = state.show_node_a;
+        ui.window(WIN_NODE_A).opened(&mut open).build(|| {
+            render_node_content(ui, &snap.node_a, EL_BRIGHT);
+        });
+        state.show_node_a = open;
+    }
+
+    if let Some(ref nb) = snap.node_b {
+        if state.show_node_b {
+            let mut open = state.show_node_b;
+            ui.window(WIN_NODE_B).opened(&mut open).build(|| {
+                render_node_content(ui, nb, EL_ORANGE);
+            });
+            state.show_node_b = open;
+        }
+    }
+
+    if state.show_packets {
+        let mut open = state.show_packets;
+        ui.window(WIN_PACKETS).opened(&mut open).build(|| {
+            render_packets_content(ui, engine, &snap, state);
+        });
+        state.show_packets = open;
+    }
+
+    if state.show_logs {
+        let mut open = state.show_logs;
+        ui.window(WIN_LOGS).opened(&mut open).build(|| {
+            render_logs_content(ui, engine, &snap, state);
+        });
+        state.show_logs = open;
+    }
+
+    if state.show_help {
+        let mut open = state.show_help;
+        ui.window(WIN_HELP)
+            .size([620.0, 460.0], imgui::Condition::FirstUseEver)
+            .opened(&mut open)
+            .build(|| {
+                render_help_content(ui, engine, state);
+            });
+        state.show_help = open;
+    }
+}
+
+/// Programmatically construct a neat tiled dock layout using Dear ImGui's `DockBuilder`.
+fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset, has_node_b: bool) {
+    unsafe {
+        let viewport = sys::igGetMainViewport();
+        sys::igDockBuilderRemoveNode(dockspace_id);
+        sys::igDockBuilderAddNode(dockspace_id, sys::ImGuiDockNodeFlags_DockSpace as i32);
+        sys::igDockBuilderSetNodePos(dockspace_id, (*viewport).WorkPos);
+        sys::igDockBuilderSetNodeSize(dockspace_id, (*viewport).WorkSize);
+
+        match preset {
+            LayoutPreset::DefaultInstrument => {
+                // Top slim rack strip for Hardware LEDs (~8% height).
+                let mut top_leds: sys::ImGuiID = 0;
+                let mut rest: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    dockspace_id,
+                    sys::ImGuiDir_Up,
+                    0.09,
+                    &mut top_leds,
+                    &mut rest,
+                );
+
+                // Split remaining height into middle analyzer row (57%) and bottom telemetry/logs (43%).
+                let mut mid_row: sys::ImGuiID = 0;
+                let mut bot_row: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    rest,
+                    sys::ImGuiDir_Up,
+                    0.57,
+                    &mut mid_row,
+                    &mut bot_row,
+                );
+
+                // Middle row: Control (24%) | Oscilloscope (27%) | FFT (25%) | Constellation (24%).
+                let mut col_ctrl: sys::ImGuiID = 0;
+                let mut mid_signals: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    mid_row,
+                    sys::ImGuiDir_Left,
+                    0.24,
+                    &mut col_ctrl,
+                    &mut mid_signals,
+                );
+
+                let mut col_osc: sys::ImGuiID = 0;
+                let mut mid_right: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    mid_signals,
+                    sys::ImGuiDir_Left,
+                    0.36,
+                    &mut col_osc,
+                    &mut mid_right,
+                );
+
+                let mut col_fft: sys::ImGuiID = 0;
+                let mut col_const: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    mid_right,
+                    sys::ImGuiDir_Left,
+                    0.52,
+                    &mut col_fft,
+                    &mut col_const,
+                );
+
+                // Bottom row: Nodes column (34%) | Packet Inspector (38%) | Event Log (28%).
+                let mut bot_nodes: sys::ImGuiID = 0;
+                let mut bot_right: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    bot_row,
+                    sys::ImGuiDir_Left,
+                    0.34,
+                    &mut bot_nodes,
+                    &mut bot_right,
+                );
+
+                let mut bot_pkts: sys::ImGuiID = 0;
+                let mut bot_logs: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    bot_right,
+                    sys::ImGuiDir_Left,
+                    0.58,
+                    &mut bot_pkts,
+                    &mut bot_logs,
+                );
+
+                dock_window(WIN_LEDS, top_leds);
+                dock_window(WIN_CONTROL, col_ctrl);
+                dock_window(WIN_OSC, col_osc);
+                dock_window(WIN_FFT, col_fft);
+                dock_window(WIN_CONSTELLATION, col_const);
+                dock_window(WIN_PACKETS, bot_pkts);
+                dock_window(WIN_LOGS, bot_logs);
+
+                if has_node_b {
+                    let mut node_a_id: sys::ImGuiID = 0;
+                    let mut node_b_id: sys::ImGuiID = 0;
+                    sys::igDockBuilderSplitNode(
+                        bot_nodes,
+                        sys::ImGuiDir_Up,
+                        0.50,
+                        &mut node_a_id,
+                        &mut node_b_id,
+                    );
+                    dock_window(WIN_NODE_A, node_a_id);
+                    dock_window(WIN_NODE_B, node_b_id);
+                } else {
+                    dock_window(WIN_NODE_A, bot_nodes);
+                }
+            }
+
+            LayoutPreset::SignalAnalyzerFocus => {
+                // Left sidebar (Control + Nodes tabbed, 24%), Right large signal lab + bottom tabbed logs.
+                let mut left_col: sys::ImGuiID = 0;
+                let mut main_area: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    dockspace_id,
+                    sys::ImGuiDir_Left,
+                    0.25,
+                    &mut left_col,
+                    &mut main_area,
+                );
+
+                let mut left_top: sys::ImGuiID = 0;
+                let mut left_bot: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    left_col,
+                    sys::ImGuiDir_Up,
+                    0.58,
+                    &mut left_top,
+                    &mut left_bot,
+                );
+
+                let mut top_leds: sys::ImGuiID = 0;
+                let mut right_rest: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    main_area,
+                    sys::ImGuiDir_Up,
+                    0.09,
+                    &mut top_leds,
+                    &mut right_rest,
+                );
+
+                let mut sig_area: sys::ImGuiID = 0;
+                let mut bot_tabs: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    right_rest,
+                    sys::ImGuiDir_Up,
+                    0.68,
+                    &mut sig_area,
+                    &mut bot_tabs,
+                );
+
+                let mut sig_left: sys::ImGuiID = 0;
+                let mut sig_const: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    sig_area,
+                    sys::ImGuiDir_Left,
+                    0.62,
+                    &mut sig_left,
+                    &mut sig_const,
+                );
+
+                let mut sig_osc: sys::ImGuiID = 0;
+                let mut sig_fft: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    sig_left,
+                    sys::ImGuiDir_Up,
+                    0.50,
+                    &mut sig_osc,
+                    &mut sig_fft,
+                );
+
+                dock_window(WIN_CONTROL, left_top);
+                dock_window(WIN_NODE_A, left_bot);
+                if has_node_b {
+                    dock_window(WIN_NODE_B, left_bot);
+                }
+                dock_window(WIN_LEDS, top_leds);
+                dock_window(WIN_OSC, sig_osc);
+                dock_window(WIN_FFT, sig_fft);
+                dock_window(WIN_CONSTELLATION, sig_const);
+                dock_window(WIN_PACKETS, bot_tabs);
+                dock_window(WIN_LOGS, bot_tabs);
+            }
+        }
+
+        sys::igDockBuilderFinish(dockspace_id);
+    }
+}
+
+unsafe fn dock_window(name: &str, node_id: sys::ImGuiID) {
+    if let Ok(c_name) = CString::new(name) {
+        sys::igDockBuilderDockWindow(c_name.as_ptr(), node_id);
+    }
+}
+
+fn render_main_menu_bar(
+    ui: &Ui,
+    engine: &mut ModemEngine,
+    snap: &TelemetrySnapshot,
+    state: &mut DashboardState,
+) {
+    ui.main_menu_bar(|| {
+        let running = engine.is_running();
+
+        ui.menu("Modem", || {
+            if !running {
+                if ui.menu_item("Dial & Connect") {
+                    match engine.connect() {
+                        Ok(()) => state.last_error_banner = None,
+                        Err(e) => {
+                            engine.telemetry.push_log(format!("Connect failed: {}", e));
+                            state.last_error_banner = Some(e);
+                        }
+                    }
+                }
+            } else if ui.menu_item("Hang Up") {
+                engine.hang_up();
+                state.last_error_banner = None;
+            }
+            ui.separator();
+            if ui.menu_item("Replay Handshake SFX") {
+                engine.replay_handshake();
+            }
+            if ui.menu_item("Send Single Test Frame") {
+                engine.send_test_frame(false);
+            }
+            if ui.menu_item("Send Constellation Burst x4") {
+                engine.send_constellation_burst();
+            }
+        });
+
+        ui.menu("Windows", || {
+            ui.checkbox(WIN_CONTROL, &mut state.show_control);
+            ui.checkbox(WIN_LEDS, &mut state.show_leds);
+            ui.separator();
+            ui.checkbox(WIN_OSC, &mut state.show_osc);
+            ui.checkbox(WIN_FFT, &mut state.show_fft);
+            ui.checkbox(WIN_CONSTELLATION, &mut state.show_constellation);
+            ui.separator();
+            ui.checkbox(WIN_NODE_A, &mut state.show_node_a);
+            if snap.node_b.is_some() {
+                ui.checkbox(WIN_NODE_B, &mut state.show_node_b);
+            }
+            ui.separator();
+            ui.checkbox(WIN_PACKETS, &mut state.show_packets);
+            ui.checkbox(WIN_LOGS, &mut state.show_logs);
+            ui.separator();
+            if ui.menu_item("Show All Windows") {
+                state.show_control = true;
+                state.show_leds = true;
+                state.show_osc = true;
+                state.show_fft = true;
+                state.show_constellation = true;
+                state.show_node_a = true;
+                state.show_node_b = true;
+                state.show_packets = true;
+                state.show_logs = true;
+            }
+        });
+
+        ui.menu("Layout", || {
+            if ui.menu_item("Default Layout") {
+                state.pending_layout_reset = Some(LayoutPreset::DefaultInstrument);
+            }
+            if ui.menu_item("Signal Focus Layout") {
+                state.pending_layout_reset = Some(LayoutPreset::SignalAnalyzerFocus);
+            }
+        });
+
+        ui.menu("Help", || {
+            ui.checkbox("Usage & Commands", &mut state.show_help);
+        });
+
+        ui.separator();
+        ui.text_colored(EL_HOT, "MODEM-TUN");
+        ui.same_line();
+        ui.text_colored(EL_MUTED, "IP-over-Audio");
+        ui.same_line();
+        ui.text_colored(EL_MUTED, "|");
+        ui.same_line();
+
+        let state_col = match snap.link_state {
+            LinkState::Idle => EL_MUTED,
+            LinkState::Handshaking => EL_ORANGE,
+            LinkState::Online => EL_HOT,
+        };
+        ui.text_colored(state_col, format!("[{}]", snap.link_state.label()));
+        ui.same_line();
+        ui.text_colored(
+            EL_MUTED,
+            format!(" {} bps | {}", engine.config.preset.bitrate_bps(), snap.active_backend),
+        );
+    });
+}
+
+fn render_controls_content(
+    ui: &Ui,
+    engine: &mut ModemEngine,
+    _snap: &TelemetrySnapshot,
+    state: &mut DashboardState,
+) {
+    let running = engine.is_running();
+    let avail_w = ui.content_region_avail()[0];
+
+    if let Some(ref err) = state.last_error_banner {
+        ui.text_colored(EL_CRIT, format!("ERROR: {}", err));
+        ui.separator();
+    }
+
+    // Primary Dial / Hang Up button spanning full control panel width.
+    if !running {
+        let _btn = ui.push_style_color(imgui::StyleColor::Button, [0.34, 0.23, 0.03, 1.0]);
+        let _hov = ui.push_style_color(imgui::StyleColor::ButtonHovered, [0.50, 0.34, 0.05, 1.0]);
+        let _txt = ui.push_style_color(imgui::StyleColor::Text, EL_HOT);
+        if ui.button_with_size("DIAL / CONNECT", [avail_w, 26.0]) {
+            match engine.connect() {
+                Ok(()) => state.last_error_banner = None,
+                Err(e) => {
+                    engine.telemetry.push_log(format!("Connect failed: {}", e));
+                    state.last_error_banner = Some(e);
+                }
+            }
+        }
+    } else {
+        let _btn = ui.push_style_color(imgui::StyleColor::Button, [0.46, 0.11, 0.03, 1.0]);
+        let _hov = ui.push_style_color(imgui::StyleColor::ButtonHovered, [0.64, 0.16, 0.04, 1.0]);
+        let _txt = ui.push_style_color(imgui::StyleColor::Text, EL_HOT);
+        if ui.button_with_size("HANG UP", [avail_w, 26.0]) {
+            engine.hang_up();
+            state.last_error_banner = None;
+        }
+    }
+
+    let third_w = ((avail_w - 12.0) / 3.0).max(52.0);
+    if ui.button_with_size("Test", [third_w, 0.0]) {
+        engine.send_test_frame(false);
+    }
+    ui.same_line();
+    if ui.button_with_size("Burst x4", [third_w, 0.0]) {
+        engine.send_constellation_burst();
+    }
+    ui.same_line();
+    if ui.button_with_size("Dial SFX", [avail_w - third_w * 2.0 - 12.0, 0.0]) {
+        engine.replay_handshake();
+    }
+
+    ui.separator();
+    ui.text_colored(EL_HOT, "MODEM");
+
+    // Modulation Preset selector.
+    ui.text_colored(EL_MUTED, "Preset");
+    ui.set_next_item_width(-1.0);
+    if let Some(_cb) = ui.begin_combo("##preset", engine.config.preset.label()) {
+        for preset in ModemPreset::ALL {
+            let selected = preset == engine.config.preset;
+            if ui.selectable_config(preset.label()).selected(selected).build() && !selected {
+                engine.config.preset = preset;
+                if !preset.supports_fdd_mono() {
+                    engine.config.duplex = DuplexMode::StereoSplit;
+                }
+                engine.telemetry.clear_constellations();
+                engine
+                    .telemetry
+                    .push_log(format!("Preset: {}", preset.label()));
+                if running {
+                    if let Err(e) = engine.connect() {
+                        state.last_error_banner = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    // Duplex Mode selector.
+    ui.text_colored(EL_MUTED, "Duplex");
+    ui.set_next_item_width(-1.0);
+    if let Some(_cb) = ui.begin_combo("##duplex", engine.config.duplex.label()) {
+        for mode in DuplexMode::ALL {
+            if mode == DuplexMode::FddMono && !engine.config.preset.supports_fdd_mono() {
+                continue;
+            }
+            let selected = mode == engine.config.duplex;
+            if ui.selectable_config(mode.label()).selected(selected).build() && !selected {
+                engine.config.duplex = mode;
+                engine.telemetry.clear_constellations();
+                engine
+                    .telemetry
+                    .push_log(format!("Duplex: {}", mode.label()));
+                if running {
+                    if let Err(e) = engine.connect() {
+                        state.last_error_banner = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    // Audio Device / Virtual Wire selector.
+    ui.text_colored(EL_MUTED, "Audio");
+    let current_dev_label = if engine.config.virtual_wire {
+        "Virtual Wire".to_string()
+    } else if let Some(ref d) = engine.config.preferred_device {
+        d.clone()
+    } else {
+        "Auto (BlackHole 2ch)".to_string()
+    };
+    let refresh_w = 52.0;
+    ui.set_next_item_width((avail_w - refresh_w - 6.0).max(80.0));
+    if let Some(_cb) = ui.begin_combo("##audio_dev", &current_dev_label) {
+        if ui
+            .selectable_config("Virtual Wire (Simulator)")
+            .selected(engine.config.virtual_wire)
+            .build()
+        {
+            engine.config.virtual_wire = true;
+            if running {
+                let _ = engine.connect();
+            }
+        }
+        if ui
+            .selectable_config("Auto (BlackHole 2ch)")
+            .selected(!engine.config.virtual_wire && engine.config.preferred_device.is_none())
+            .build()
+        {
+            engine.config.virtual_wire = false;
+            engine.config.preferred_device = None;
+            if running {
+                if let Err(e) = engine.connect() {
+                    state.last_error_banner = Some(e);
+                }
+            }
+        }
+        let dev_names: Vec<String> = engine.devices.output_devices.clone();
+        for name in dev_names {
+            let is_sel = !engine.config.virtual_wire
+                && engine.config.preferred_device.as_deref() == Some(name.as_str());
+            if ui.selectable_config(&name).selected(is_sel).build() {
+                engine.config.virtual_wire = false;
+                engine.config.preferred_device = Some(name);
+                if running {
+                    if let Err(e) = engine.connect() {
+                        state.last_error_banner = Some(e);
+                    }
+                }
+            }
+        }
+    }
+    ui.same_line();
+    if ui.button_with_size("Scan", [refresh_w, 0.0]) {
+        engine.refresh_devices();
+    }
+
+    if engine.config.virtual_wire {
+        let mut snr = engine.audio_params.get_snr_db();
+        let fmt = if snr >= 50.0 {
+            "SNR: Clean"
+        } else {
+            "SNR: %.1f dB"
+        };
+        ui.set_next_item_width(-1.0);
+        if ui
+            .slider_config("##snr_slider", 0.0, 55.0)
+            .display_format(fmt)
+            .build(&mut snr)
+        {
+            engine.config.snr_db = snr;
+            engine.audio_params.set_snr_db(snr);
+        }
+    }
+
+    ui.separator();
+    ui.text_colored(EL_HOT, "OPTIONS");
+
+    let mut mon_on = engine.audio_params.get_monitor_enabled();
+    if ui.checkbox("Monitor Audio", &mut mon_on) {
+        engine.config.monitor_enabled = mon_on;
+        engine.audio_params.set_monitor_enabled(mon_on);
+    }
+
+    let mut mon_vol = engine.audio_params.get_monitor_volume() * 100.0;
+    ui.set_next_item_width(-1.0);
+    if ui
+        .slider_config("##mon_vol", 0.0, 100.0)
+        .display_format("Monitor Vol: %.0f%%")
+        .build(&mut mon_vol)
+    {
+        engine.config.monitor_volume = mon_vol / 100.0;
+        engine.audio_params.set_monitor_volume(mon_vol / 100.0);
+    }
+
+    ui.checkbox("Handshake SFX", &mut engine.config.handshake_enabled);
+
+    let mut filt = engine
+        .filter_multicast
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if ui.checkbox("Filter Multicast", &mut filt) {
+        engine.config.filter_multicast = filt;
+        engine
+            .filter_multicast
+            .store(filt, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    if !running {
+        ui.checkbox("Dry-Run (No TUN)", &mut engine.config.no_tun);
+    } else {
+        ui.text_colored(
+            EL_MUTED,
+            if engine.config.no_tun {
+                "TUN: Dry-Run"
+            } else {
+                "TUN: Active"
+            },
+        );
+    }
+}
+
+fn render_led_strip_content(ui: &Ui, snap: &TelemetrySnapshot) {
+    let now = Instant::now();
+    let online = snap.link_state == LinkState::Online;
+    let off_hook = snap.link_state != LinkState::Idle;
+
+    let draw = ui.get_window_draw_list();
+    let origin = ui.cursor_screen_pos();
+    let avail = ui.content_region_avail();
+    let mut x = origin[0] + 6.0;
+    let y = origin[1] + (avail[1] * 0.5).clamp(10.0, 18.0);
+
+    x = draw_led_group(
+        &draw,
+        x,
+        y,
+        &snap.node_a.name,
+        true,
+        off_hook,
+        snap.node_a.carrier_detect && online,
+        snap.node_a.is_tx_lit(now),
+        snap.node_a.is_rx_lit(now),
+        snap.node_a.is_err_lit(now),
+    );
+
+    if let Some(ref nb) = snap.node_b {
+        x += 26.0;
+        draw.add_line(
+            [x - 14.0, origin[1] + 2.0],
+            [x - 14.0, origin[1] + avail[1].max(22.0) - 2.0],
+            EL_GRID,
+        )
+        .build();
+        let _ = draw_led_group(
+            &draw,
+            x,
+            y,
+            &nb.name,
+            true,
+            off_hook,
+            nb.carrier_detect && online,
+            nb.is_tx_lit(now),
+            nb.is_rx_lit(now),
+            nb.is_err_lit(now),
+        );
+    }
+
+    ui.dummy([avail[0].max(10.0), avail[1].max(22.0)]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_led_group(
+    draw: &imgui::DrawListMut<'_>,
+    mut x: f32,
+    y: f32,
+    label: &str,
+    pwr: bool,
+    oh: bool,
+    cd: bool,
+    txd: bool,
+    rxd: bool,
+    err: bool,
+) -> f32 {
+    draw.add_text([x, y - 6.0], EL_HOT, label);
+    x += (label.len() as f32) * 7.2 + 14.0;
+
+    let leds = [
+        ("PWR", pwr, EL_BRIGHT),
+        ("OH", oh, EL_ORANGE),
+        ("CD", cd, EL_HOT),
+        ("TXD", txd, EL_BRIGHT),
+        ("RXD", rxd, EL_ORANGE),
+        ("ERR", err, EL_CRIT),
+    ];
+
+    for (name, lit, color) in leds {
+        let bx = x.floor();
+        let by = (y - 5.0).floor();
+        if lit {
+            // Crisp pixel-snapped square EL indicator block (no anti-aliased circles or soft bloom).
+            draw.add_rect([bx, by], [bx + 10.0, by + 10.0], color)
+                .filled(true)
+                .build();
+            draw.add_rect([bx + 1.0, by + 1.0], [bx + 4.0, by + 4.0], EL_HOT)
+                .filled(true)
+                .build();
+            draw.add_rect([bx - 1.0, by - 1.0], [bx + 11.0, by + 11.0], EL_HOT)
+                .build();
+        } else {
+            let dim = [color[0] * 0.12, color[1] * 0.12, color[2] * 0.12, 1.0];
+            draw.add_rect([bx, by], [bx + 10.0, by + 10.0], dim)
+                .filled(true)
+                .build();
+            draw.add_rect([bx, by], [bx + 10.0, by + 10.0], EL_MUTED)
+                .build();
+        }
+        draw.add_text(
+            [bx + 14.0, (y - 6.0).floor()],
+            if lit { EL_HOT } else { EL_MUTED },
+            name,
+        );
+        x += 54.0;
+    }
+    x
+}
+
+fn render_oscilloscope_content(ui: &Ui, snap: &TelemetrySnapshot) {
+    let avail = ui.content_region_avail();
+    let h_each = ((avail[1] - 6.0) * 0.5).max(52.0);
+    draw_waveform_plot(ui, &snap.wave_ch0, avail[0].max(80.0), h_each, EL_BRIGHT, "CH0: A -> B");
+    ui.dummy([0.0, 4.0]);
+    draw_waveform_plot(ui, &snap.wave_ch1, avail[0].max(80.0), h_each, EL_ORANGE, "CH1: B -> A");
+}
+
+fn render_fft_content(ui: &Ui, engine: &ModemEngine, snap: &TelemetrySnapshot) {
+    ui.text_colored(
+        EL_MUTED,
+        format!("0-24 kHz | {} bps", engine.config.preset.bitrate_bps()),
+    );
+    let avail = ui.content_region_avail();
+    let prof_ch0 = engine.active_tx_profile(false);
+    let prof_ch1 = engine.active_tx_profile(true);
+    draw_fft_plot(
+        ui,
+        &snap.fft_ch0,
+        &snap.fft_ch1,
+        avail[0].max(80.0),
+        avail[1].max(90.0),
+        &prof_ch0,
+        &prof_ch1,
+        engine.config.duplex == DuplexMode::FddMono,
+    );
+}
+
+fn render_constellation_content(
+    ui: &Ui,
+    engine: &ModemEngine,
+    snap: &TelemetrySnapshot,
+    state: &mut DashboardState,
+) {
+    if snap.node_b.is_some() {
+        let label = match state.constellation_source {
+            ConstellationSource::Both => "Both",
+            ConstellationSource::NodeBRx => "B RX",
+            ConstellationSource::NodeARx => "A RX",
+        };
+        if ui.small_button(format!("Src: {}##csel", label)) {
+            state.constellation_source = match state.constellation_source {
+                ConstellationSource::Both => ConstellationSource::NodeBRx,
+                ConstellationSource::NodeBRx => ConstellationSource::NodeARx,
+                ConstellationSource::NodeARx => ConstellationSource::Both,
+            };
+        }
+        ui.same_line();
+    }
+
+    let col_lbl = if state.constellation_color_by_symbol {
+        "Sym"
+    } else {
+        "EVM"
+    };
+    if ui.small_button(format!("Col: {}##ccol", col_lbl)) {
+        state.constellation_color_by_symbol = !state.constellation_color_by_symbol;
+    }
+    ui.same_line();
+    if ui.small_button("Clear##cclr") {
+        engine.telemetry.clear_constellations();
+    }
+
+    let mut pts: Vec<ConstellationPoint> = Vec::new();
+    let evm_pct = match (state.constellation_source, &snap.node_b) {
+        (ConstellationSource::NodeBRx, Some(nb)) => {
+            pts.extend(nb.constellation.iter().copied());
+            nb.evm_rms_percent
+        }
+        (ConstellationSource::Both, Some(nb)) => {
+            pts.extend(snap.node_a.constellation.iter().copied());
+            pts.extend(nb.constellation.iter().copied());
+            if nb.constellation.is_empty() {
+                snap.node_a.evm_rms_percent
+            } else if snap.node_a.constellation.is_empty() {
+                nb.evm_rms_percent
+            } else {
+                (snap.node_a.evm_rms_percent + nb.evm_rms_percent) * 0.5
+            }
+        }
+        _ => {
+            pts.extend(snap.node_a.constellation.iter().copied());
+            snap.node_a.evm_rms_percent
+        }
+    };
+
+    let profile = engine.active_rx_profile(false);
+    let avail = ui.content_region_avail();
+    let plot_h = (avail[1] - 20.0).max(90.0);
+    draw_constellation_plot(
+        ui,
+        &pts,
+        &profile,
+        avail[0].max(90.0),
+        plot_h,
+        state.constellation_color_by_symbol,
+    );
+
+    let (qual_txt, qual_col) = if pts.is_empty() {
+        ("IDLE", EL_MUTED)
+    } else if evm_pct < 12.0 {
+        ("EXCELLENT", EL_HOT)
+    } else if evm_pct < 28.0 {
+        ("GOOD", EL_BRIGHT)
+    } else if evm_pct < 48.0 {
+        ("NOISY", EL_ORANGE)
+    } else {
+        ("DEGRADED", EL_CRIT)
+    };
+    ui.text_colored(
+        qual_col,
+        format!(
+            "RMS EVM: {:4.1}%  [{}]  ({} syms)",
+            evm_pct,
+            qual_txt,
+            pts.len()
+        ),
+    );
+}
+
+fn draw_waveform_plot(
+    ui: &Ui,
+    samples: &[f32],
+    width: f32,
+    height: f32,
+    color: [f32; 4],
+    tag: &str,
+) {
+    let raw_origin = ui.cursor_screen_pos();
+    let origin = [raw_origin[0].floor(), raw_origin[1].floor()];
+    let w = width.floor();
+    let h = height.floor();
+    let end = [origin[0] + w, origin[1] + h];
+    let draw = ui.get_window_draw_list();
+
+    draw.add_rect(origin, end, EL_BG_GLASS).filled(true).build();
+    draw.add_rect(origin, end, EL_GRID).build();
+
+    let mid_y = (origin[1] + h * 0.5).floor();
+    let q1_y = (origin[1] + h * 0.25).floor();
+    let q3_y = (origin[1] + h * 0.75).floor();
+    draw.add_line([origin[0], mid_y], [end[0], mid_y], EL_AXIS)
+        .thickness(1.0)
+        .build();
+    draw.add_line([origin[0], q1_y], [end[0], q1_y], EL_GRID)
+        .thickness(1.0)
+        .build();
+    draw.add_line([origin[0], q3_y], [end[0], q3_y], EL_GRID)
+        .thickness(1.0)
+        .build();
+
+    // Crisp 1px vertical graticule divisions.
+    for div in 1..8 {
+        let gx = (origin[0] + w * (div as f32 / 8.0)).floor();
+        draw.add_line([gx, origin[1]], [gx, end[1]], [0.22, 0.14, 0.02, 0.45])
+            .thickness(1.0)
+            .build();
+    }
+
+    let view_len = 512.min(samples.len());
+    if view_len >= 2 {
+        let slice = &samples[samples.len() - view_len..];
+        let step_x = w / (view_len - 1) as f32;
+        let scale_y = h * 0.44;
+
+        let mut prev = [
+            origin[0],
+            (mid_y - slice[0].clamp(-1.0, 1.0) * scale_y).floor(),
+        ];
+        for (i, &s) in slice.iter().enumerate().skip(1) {
+            let cur = [
+                (origin[0] + i as f32 * step_x).floor(),
+                (mid_y - s.clamp(-1.0, 1.0) * scale_y).floor(),
+            ];
+            // Single razor-sharp 1px pixel-snapped EL beam (no soft glow or AA blur).
+            draw.add_line(prev, cur, color).thickness(1.0).build();
+            prev = cur;
+        }
+    }
+
+    draw.add_text([origin[0] + 5.0, origin[1] + 3.0], EL_MUTED, tag);
+    ui.dummy([width, height]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_fft_plot(
+    ui: &Ui,
+    fft_ch0: &[f32],
+    fft_ch1: &[f32],
+    width: f32,
+    height: f32,
+    prof_ch0: &FskProfile,
+    prof_ch1: &FskProfile,
+    show_high_band_markers: bool,
+) {
+    let raw_origin = ui.cursor_screen_pos();
+    let origin = [raw_origin[0].floor(), raw_origin[1].floor()];
+    let w = width.floor();
+    let h = height.floor();
+    let end = [origin[0] + w, origin[1] + h];
+    let draw = ui.get_window_draw_list();
+
+    draw.add_rect(origin, end, EL_BG_GLASS).filled(true).build();
+    draw.add_rect(origin, end, EL_GRID).build();
+
+    let nyquist = SAMPLE_RATE as f32 * 0.5;
+
+    for db in [-20.0f32, -40.0, -60.0, -80.0] {
+        let norm = (db + 90.0) / 90.0;
+        let y = (end[1] - norm * h).floor();
+        draw.add_line([origin[0], y], [end[0], y], EL_GRID)
+            .thickness(1.0)
+            .build();
+        draw.add_text([origin[0] + 4.0, y - 12.0], EL_MUTED, format!("{:.0}dB", db));
+    }
+
+    // Active FSK tone markers (crisp 1px vertical pixel rules).
+    for &freq in &prof_ch0.tones_hz {
+        let x = (origin[0] + (freq / nyquist).clamp(0.0, 1.0) * w).floor();
+        draw.add_line([x, origin[1]], [x, end[1]], [1.0, 0.78, 0.15, 0.35])
+            .thickness(1.0)
+            .build();
+        draw.add_text(
+            [x + 2.0, origin[1] + 3.0],
+            EL_HOT,
+            format!("{:.1}k", freq / 1000.0),
+        );
+    }
+    if show_high_band_markers {
+        for &freq in &prof_ch1.tones_hz {
+            let x = (origin[0] + (freq / nyquist).clamp(0.0, 1.0) * w).floor();
+            draw.add_line([x, origin[1]], [x, end[1]], [0.96, 0.47, 0.07, 0.40])
+                .thickness(1.0)
+                .build();
+            draw.add_text(
+                [x + 2.0, origin[1] + 16.0],
+                EL_ORANGE,
+                format!("{:.1}k", freq / 1000.0),
+            );
+        }
+    }
+
+    // Pixel-column EL bar spectrum for Ch0 + crisp 1px stepped outline for Ch1.
+    draw_spectrum_bars(&draw, fft_ch0, origin, w, h, EL_BRIGHT);
+    draw_spectrum_step(&draw, fft_ch1, origin, w, h, EL_ORANGE);
+
+    ui.dummy([width, height]);
+}
+
+fn draw_spectrum_bars(
+    draw: &imgui::DrawListMut<'_>,
+    bins: &[f32],
+    origin: [f32; 2],
+    width: f32,
+    height: f32,
+    color: [f32; 4],
+) {
+    if bins.is_empty() || width < 4.0 {
+        return;
+    }
+    let bottom = origin[1] + height - 1.0;
+    // Draw discrete 2px-wide vertical pixel columns with 1px gap for authentic EL dot-matrix look.
+    let stride = 3.0f32;
+    let cols = (width / stride).floor() as usize;
+    if cols == 0 {
+        return;
+    }
+    let bar_fill = [color[0], color[1], color[2], 0.55];
+    for c in 0..cols {
+        let bin_start = (c * bins.len()) / cols;
+        let bin_end = (((c + 1) * bins.len()) / cols).max(bin_start + 1).min(bins.len());
+        let peak_db = bins[bin_start..bin_end]
+            .iter()
+            .copied()
+            .fold(-90.0f32, f32::max);
+        let norm = ((peak_db.clamp(-90.0, 0.0) + 90.0) / 90.0).clamp(0.0, 1.0);
+        let top_y = (bottom - norm * (height - 6.0)).floor();
+        let x0 = origin[0] + (c as f32) * stride + 1.0;
+        if top_y < bottom - 1.0 {
+            draw.add_rect([x0, top_y], [x0 + 2.0, bottom], bar_fill)
+                .filled(true)
+                .build();
+            // Bright 2x2 pixel peak cap at top of each column.
+            draw.add_rect([x0, top_y], [x0 + 2.0, (top_y + 2.0).min(bottom)], EL_HOT)
+                .filled(true)
+                .build();
+        }
+    }
+}
+
+fn draw_spectrum_step(
+    draw: &imgui::DrawListMut<'_>,
+    bins: &[f32],
+    origin: [f32; 2],
+    width: f32,
+    height: f32,
+    color: [f32; 4],
+) {
+    if bins.len() < 2 {
+        return;
+    }
+    let step_x = width / (bins.len() - 1) as f32;
+    let bottom = origin[1] + height - 1.0;
+    let map_y = |db: f32| (bottom - ((db.clamp(-90.0, 0.0) + 90.0) / 90.0) * (height - 6.0)).floor();
+
+    let mut prev = [origin[0], map_y(bins[0])];
+    for (i, &db) in bins.iter().enumerate().skip(1) {
+        let x = (origin[0] + i as f32 * step_x).floor();
+        let y = map_y(db);
+        // Staircase orthogonal step segments (no diagonal anti-aliased slopes).
+        draw.add_line(prev, [x, prev[1]], color)
+            .thickness(1.0)
+            .build();
+        draw.add_line([x, prev[1]], [x, y], color)
+            .thickness(1.0)
+            .build();
+        prev = [x, y];
+    }
+}
+
+/// Draw the 2D signal-space audio demodulation Constellation Diagram in crisp pixel-matrix EL style.
+fn draw_constellation_plot(
+    ui: &Ui,
+    points: &[ConstellationPoint],
+    profile: &FskProfile,
+    width: f32,
+    height: f32,
+    color_by_symbol: bool,
+) {
+    let raw_origin = ui.cursor_screen_pos();
+    let origin = [raw_origin[0].floor(), raw_origin[1].floor()];
+    let w = width.floor();
+    let h = height.floor();
+    let end = [origin[0] + w, origin[1] + h];
+    let draw = ui.get_window_draw_list();
+
+    draw.add_rect(origin, end, EL_BG_GLASS).filled(true).build();
+    draw.add_rect(origin, end, EL_GRID).build();
+
+    let cx = (origin[0] + w * 0.5).floor();
+    let cy = (origin[1] + h * 0.5).floor();
+    let radius = (w.min(h) * 0.43).floor().max(20.0);
+    let half_r = (radius * 0.5).floor();
+
+    // Pixel-crisp circular reference rings (aliased 1px lines matching ImGui bitmap style).
+    draw_pixel_circle(&draw, cx, cy, radius, EL_GRID);
+    draw_pixel_circle(&draw, cx, cy, half_r, [0.26, 0.17, 0.03, 0.55]);
+
+    // Crisp 1px decision boundary axes.
+    draw.add_line([origin[0] + 4.0, cy], [end[0] - 4.0, cy], EL_AXIS)
+        .thickness(1.0)
+        .build();
+    draw.add_line([cx, origin[1] + 4.0], [cx, end[1] - 4.0], EL_AXIS)
+        .thickness(1.0)
+        .build();
+
+    let (x_lbl, y_lbl) = if profile.bits_per_symbol == 1 {
+        ("Tone Diff", "Orth Noise")
+    } else {
+        ("Bit 1 Axis", "Bit 0 Axis")
+    };
+    draw.add_text([end[0] - 68.0, cy + 3.0], EL_MUTED, x_lbl);
+    draw.add_text([cx + 4.0, origin[1] + 3.0], EL_MUTED, y_lbl);
+
+    // Pixel-snapped square target reticles & Gray-code bit labels.
+    for (tx, ty, bits_label) in profile.ideal_constellation_targets() {
+        let px = (cx + tx * radius).floor();
+        let py = (cy - ty * radius).floor();
+        let target_col = [1.0, 0.90, 0.45, 0.90];
+        draw.add_line([px - 7.0, py], [px + 7.0, py], target_col)
+            .thickness(1.0)
+            .build();
+        draw.add_line([px, py - 7.0], [px, py + 7.0], target_col)
+            .thickness(1.0)
+            .build();
+        draw.add_rect([px - 4.0, py - 4.0], [px + 5.0, py + 5.0], target_col)
+            .build();
+        draw.add_text([px + 7.0, py - 12.0], EL_HOT, bits_label);
+    }
+
+    // Demodulated symbol dots rendered as crisp 2x2 / 3x3 integer-snapped pixel squares.
+    let total = points.len().max(1) as f32;
+    let sym_palette: [[f32; 4]; 4] = [
+        EL_HOT,
+        EL_BRIGHT,
+        EL_ORANGE,
+        [1.00, 0.62, 0.28, 1.0],
+    ];
+    for (idx, pt) in points.iter().enumerate() {
+        let age = (idx as f32 + 1.0) / total;
+        let alpha = 0.22 + 0.78 * age * age;
+        let base_col = if color_by_symbol {
+            sym_palette[(pt.symbol as usize) % sym_palette.len()]
+        } else if pt.evm < 0.18 {
+            EL_HOT
+        } else if pt.evm < 0.42 {
+            EL_ORANGE
+        } else {
+            EL_CRIT
+        };
+        let col = [base_col[0], base_col[1], base_col[2], alpha];
+        let px = (cx + pt.x * radius)
+            .floor()
+            .clamp(origin[0] + 2.0, end[0] - 4.0);
+        let py = (cy - pt.y * radius)
+            .floor()
+            .clamp(origin[1] + 2.0, end[1] - 4.0);
+        let sz = if idx + 12 >= points.len() { 3.0 } else { 2.0 };
+        draw.add_rect([px - 1.0, py - 1.0], [px - 1.0 + sz, py - 1.0 + sz], col)
+            .filled(true)
+            .build();
+    }
+
+    if points.is_empty() {
+        draw.add_text(
+            [(cx - 64.0).floor(), (cy + radius * 0.55).floor()],
+            EL_MUTED,
+            "Waiting for carrier...",
+        );
+    }
+
+    ui.dummy([width, height]);
+}
+
+fn render_node_content(ui: &Ui, node: &NodeTelemetry, accent: [f32; 4]) {
+    ui.text_colored(accent, &node.interface_name);
+    ui.same_line();
+    ui.text_colored(
+        EL_MUTED,
+        format!("| {} -> {}", node.local_ip, node.peer_ip),
+    );
+    ui.separator();
+
+    ui.text(format!(
+        "TX: {:4} pkts  ({:7} B)  {:6.0} bps",
+        node.tx_packets, node.tx_bytes, node.tx_bps
+    ));
+    ui.text(format!(
+        "RX: {:4} pkts  ({:7} B)  {:6.0} bps",
+        node.rx_packets, node.rx_bytes, node.rx_bps
+    ));
+    ui.text_colored(
+        EL_MID,
+        format!(
+            "Q:{:2}  Sync:{:3}  Drop:{}  CRC:{}  Hdr:{}",
+            node.tx_queue_depth, node.sync_locks, node.tx_drops, node.crc_errors, node.header_errors
+        ),
+    );
+}
+
+/// Draw a pixel-snapped aliased circle using integer-quantized segments (no AA blur).
+fn draw_pixel_circle(draw: &imgui::DrawListMut<'_>, cx: f32, cy: f32, radius: f32, color: [f32; 4]) {
+    let steps = ((radius * 1.6) as usize).clamp(24, 96);
+    let mut prev = [(cx + radius).floor(), cy.floor()];
+    for i in 1..=steps {
+        let ang = std::f32::consts::TAU * (i as f32 / steps as f32);
+        let cur = [(cx + ang.cos() * radius).floor(), (cy + ang.sin() * radius).floor()];
+        draw.add_line(prev, cur, color).thickness(1.0).build();
+        prev = cur;
+    }
+}
+
+fn render_copyable_cmd(
+    ui: &Ui,
+    id: &'static str,
+    label: &str,
+    cmd: &str,
+    state: &mut DashboardState,
+) {
+    let avail_w = ui.content_region_avail()[0];
+    let label_w = 68.0;
+    let btn_w = 48.0;
+    let input_w = (avail_w - label_w - btn_w - 12.0).max(120.0);
+
+    ui.text_colored(EL_MUTED, format!("{:<8}", label));
+    ui.same_line_with_pos(label_w);
+
+    let mut buf = cmd.to_string();
+    ui.set_next_item_width(input_w);
+    ui.input_text(format!("##cmd_{}", id), &mut buf)
+        .read_only(true)
+        .build();
+
+    ui.same_line();
+    let is_copied = state
+        .copied_hint
+        .map(|(k, until)| k == id && Instant::now() < until)
+        .unwrap_or(false);
+    let btn_lbl = if is_copied {
+        format!("OK##cp_{}", id)
+    } else {
+        format!("Copy##cp_{}", id)
+    };
+    if ui.button_with_size(&btn_lbl, [btn_w, 0.0]) {
+        ui.set_clipboard_text(cmd);
+        state.copied_hint = Some((id, Instant::now() + std::time::Duration::from_millis(1200)));
+    }
+}
+
+fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState) {
+    ui.text_colored(EL_HOT, "MODEM-TUN — QUICK GUIDE");
+    ui.text_colored(
+        EL_MUTED,
+        "Click [Copy] or select any command field and press Cmd+C.",
+    );
+    ui.separator();
+
+    ui.text_colored(EL_HOT, "1. Single-Mac Loopback (BlackHole 2ch, sudo)");
+    render_copyable_cmd(
+        ui,
+        "lb_start",
+        "Start",
+        "sudo ./target/release/modem-tun loopback --monitor",
+        state,
+    );
+    render_copyable_cmd(ui, "lb_ping", "Ping", "ping -c 5 10.66.0.2", state);
+    render_copyable_cmd(
+        ui,
+        "lb_http",
+        "HTTP",
+        "python3 -m http.server --bind 10.66.1.1 8080",
+        state,
+    );
+    render_copyable_cmd(ui, "lb_curl", "Curl", "curl -v http://10.66.0.2:8080/", state);
+    render_copyable_cmd(ui, "lb_nc_s", "NC Srv", "nc -l 10.66.1.1 9000", state);
+    render_copyable_cmd(ui, "lb_nc_c", "NC Cli", "nc 10.66.0.2 9000", state);
+
+    ui.spacing();
+    ui.text_colored(EL_HOT, "2. Two-Machine Mode (Cable or Speakers + Mic)");
+    render_copyable_cmd(
+        ui,
+        "n_call",
+        "Caller",
+        "sudo ./target/release/modem-tun node --role caller --duplex fdd-mono --preset classic1200 --monitor",
+        state,
+    );
+    render_copyable_cmd(
+        ui,
+        "n_ans",
+        "Answer",
+        "sudo ./target/release/modem-tun node --role answerer --duplex fdd-mono --preset classic1200 --monitor",
+        state,
+    );
+
+    ui.spacing();
+    ui.text_colored(EL_HOT, "3. Acoustic Interference Test (BlackHole 2ch)");
+    render_copyable_cmd(
+        ui,
+        "jam_say",
+        "Voice",
+        "say -a \"BlackHole 2ch\" \"Testing acoustic interference on the modem line\"",
+        state,
+    );
+
+    ui.spacing();
+    ui.text_colored(EL_HOT, "4. Dry-Run & Constellation Demo (No sudo)");
+    ui.text("  Select 'Virtual Wire' + 'Dry-Run (No TUN)', click DIAL / CONNECT,");
+    ui.text("  click 'Burst x4', and drag SNR slider to observe EVM & clusters.");
+
+    ui.spacing();
+    ui.text_colored(EL_HOT, "5. Status LEDs & Layout");
+    ui.text("  PWR: Power   OH: Off-Hook   CD: Carrier   TXD/RXD: Data   ERR: CRC");
+    ui.text("  Drag window titles to dock, split, or tab. Layout -> Default Layout resets.");
+
+    ui.separator();
+    ui.text_colored(
+        EL_MUTED,
+        format!(
+            "Mode: {} | Preset: {} | MTU: {}",
+            if engine.config.is_loopback {
+                "Loopback"
+            } else {
+                engine.config.node_role.label()
+            },
+            engine.config.preset.label(),
+            engine.config.mtu
+        ),
+    );
+}
+
+fn render_packets_content(
+    ui: &Ui,
+    engine: &ModemEngine,
+    snap: &TelemetrySnapshot,
+    state: &mut DashboardState,
+) {
+    ui.checkbox("Auto-scroll##pkts", &mut state.auto_scroll_packets);
+    ui.same_line();
+    if ui.small_button("Clear##pkts_clr") {
+        engine.telemetry.clear_packets();
+    }
+    ui.same_line();
+    ui.text_colored(EL_MUTED, format!("{} frames", snap.packets.len()));
+
+    let flags = TableFlags::BORDERS | TableFlags::ROW_BG | TableFlags::SCROLL_Y | TableFlags::RESIZABLE;
+    let avail = ui.content_region_avail();
+    if let Some(_t) = ui.begin_table_with_sizing("##pkt_table", 7, flags, avail, 0.0) {
+        ui.table_setup_column_with(imgui::TableColumnSetup {
+            name: "Time",
+            flags: TableColumnFlags::WIDTH_FIXED,
+            init_width_or_weight: 62.0,
+            ..Default::default()
+        });
+        ui.table_setup_column_with(imgui::TableColumnSetup {
+            name: "Dir",
+            flags: TableColumnFlags::WIDTH_FIXED,
+            init_width_or_weight: 76.0,
+            ..Default::default()
+        });
+        ui.table_setup_column_with(imgui::TableColumnSetup {
+            name: "Proto",
+            flags: TableColumnFlags::WIDTH_FIXED,
+            init_width_or_weight: 56.0,
+            ..Default::default()
+        });
+        ui.table_setup_column_with(imgui::TableColumnSetup {
+            name: "Summary",
+            flags: TableColumnFlags::WIDTH_STRETCH,
+            init_width_or_weight: 1.0,
+            ..Default::default()
+        });
+        ui.table_setup_column_with(imgui::TableColumnSetup {
+            name: "Size",
+            flags: TableColumnFlags::WIDTH_FIXED,
+            init_width_or_weight: 52.0,
+            ..Default::default()
+        });
+        ui.table_setup_column_with(imgui::TableColumnSetup {
+            name: "Air",
+            flags: TableColumnFlags::WIDTH_FIXED,
+            init_width_or_weight: 62.0,
+            ..Default::default()
+        });
+        ui.table_setup_column_with(imgui::TableColumnSetup {
+            name: "CRC",
+            flags: TableColumnFlags::WIDTH_FIXED,
+            init_width_or_weight: 42.0,
+            ..Default::default()
+        });
+        ui.table_headers_row();
+
+        for pkt in &snap.packets {
+            ui.table_next_row();
+            ui.table_next_column();
+            ui.text_colored(EL_MUTED, format!("{:6.2}s", pkt.timestamp_sec));
+            ui.table_next_column();
+            ui.text(&pkt.direction);
+            ui.table_next_column();
+            ui.text_colored(EL_HOT, &pkt.protocol);
+            ui.table_next_column();
+            ui.text(&pkt.summary);
+            ui.table_next_column();
+            ui.text(format!("{} B", pkt.size_bytes));
+            ui.table_next_column();
+            ui.text_colored(EL_MID, format!("{:.0} ms", pkt.airtime_ms));
+            ui.table_next_column();
+            if pkt.crc_ok {
+                ui.text_colored(EL_HOT, "OK");
+            } else {
+                ui.text_colored(EL_CRIT, "BAD");
+            }
+        }
+
+        if state.auto_scroll_packets && ui.scroll_y() >= ui.scroll_max_y() - 20.0 {
+            ui.set_scroll_here_y();
+        }
+    }
+}
+
+fn render_logs_content(
+    ui: &Ui,
+    engine: &ModemEngine,
+    snap: &TelemetrySnapshot,
+    state: &mut DashboardState,
+) {
+    ui.checkbox("Auto-scroll##logs", &mut state.auto_scroll_logs);
+    ui.same_line();
+    if ui.small_button("Clear##logs_clr") {
+        engine.telemetry.clear_logs();
+    }
+    ui.same_line();
+    ui.text_colored(EL_MUTED, format!("{} entries", snap.logs.len()));
+
+    ui.child_window("##log_scroll").border(true).build(|| {
+        for line in &snap.logs {
+            ui.text(line);
+        }
+        if state.auto_scroll_logs && ui.scroll_y() >= ui.scroll_max_y() - 20.0 {
+            ui.set_scroll_here_y();
+        }
+    });
+}
