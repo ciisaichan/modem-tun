@@ -230,11 +230,11 @@ pub enum Vx1Tier {
     VbPstn4800,
     /// Robust wideband fallback: 8,000 Bd QPSK (1.8-11.0 kHz), 16,000 bps.
     T1Robust16k,
-    /// Wideband 16-QAM: 8,000 Bd 16-Square QAM (1.8-11.0 kHz), 32,000 bps.
+    /// Wideband 16-QAM: 8,000 Bd 16-Square QAM (1.4-10.6 kHz), 32,000 bps.
     T2Wide32k,
-    /// Hi-Fi 32-QAM: 12,000 Bd 32-Cross QAM (2.7-16.5 kHz), 60,000 bps.
+    /// Hi-Fi 32-QAM: 12,000 Bd 32-Cross QAM (1.1-14.9 kHz), 60,000 bps.
     T3HiFi60k,
-    /// Full 44.1 kHz passband Turbo 32-QAM: 16,000 Bd 32-Cross QAM (1.4-19.8 kHz), 80,000 bps.
+    /// Full 44.1 kHz passband Turbo 32-QAM: 16,000 Bd 32-Cross QAM (0.8-19.2 kHz), 80,000 bps.
     T4Turbo80k,
 }
 
@@ -650,7 +650,7 @@ pub enum ModemPreset {
     /// ITU-T V.32 (9600): 9600 bps 16-QAM (2400 Bd, 1800 Hz, RRC alpha=0.15).
     #[value(name = "v32-9600")]
     V32_9600,
-    /// V.X1 HyperBand v1.0 (Modern 44.1 kHz PC Audio): up to 80,000 bps adaptive 32-Cross QAM (1.4-19.8 kHz).
+    /// V.X1 HyperBand v1.0 (Modern 44.1 kHz PC Audio): up to 80,000 bps adaptive 32-Cross QAM (0.8-19.2 kHz).
     #[value(name = "vx1")]
     Vx1HyperBand,
     /// V.X2 HyperOFDM v2.0 (Shannon-pushing PC Audio): 512-pt DMT-OFDM + 1024-QAM + QC-LDPC (~169k net / 193k raw mono).

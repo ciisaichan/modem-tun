@@ -368,11 +368,11 @@ pub fn gen_vx1_wideband_comb(secs: f32) -> Vec<f32> {
         raw.push(acc);
     }
 
-    // Target RMS ~0.42 (matching nominal data signal level so SNR readings align directly).
+    // Target RMS ~0.26 / peak <= 0.62 (matching V.X2 sounder headroom so real analog inputs never clip).
     let rms = (raw.iter().map(|s| s * s).sum::<f32>() / raw.len().max(1) as f32)
         .sqrt()
         .max(1e-6);
-    let gain = (0.42 / rms).min(0.88 / peak);
+    let gain = (0.26 / rms).min(0.62 / peak);
     for (i, sample) in raw.iter_mut().enumerate() {
         let env = edge_envelope(i, total, ramp);
         *sample = (*sample * gain) * env;
@@ -565,21 +565,47 @@ struct Vx1RawBlockStats {
     all_not_mean: f32,
 }
 
+/// Compute Hann-windowed tone mean-square power (`A^2 / 2` for a pure sine) over `samples`.
+///
+/// A Hann window suppresses out-of-bin spectral leakage by >60 dB at `±500 Hz` even under
+/// `±100 ppm` hardware crystal mismatch between independent TX/RX audio devices.
+fn hann_tone_power(samples: &[f32], freq_hz: f64, sr: f64) -> f32 {
+    let n = samples.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let w = TAU64 * freq_hz / sr;
+    let wn = TAU64 / n as f64;
+    let mut re = 0.0f64;
+    let mut im = 0.0f64;
+    let mut sum_w = 0.0f64;
+    for (i, &x) in samples.iter().enumerate() {
+        let win = 0.5 * (1.0 - (wn * i as f64).cos());
+        let xw = (x as f64) * win;
+        let ang = w * (i as f64);
+        re += xw * ang.cos();
+        im += xw * ang.sin();
+        sum_w += win;
+    }
+    (2.0 * (re * re + im * im) / (sum_w * sum_w).max(1e-12)) as f32
+}
+
 fn measure_vx1_comb_raw(samples: &[f32]) -> Option<Vx1RawBlockStats> {
     if samples.len() < 960 {
         return None;
     }
     let block = &samples[..960];
     let (total_e, rms) = block_energy_and_rms(block);
-    if rms < 0.015 {
+    if rms < 0.012 {
         return None;
     }
+    let mean_sq = total_e / block.len() as f32;
 
     let sr = SAMPLE_RATE as f64;
     let mean_h = |hs: &[usize]| -> (f32, f32) {
         let mut sum = 0.0f32;
         for &h in hs {
-            sum += dft_power(block, (h as f64) * 500.0, sr);
+            sum += hann_tone_power(block, (h as f64) * 500.0, sr);
         }
         (sum, sum / hs.len() as f32)
     };
@@ -595,7 +621,7 @@ fn measure_vx1_comb_raw(samples: &[f32]) -> Option<Vx1RawBlockStats> {
 
     // Reject single tones (X-WAKE), dual tones (DTMF/X-ANS), and chirps: a true wideband comb
     // excites at least 4 of the 6 low-band reference tones simultaneously (even under PSTN filtering!).
-    let low_tones: [f32; 6] = VX1_LOW_ACTIVE.map(|h| dft_power(block, (h as f64) * 500.0, sr));
+    let low_tones: [f32; 6] = VX1_LOW_ACTIVE.map(|h| hann_tone_power(block, (h as f64) * 500.0, sr));
     let low_peak = low_tones.iter().copied().fold(0.0f32, f32::max);
     let active_low_count = low_tones
         .iter()
@@ -610,9 +636,9 @@ fn measure_vx1_comb_raw(samples: &[f32]) -> Option<Vx1RawBlockStats> {
     let all_not_mean = (low_ns + mid_ns + upper_ns + ultra_ns) / 8.0;
 
     // Require clear comb concentration and active-to-notch contrast (also works if PSTN filtered!).
-    let energy_ratio = all_act_sum / (total_e + 1e-9);
+    let energy_ratio = all_act_sum / (mean_sq + 1e-9);
     let has_contrast = all_act_mean > all_not_mean * 3.0 || low_act > low_not * 3.0;
-    if energy_ratio < 0.22 || !has_contrast {
+    if energy_ratio < 0.20 || !has_contrast {
         return None;
     }
 
@@ -631,22 +657,30 @@ fn measure_vx1_comb_raw(samples: &[f32]) -> Option<Vx1RawBlockStats> {
 }
 
 fn finalize_vx1_probe(blocks: &[Vx1RawBlockStats]) -> Vx1LineProbeResult {
-    let n = blocks.len().max(1) as f32;
-    let low_act = blocks.iter().map(|b| b.low_act).sum::<f32>() / n;
-    let low_not = blocks.iter().map(|b| b.low_not).sum::<f32>() / n;
-    let mid_act = blocks.iter().map(|b| b.mid_act).sum::<f32>() / n;
-    let mid_not = blocks.iter().map(|b| b.mid_not).sum::<f32>() / n;
-    let upper_act = blocks.iter().map(|b| b.upper_act).sum::<f32>() / n;
-    let upper_not = blocks.iter().map(|b| b.upper_not).sum::<f32>() / n;
-    let ultra_act = blocks.iter().map(|b| b.ultra_act).sum::<f32>() / n;
-    let ultra_not = blocks.iter().map(|b| b.ultra_not).sum::<f32>() / n;
-    let all_act_sum = blocks.iter().map(|b| b.all_act_sum).sum::<f32>() / n;
-    let all_not_mean = blocks.iter().map(|b| b.all_not_mean).sum::<f32>() / n;
+    // Trim first and last detected blocks when enough interior blocks exist so burst ramp edges
+    // cannot leak broadband energy into the notch bins.
+    let slice = if blocks.len() >= 4 {
+        &blocks[1..blocks.len() - 1]
+    } else {
+        blocks
+    };
+    let n = slice.len().max(1) as f32;
+    let low_act = slice.iter().map(|b| b.low_act).sum::<f32>() / n;
+    let low_not = slice.iter().map(|b| b.low_not).sum::<f32>() / n;
+    let mid_act = slice.iter().map(|b| b.mid_act).sum::<f32>() / n;
+    let mid_not = slice.iter().map(|b| b.mid_not).sum::<f32>() / n;
+    let upper_act = slice.iter().map(|b| b.upper_act).sum::<f32>() / n;
+    let upper_not = slice.iter().map(|b| b.upper_not).sum::<f32>() / n;
+    let ultra_act = slice.iter().map(|b| b.ultra_act).sum::<f32>() / n;
+    let ultra_not = slice.iter().map(|b| b.ultra_not).sum::<f32>() / n;
+    let all_act_sum = slice.iter().map(|b| b.all_act_sum).sum::<f32>() / n;
+    let all_not_mean = slice.iter().map(|b| b.all_not_mean).sum::<f32>() / n;
 
-    // 960 samples => 480 positive DFT bins; full-band noise = 480 * mean_notch_power.
+    // For a 960-sample Hann window (ENBW = 1.5 bins), each notch measures `(3 / 960) * sigma_n^2`,
+    // so full-band white noise variance is exactly `320.0 * mean_notch_power`.
     let sub_snr = |act: f32, not: f32| -> f32 {
-        let sig = (VX1_ALL_ACTIVE_COUNT as f32 * (act - not)).max(1e-9);
-        let noise = (480.0 * not).max(1e-9);
+        let sig = (VX1_ALL_ACTIVE_COUNT as f32 * (act - not)).max(1e-12);
+        let noise = (320.0 * not).max(1e-12);
         (10.0 * (sig / noise).log10()).clamp(0.0, 50.0)
     };
 
@@ -655,21 +689,21 @@ fn finalize_vx1_probe(blocks: &[Vx1RawBlockStats]) -> Vx1LineProbeResult {
     let snr_upper_db = sub_snr(upper_act, upper_not);
     let snr_ultra_db = sub_snr(ultra_act, ultra_not);
 
-    let overall_sig = (all_act_sum - VX1_ALL_ACTIVE_COUNT as f32 * all_not_mean).max(1e-9);
-    let overall_noise = (480.0 * all_not_mean).max(1e-9);
+    let overall_sig = (all_act_sum - VX1_ALL_ACTIVE_COUNT as f32 * all_not_mean).max(1e-12);
+    let overall_noise = (320.0 * all_not_mean).max(1e-12);
     let overall_snr_db = (10.0 * (overall_sig / overall_noise).log10()).clamp(0.0, 50.0);
 
     // Measure high-band attenuation relative to the reference low band (`0.5..3.5 kHz`) to find `fmax`.
-    let ref_pow = low_act.max(1e-9);
-    let mid_drop_db = 10.0 * (mid_act.max(1e-9) / ref_pow).log10();
-    let upper_drop_db = 10.0 * (upper_act.max(1e-9) / ref_pow).log10();
-    let ultra_drop_db = 10.0 * (ultra_act.max(1e-9) / ref_pow).log10();
+    let ref_pow = low_act.max(1e-12);
+    let mid_drop_db = 10.0 * (mid_act.max(1e-12) / ref_pow).log10();
+    let upper_drop_db = 10.0 * (upper_act.max(1e-12) / ref_pow).log10();
+    let ultra_drop_db = 10.0 * (ultra_act.max(1e-12) / ref_pow).log10();
 
     let fmax_hz = if mid_drop_db < -16.0 {
         3_500.0
     } else if upper_drop_db < -16.0 {
         11_000.0
-    } else if ultra_drop_db < -16.0 {
+    } else if ultra_drop_db < -18.0 {
         16_500.0
     } else {
         19_500.0
