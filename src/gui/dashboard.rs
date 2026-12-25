@@ -40,6 +40,7 @@ const WIN_NODE_B: &str = "Node B (Answerer)";
 const WIN_PACKETS: &str = "Packets";
 const WIN_LOGS: &str = "Event Log";
 const WIN_HELP: &str = "Help";
+const WIN_ABOUT: &str = "About";
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ConstellationSource {
@@ -84,6 +85,7 @@ pub struct DashboardState {
     pub show_packets: bool,
     pub show_logs: bool,
     pub show_help: bool,
+    pub show_about: bool,
     pub copied_hint: Option<(&'static str, Instant)>,
 }
 
@@ -111,6 +113,7 @@ impl Default for DashboardState {
             show_packets: true,
             show_logs: true,
             show_help: false,
+            show_about: false,
             copied_hint: None,
         }
     }
@@ -328,6 +331,18 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
                 render_help_content(ui, engine, state);
             });
         state.show_help = open;
+    }
+
+    if state.show_about {
+        let mut open = state.show_about;
+        let mut close_clicked = false;
+        ui.window(WIN_ABOUT)
+            .size([560.0, 355.0], imgui::Condition::FirstUseEver)
+            .opened(&mut open)
+            .build(|| {
+                render_about_content(ui, &mut close_clicked);
+            });
+        state.show_about = open && !close_clicked;
     }
 }
 
@@ -605,6 +620,8 @@ fn render_main_menu_bar(
 
         ui.menu("Help", || {
             ui.checkbox("Usage & Commands", &mut state.show_help);
+            ui.separator();
+            ui.checkbox("About MODEM-TUN", &mut state.show_about);
         });
 
         ui.separator();
@@ -2056,7 +2073,7 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
         if let Some(_t) = ui.tab_item("Quick Start") {
             ui.text_colored(EL_HOT, "1. Dry-Run Demo (Any OS, No Admin / No Cable)");
             ui.text_wrapped(
-                "Select 'Virtual Wire' + 'Dry-Run (No TUN)', choose any preset (e.g. V.29, V.32, or V.X1 HyperBand 80k), click DIAL / CONNECT, then click 'Burst x4' and drag the SNR slider.",
+                "Select 'Virtual Wire' + 'Dry-Run (No TUN)', choose any preset (e.g. V.29, V.32, V.X1 80k, or V.X2 HyperOFDM 170k), click DIAL / CONNECT, then click 'Burst x4' and drag the SNR slider.",
             );
             ui.spacing();
 
@@ -2097,21 +2114,21 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
                 ui,
                 "mac_vx2",
                 "V.X2",
-                "sudo ./target/release/modem-tun loopback --preset vx2 --mtu 1500 --monitor",
+                "sudo modem-tun loopback --preset vx2 --mtu 1500 --monitor",
                 state,
             );
             render_copyable_cmd(
                 ui,
                 "mac_lb",
                 "V.X1",
-                "sudo ./target/release/modem-tun loopback --preset vx1 --monitor",
+                "sudo modem-tun loopback --preset vx1 --monitor",
                 state,
             );
             render_copyable_cmd(
                 ui,
                 "mac_v32",
                 "V.32",
-                "sudo ./target/release/modem-tun loopback --preset v32-9600 --monitor",
+                "sudo modem-tun loopback --preset v32-9600 --monitor",
                 state,
             );
             ui.spacing();
@@ -2136,16 +2153,23 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
             ui.text_wrapped("3. Launch from an Administrator PowerShell:");
             render_copyable_cmd(
                 ui,
+                "win_vx2",
+                "V.X2",
+                "modem-tun.exe loopback --preset vx2 --mtu 1500 --monitor",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
                 "win_lb",
-                "Loopback",
-                ".\\target\\release\\modem-tun.exe loopback --preset vx1 --monitor",
+                "V.X1",
+                "modem-tun.exe loopback --preset vx1 --monitor",
                 state,
             );
             render_copyable_cmd(
                 ui,
                 "win_dry",
                 "Dry-Run",
-                ".\\target\\release\\modem-tun.exe loopback --no-tun --virtual-wire --monitor",
+                "modem-tun.exe loopback --no-tun --virtual-wire --monitor",
                 state,
             );
             render_copyable_cmd(
@@ -2174,14 +2198,14 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
                 ui,
                 "lin_cap",
                 "SetCap",
-                "sudo setcap cap_net_admin+eip ./target/release/modem-tun",
+                "sudo setcap cap_net_admin+eip modem-tun",
                 state,
             );
             render_copyable_cmd(
                 ui,
                 "lin_lb",
-                "Loopback",
-                "sudo ./target/release/modem-tun loopback --preset vx1 --monitor",
+                "V.X2",
+                "sudo modem-tun loopback --preset vx2 --mtu 1500 --monitor",
                 state,
             );
             ui.text_wrapped(
@@ -2204,19 +2228,19 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
                 ui,
                 "sm_fdd_a",
                 "Answer",
-                "sudo ./target/release/modem-tun node --role answerer --preset v22bis --duplex fdd-mono --rx-agc",
+                "sudo modem-tun node --role answerer --preset v22bis --duplex fdd-mono --rx-agc",
                 state,
             );
             render_copyable_cmd(
                 ui,
                 "sm_fdd_c",
                 "Caller",
-                "sudo ./target/release/modem-tun node --role caller --preset v22bis --duplex fdd-mono --rx-agc",
+                "sudo modem-tun node --role caller --preset v22bis --duplex fdd-mono --rx-agc",
                 state,
             );
 
             ui.spacing();
-            ui.text_colored(EL_HOT, "Option B: Half-Duplex Mono Acoustic (V.32 / V.X1 HyperBand)");
+            ui.text_colored(EL_HOT, "Option B: Half-Duplex Mono Acoustic (V.32 / V.X1 / V.X2)");
             ui.text_wrapped(
                 "Uses TX-mutes-RX Echo Blanking (default 260 ms) + Carrier Sense so single-band high-speed modes never loop their own speaker echo:",
             );
@@ -2224,14 +2248,14 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
                 ui,
                 "sm_hd_a",
                 "Answer",
-                "sudo ./target/release/modem-tun node --role answerer --preset vx1 --duplex half-duplex-mono --rx-agc",
+                "sudo modem-tun node --role answerer --preset vx2 --duplex half-duplex-mono --rx-agc",
                 state,
             );
             render_copyable_cmd(
                 ui,
                 "sm_hd_c",
                 "Caller",
-                "sudo ./target/release/modem-tun node --role caller --preset vx1 --duplex half-duplex-mono --rx-agc",
+                "sudo modem-tun node --role caller --preset vx2 --duplex half-duplex-mono --rx-agc",
                 state,
             );
 
@@ -2256,6 +2280,55 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
         engine.config.duplex.label(),
         engine.config.mtu
     ));
+}
+
+fn render_about_content(ui: &Ui, close_clicked: &mut bool) {
+    ui.text_colored(EL_HOT, format!("MODEM-TUN v{}", env!("CARGO_PKG_VERSION")));
+    ui.text_colored(
+        EL_BRIGHT,
+        "Cross-Platform IP-over-Audio Acoustic & Wideband Modem",
+    );
+    ui.separator();
+
+    ui.text_colored(EL_HOT, "CREDITS & AUTHORS");
+    ui.bullet_text("ciisaichan  - Project Creator, Concept, Direction & Hardware Testing");
+    ui.bullet_text("Gemini Neon - Co-Author, DSP / OFDM / QC-LDPC / GUI Engineering");
+    ui.spacing();
+
+    ui.text_colored(EL_HOT, "MODEM STANDARDS & ORIGINAL PROTOCOLS");
+    ui.text_wrapped(
+        "Historical PSTN: Bell 103, ITU-T V.21, Bell 202, V.22, V.22bis, V.29, V.32 & live V.8/V.34 acoustic handshakes.",
+    );
+    ui.text_wrapped(
+        "Modern Wideband: V.X1 HyperBand v1.0 (80 kbps 32-Cross QAM) & V.X2 HyperOFDM v2.0 (169k net / 193k raw 1024-QAM DMT-OFDM + QC-LDPC).",
+    );
+    ui.spacing();
+
+    ui.text_colored(EL_HOT, "ACKNOWLEDGEMENTS");
+    ui.bullet_text("Dear ImGui, imgui-rs, imgui-wgpu, wgpu & winit (Docking UI)");
+    ui.bullet_text("cpal, ringbuf, rustfft, crc32fast & clap (Audio & DSP Stack)");
+    ui.bullet_text("BlackHole (Existential Audio), Wintun (WireGuard), VB-Cable & PipeWire");
+    ui.bullet_text("Inspired by minimodem, Bell Labs & ITU-T V-series specifications");
+    ui.spacing();
+
+    ui.separator();
+    ui.text_colored(
+        EL_MUTED,
+        format!(
+            "Built with Rust | Target OS: {} ({})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ),
+    );
+    ui.spacing();
+    let btn_w = 88.0;
+    let avail = ui.content_region_avail()[0];
+    if avail > btn_w {
+        ui.set_cursor_pos([ui.cursor_pos()[0] + avail - btn_w, ui.cursor_pos()[1]]);
+    }
+    if ui.button_with_size("Close##about_close", [btn_w, 0.0]) {
+        *close_clicked = true;
+    }
 }
 
 fn render_packets_content(

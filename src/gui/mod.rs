@@ -900,5 +900,18 @@ mod ui_snapshot_tests {
             900,
             &dir_path.join("09_cjk_device_fallback.png"),
         );
+
+        // Verify About window layout & credits rendering.
+        let mut about_engine = build_populated_engine(ModemPreset::Vx2HyperOfdm, DuplexMode::StereoSplit);
+        let mut about_state = DashboardState::default();
+        about_state.fft_voiceband_zoom = false;
+        about_state.show_about = true;
+        render_dashboard_to_png(
+            &mut about_engine,
+            &mut about_state,
+            1420,
+            900,
+            &dir_path.join("11_about_window.png"),
+        );
     }
 }

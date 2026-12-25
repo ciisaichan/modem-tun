@@ -1408,6 +1408,7 @@ impl ModemDemodulator for OfdmDemodulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::f32::consts::TAU;
     use crate::audio::coreaudio::StreamingResampler;
     use crate::audio::SoftAgc;
     use crate::config::LdpcRate;
