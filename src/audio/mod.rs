@@ -3,6 +3,8 @@
 //! in-memory 48 kHz Virtual Wire channel simulator with live AWGN SNR simulation.
 
 pub mod coreaudio;
+pub mod devices;
+pub mod resampler;
 pub mod virtual_wire;
 
 use ringbuf::traits::Split;
