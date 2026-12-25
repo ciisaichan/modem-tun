@@ -1043,7 +1043,7 @@ impl QamDemodulator {
     }
 
     /// Process one data symbol using 9-tap Complex LMS Equalizer, 2nd-order Costas PLL,
-    /// and zero-self-noise 2nd-order Mueller-Müller Timing Error Detector (MM-TED).
+    /// decision-directed baseband AGC, and zero-self-noise Mueller-Müller TED.
     #[allow(clippy::too_many_arguments)]
     fn step_tracking_symbol(
         &self,
@@ -1051,7 +1051,7 @@ impl QamDemodulator {
         sps_est: &mut f64,
         phase_hat: &mut f64,
         freq_hat: &mut f64,
-        gain_hat: f32,
+        gain_hat: &mut f32,
         eq_re: &mut [f32; EQ_TAPS],
         eq_im: &mut [f32; EQ_TAPS],
         prev_phase_state: &mut u8,
@@ -1059,7 +1059,7 @@ impl QamDemodulator {
         prev_c: &mut (f32, f32),
     ) -> (u8, ConstellationPoint) {
         let sps = self.profile.samples_per_symbol as f64;
-        let inv_g = 1.0 / gain_hat.max(1e-5);
+        let inv_g = 1.0 / (*gain_hat).max(1e-5);
         let cos_p = (-*phase_hat).cos() as f32;
         let sin_p = (-*phase_hat).sin() as f32;
 
@@ -1087,25 +1087,33 @@ impl QamDemodulator {
         *prev_phase_state = next_phase_state;
 
         // Gentle decision-directed side-tap adaptation (slightly softer for denser 32-Cross QAM).
-        let (eq_mu, pll_kp, pll_ki, ted_kp, ted_ki) = match self.profile.scheme {
-            QamScheme::Cross32 => (0.0025f32, 0.032f64, 0.0008f64, 0.018f64, 0.00035f64),
-            _ => (0.004f32, 0.045f64, 0.0012f64, 0.025f64, 0.0005f64),
+        let (eq_mu, pll_kp, pll_ki, ted_kp, ted_ki, agc_kp) = match self.profile.scheme {
+            QamScheme::Cross32 => (0.0025f32, 0.032f64, 0.0008f64, 0.018f64, 0.00035f64, 0.025f32),
+            _ => (0.004f32, 0.045f64, 0.0012f64, 0.025f64, 0.0005f64, 0.045f32),
         };
         let ei = ci - yi;
         let eq = cq - yq;
         let step = eq_mu / (x_pow + 0.5);
         for m in 0..EQ_TAPS {
-            eq_re[m] = (eq_re[m] + step * (ei * x_re[m] + eq * x_im[m])).clamp(-2.5, 2.5);
+            // Keep center tap `(eq_re[EQ_HALF], eq_im[EQ_HALF])` anchored so equalizer side-taps
+            // track ISI cleanly without fighting `gain_hat` or the Costas `phase_hat` loop.
             if m != EQ_HALF {
+                eq_re[m] = (eq_re[m] + step * (ei * x_re[m] + eq * x_im[m])).clamp(-2.5, 2.5);
                 eq_im[m] = (eq_im[m] + step * (eq * x_re[m] - ei * x_im[m])).clamp(-2.5, 2.5);
             }
         }
 
-        // 2nd-order decision-directed Costas carrier phase & frequency loop.
-        let c_pow = (ci * ci + cq * cq).max(0.15);
-        let phase_err = (((yq * ci - yi * cq) / c_pow) as f64).clamp(-0.5, 0.5);
+        // 2nd-order decision-directed Costas carrier phase & frequency loop + ML-weighted radial AGC.
+        let c_pow_exact = (ci * ci + cq * cq).max(1e-4);
+        let phase_err = (((yq * ci - yi * cq) / c_pow_exact.max(0.15)) as f64).clamp(-0.5, 0.5);
         *freq_hat = (*freq_hat + pll_ki * phase_err).clamp(-0.05, 0.05);
         *phase_hat += pll_kp * phase_err + *freq_hat;
+
+        // Unbiased radial gain error weighted by symbol energy `|c|^2`: zero bias on inner rings
+        // (V.29 16-Star has |c|^2 = 0.08, 32-Cross QAM has |c|^2 = 0.059) while prioritizing
+        // high-SNR outer constellation points.
+        let amp_err = ((yi * ci + yq * cq) - c_pow_exact).clamp(-0.35, 0.35);
+        *gain_hat = (*gain_hat * (1.0 + agc_kp * amp_err)).max(1e-5);
 
         // Decision-Directed Mueller-Müller Timing Error Detector (zero pattern self-noise on 16/32-QAM!).
         // `e_mm = Re(prev_c* * y - c* * prev_y)` is negative when sampling late, positive when early.
@@ -1263,7 +1271,7 @@ impl ModemDemodulator for QamDemodulator {
                     mut sps_est,
                     mut phase_hat,
                     mut freq_hat,
-                    gain_hat,
+                    mut gain_hat,
                     mut eq_re,
                     mut eq_im,
                     mut prev_phase_state,
@@ -1294,7 +1302,7 @@ impl ModemDemodulator for QamDemodulator {
                         &mut sps_est,
                         &mut phase_hat,
                         &mut freq_hat,
-                        gain_hat,
+                        &mut gain_hat,
                         &mut eq_re,
                         &mut eq_im,
                         &mut prev_phase_state,
@@ -1359,7 +1367,7 @@ impl ModemDemodulator for QamDemodulator {
                     mut sps_est,
                     mut phase_hat,
                     mut freq_hat,
-                    gain_hat,
+                    mut gain_hat,
                     mut eq_re,
                     mut eq_im,
                     mut prev_phase_state,
@@ -1392,7 +1400,7 @@ impl ModemDemodulator for QamDemodulator {
                         &mut sps_est,
                         &mut phase_hat,
                         &mut freq_hat,
-                        gain_hat,
+                        &mut gain_hat,
                         &mut eq_re,
                         &mut eq_im,
                         &mut prev_phase_state,

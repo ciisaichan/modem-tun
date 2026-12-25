@@ -137,53 +137,117 @@ impl LiveAudioParams {
     }
 }
 
-/// Noise-gated soft Automatic Gain Control (AGC) + VU meter envelope tracker for acoustic mic inputs.
+/// Noise-gated, hold-on-silence, dB-slewed soft Automatic Gain Control (AGC) + VU meter tracker.
 ///
-/// Boosts quiet remote speaker signals (e.g. `0.02` RMS across a desk) smoothly toward `~0.35` RMS
-/// without amplifying room background silence below `0.008` RMS.
+/// Designed specifically for high-PAPR burst QAM/FSK modems:
+/// - Targets `0.18` RMS (`~14 dB` peak headroom) so 16-QAM, V.29 16-Star, and 32-Cross QAM
+///   outer rings never hard-clip on clean or weak channels.
+/// - Uses a **symmetric** active-only RMS integrator (no asymmetric quasi-peak pumping).
+/// - **Holds** calibrated gain across idle packet gaps (up to 4 s) instead of resetting toward
+///   1.0 between `ping` / TCP packets.
+/// - Slews gain multiplicatively in dB (`<= 6 dB/s` up, `<= 12 dB/s` down) with a peak-safe
+///   linear gain ceiling (`0.90`) so sudden loud bursts never flat-top clip.
+/// - Tracks the UI VU meter independently (`vu_env_sq`) so the meter drops cleanly during silence.
 #[derive(Clone, Debug)]
 pub struct SoftAgc {
-    env_sq: f32,
+    /// Fast smoothed RMS² exclusively for UI VU meter readout.
+    vu_env_sq: f32,
+    /// Fast activity detector (~4 ms) gating whether carrier/signal is currently present.
+    gate_env_sq: f32,
+    /// Unbiased symmetric RMS² updated only while signal is above the noise gate.
+    agc_rms_sq: f32,
+    /// Consecutive silent samples (used to freeze gain across normal inter-packet gaps).
+    silence_samples: u32,
+    /// Current linear gain applied to RX samples.
     gain: f32,
 }
 
 impl Default for SoftAgc {
     fn default() -> Self {
         Self {
-            env_sq: 0.0,
+            vu_env_sq: 0.0,
+            gate_env_sq: 0.0,
+            agc_rms_sq: 0.0,
+            silence_samples: 0,
             gain: 1.0,
         }
     }
 }
 
 impl SoftAgc {
-    /// Process one sample, returning `(processed_sample, smoothed_rms_before_agc)`.
+    /// Process one 48 kHz sample, returning `(processed_sample, vu_rms_before_agc)`.
     #[inline]
     pub fn process(&mut self, sample: f32, user_gain: f32, agc_enabled: bool) -> (f32, f32) {
         let x = sample * user_gain;
         let p = x * x;
-        // Smooth RMS tracker: ~45 ms attack, ~900 ms release so gain stays rock-steady across
-        // 16-QAM / 32-QAM frames even when local FDD self-echo starts or stops mid-frame!
-        let alpha = if p > self.env_sq { 0.00045 } else { 0.000022 };
-        self.env_sq += alpha * (p - self.env_sq);
-        let rms = self.env_sq.sqrt();
+
+        // 1. Dedicated VU meter envelope (~25 ms attack, ~120 ms release).
+        let vu_alpha = if p > self.vu_env_sq { 0.0008 } else { 0.00018 };
+        self.vu_env_sq += vu_alpha * (p - self.vu_env_sq);
+        let vu_rms = self.vu_env_sq.sqrt();
 
         if !agc_enabled {
             self.gain = 1.0;
-            return (x.clamp(-1.0, 1.0), rms);
+            self.agc_rms_sq = 0.0;
+            self.gate_env_sq = 0.0;
+            self.silence_samples = 0;
+            return (x.clamp(-1.0, 1.0), vu_rms);
         }
 
-        const TARGET_RMS: f32 = 0.34;
-        const NOISE_GATE_RMS: f32 = 0.009;
-        let target_gain = if rms > NOISE_GATE_RMS {
-            (TARGET_RMS / rms).clamp(0.35, 8.0)
+        // 2. Fast signal-presence noise gate (~4 ms window).
+        self.gate_env_sq += 0.005 * (p - self.gate_env_sq);
+        const NOISE_GATE_SQ: f32 = 0.007 * 0.007; // -43 dBFS
+        // Healthy QAM target band with ±2 dB deadband (`0.18..0.28` RMS -> >= 11.5 dB headroom
+        // for 16-QAM, V.29 16-Star, and 32-Cross QAM peaks, zero gain hunting on clean signals).
+        const LOW_TARGET_RMS: f32 = 0.20;
+        const HIGH_TARGET_RMS: f32 = 0.26;
+        const DEADBAND_LO_RMS: f32 = 0.18;
+        const DEADBAND_HI_RMS: f32 = 0.28;
+        const PEAK_CEILING: f32 = 0.90;
+        const HOLD_SILENCE_SAMPLES: u32 = 48_000 * 4; // Hold calibrated gain for 4 s between packets
+        // Bounded multiplicative dB slew rates at 48 kHz:
+        //   +6 dB/s upward  => 10^(6/20 / 48000) - 1 ~= 0.0000144 per sample
+        //  -12 dB/s downward => 1 - 10^(-12/20 / 48000) ~= 0.0000288 per sample
+        const UP_MULT: f32 = 1.0 + 0.0000144;
+        const DOWN_MULT: f32 = 1.0 - 0.0000288;
+        const IDLE_RELAX_MULT: f32 = 0.00001;
+
+        let active = self.gate_env_sq > NOISE_GATE_SQ;
+        if active {
+            self.silence_samples = 0;
+            if self.agc_rms_sq < NOISE_GATE_SQ {
+                // Seed quickly on the very first active samples so RMS starts near truth.
+                self.agc_rms_sq = self.gate_env_sq;
+            } else {
+                // True symmetric RMS estimator (~83 ms) — zero quasi-peak bias!
+                self.agc_rms_sq += 0.00025 * (p - self.agc_rms_sq);
+            }
+            let agc_rms = self.agc_rms_sq.sqrt().max(1e-4);
+            let out_rms = agc_rms * self.gain;
+
+            if out_rms < DEADBAND_LO_RMS {
+                let target_gain = (LOW_TARGET_RMS / agc_rms).clamp(0.20, 8.0);
+                self.gain = (self.gain * UP_MULT).min(target_gain);
+            } else if out_rms > DEADBAND_HI_RMS {
+                let target_gain = (HIGH_TARGET_RMS / agc_rms).clamp(0.20, 8.0);
+                self.gain = (self.gain * DOWN_MULT).max(target_gain);
+            }
         } else {
-            // Gently relax toward 1.0 when silent so ambient room noise is not pumped up.
-            1.0
-        };
-        let g_alpha = if target_gain < self.gain { 0.0005 } else { 0.000018 };
-        self.gain += g_alpha * (target_gain - self.gain);
-        ((x * self.gain).clamp(-0.98, 0.98), rms)
+            self.silence_samples = self.silence_samples.saturating_add(1);
+            if self.silence_samples > HOLD_SILENCE_SAMPLES {
+                // Only after >4 s of continuous silence gently drift back toward unity gain.
+                self.gain += IDLE_RELAX_MULT * (1.0 - self.gain);
+                self.agc_rms_sq *= 0.9999;
+            }
+        }
+
+        // 3. Peak-safe linear gain ceiling: prevent flat-top clipping IMD on sudden loud bursts.
+        let abs_x = x.abs();
+        if abs_x * self.gain > PEAK_CEILING {
+            self.gain = (PEAK_CEILING / abs_x).max(0.15);
+        }
+
+        ((x * self.gain).clamp(-0.98, 0.98), vu_rms)
     }
 }
 
@@ -215,4 +279,92 @@ pub(crate) fn allocate_ring_pairs() -> (
 pub enum ActiveAudioHandle {
     CoreAudio(coreaudio::CoreAudioSession),
     VirtualWire(virtual_wire::VirtualWireSession),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ModemPreset, NodeRole};
+    use crate::dsp::framing::FLAG_IPV4;
+    use crate::dsp::modem::build_tx_rx_modems;
+
+    #[test]
+    fn soft_agc_preserves_zero_clipping_and_low_evm_across_modems_and_levels() {
+        let presets = [
+            ModemPreset::Bell202,
+            ModemPreset::V22bis,
+            ModemPreset::V29_9600,
+            ModemPreset::V32_9600,
+            ModemPreset::Vx1HyperBand,
+        ];
+        // Realistic 576-byte IPv4-sized payload across 31 dB dynamic range (quiet mic to hot overdrive).
+        let payload: Vec<u8> = (0..576).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+
+        for &preset in &presets {
+            for &scale in &[1.0f32, 0.50, 0.20, 0.05, 1.80] {
+                let (mut tx, _) = build_tx_rx_modems(preset, NodeRole::Caller);
+                let (_, mut rx) = build_tx_rx_modems(preset, NodeRole::Answerer);
+                let mut agc = SoftAgc::default();
+
+                // Feed 300 ms idle silence, then 3 frames separated by 600 ms ping-like silence gaps.
+                let mut stream = vec![0.0f32; 48_000 * 3 / 10];
+                for _ in 0..3 {
+                    let frame = tx.modulate_frame(FLAG_IPV4, &payload);
+                    stream.extend(frame.iter().map(|&s| s * scale));
+                    stream.extend(std::iter::repeat_n(0.0f32, 48_000 * 6 / 10));
+                }
+
+                let mut clipped = 0usize;
+                let mut out_pcm = Vec::with_capacity(stream.len());
+                for &s in &stream {
+                    let (y, _vu) = agc.process(s, 1.0, true);
+                    if y.abs() >= 0.979 {
+                        clipped += 1;
+                    }
+                    out_pcm.push(y);
+                }
+
+                let res = rx.process_samples(&out_pcm);
+                let ok_frames = res.frames.iter().filter(|f| f.crc_ok).count();
+                let bad_frames = res.frames.iter().filter(|f| !f.crc_ok).count();
+                let avg_evm = if res.constellation_points.is_empty() {
+                    1.0
+                } else {
+                    res.constellation_points.iter().map(|p| p.evm).sum::<f32>()
+                        / res.constellation_points.len() as f32
+                };
+
+                assert_eq!(
+                    clipped, 0,
+                    "SoftAgc hard-clipped {} samples on {:?} at scale {}",
+                    clipped, preset, scale
+                );
+                assert_eq!(
+                    ok_frames, 3,
+                    "SoftAgc lost frames on {:?} at scale {} (ok={}, bad={}, evm={:.1}%)",
+                    preset,
+                    scale,
+                    ok_frames,
+                    bad_frames,
+                    avg_evm * 100.0
+                );
+                assert_eq!(
+                    bad_frames, 0,
+                    "SoftAgc caused CRC errors on {:?} at scale {} (evm={:.1}%)",
+                    preset,
+                    scale,
+                    avg_evm * 100.0
+                );
+                if !preset.is_fsk() {
+                    assert!(
+                        avg_evm < 0.08,
+                        "SoftAgc QAM EVM too high on {:?} at scale {}: {:.1}%",
+                        preset,
+                        scale,
+                        avg_evm * 100.0
+                    );
+                }
+            }
+        }
+    }
 }
