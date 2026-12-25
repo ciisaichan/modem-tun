@@ -254,7 +254,7 @@ impl FskDemodulator {
             slots: vec![SyncSlot::default(); num_slots],
             state: RxState::Searching { pending_lock: None },
             carrier_detect: false,
-            squelch_env: 0.045,
+            squelch_env: 0.015,
         }
     }
 

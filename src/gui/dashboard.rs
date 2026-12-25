@@ -322,7 +322,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
     if state.show_help {
         let mut open = state.show_help;
         ui.window(WIN_HELP)
-            .size([620.0, 496.0], imgui::Condition::FirstUseEver)
+            .size([650.0, 520.0], imgui::Condition::FirstUseEver)
             .opened(&mut open)
             .build(|| {
                 render_help_content(ui, engine, state);
@@ -712,8 +712,14 @@ fn render_controls_content(
             let selected = preset == engine.config.preset;
             if ui.selectable_config(preset.label()).selected(selected).build() && !selected {
                 engine.config.preset = preset;
-                if !preset.supports_fdd_mono() {
-                    engine.config.duplex = DuplexMode::StereoSplit;
+                let normalized_duplex = engine.config.duplex.normalize_for_preset(preset);
+                if normalized_duplex != engine.config.duplex {
+                    engine.config.duplex = normalized_duplex;
+                    engine.telemetry.push_log(format!(
+                        "Duplex auto-switched to {} for {}",
+                        normalized_duplex.label(),
+                        preset.label()
+                    ));
                 }
                 // Auto-switch FFT span so V.X1 HyperBand's 1.4-19.8 kHz spectrum is immediately visible.
                 state.fft_voiceband_zoom = !preset.is_wideband();
@@ -736,7 +742,7 @@ fn render_controls_content(
     ui.set_next_item_width(-1.0);
     if let Some(_cb) = ui.begin_combo("##duplex", engine.config.duplex.label()) {
         for mode in DuplexMode::ALL {
-            if mode == DuplexMode::FddMono && !engine.config.preset.supports_fdd_mono() {
+            if !mode.is_supported_for(engine.config.preset) {
                 continue;
             }
             let selected = mode == engine.config.duplex;
@@ -755,18 +761,23 @@ fn render_controls_content(
         }
     }
 
-    // Audio Device / Virtual Wire selector.
-    ui.text_colored(EL_MUTED, "Audio");
-    let current_dev_label = if engine.config.virtual_wire {
+    // Audio Output (TX / Speaker) & Input (RX / Mic) or Virtual Wire selectors.
+    ui.text_colored(EL_MUTED, "Audio Out (TX)");
+    let auto_out_lbl = if engine.config.is_loopback {
+        "Auto (Virtual Cable)"
+    } else {
+        "Auto (Default Speaker)"
+    };
+    let current_out_label = if engine.config.virtual_wire {
         "Virtual Wire".to_string()
-    } else if let Some(ref d) = engine.config.preferred_device {
+    } else if let Some(ref d) = engine.config.preferred_output_device {
         d.clone()
     } else {
-        "Auto (BlackHole 2ch)".to_string()
+        auto_out_lbl.to_string()
     };
-    let refresh_w = 52.0;
+    let refresh_w = 48.0;
     ui.set_next_item_width((avail_w - refresh_w - 6.0).max(80.0));
-    if let Some(_cb) = ui.begin_combo("##audio_dev", &current_dev_label) {
+    if let Some(_cb) = ui.begin_combo("##audio_out", &current_out_label) {
         if ui
             .selectable_config("Virtual Wire (Simulator)")
             .selected(engine.config.virtual_wire)
@@ -778,12 +789,12 @@ fn render_controls_content(
             }
         }
         if ui
-            .selectable_config("Auto (BlackHole 2ch)")
-            .selected(!engine.config.virtual_wire && engine.config.preferred_device.is_none())
+            .selectable_config(auto_out_lbl)
+            .selected(!engine.config.virtual_wire && engine.config.preferred_output_device.is_none())
             .build()
         {
             engine.config.virtual_wire = false;
-            engine.config.preferred_device = None;
+            engine.config.preferred_output_device = None;
             if running {
                 if let Err(e) = engine.connect() {
                     state.last_error_banner = Some(e);
@@ -793,10 +804,10 @@ fn render_controls_content(
         let dev_names: Vec<String> = engine.devices.output_devices.clone();
         for name in dev_names {
             let is_sel = !engine.config.virtual_wire
-                && engine.config.preferred_device.as_deref() == Some(name.as_str());
+                && engine.config.preferred_output_device.as_deref() == Some(name.as_str());
             if ui.selectable_config(&name).selected(is_sel).build() {
                 engine.config.virtual_wire = false;
-                engine.config.preferred_device = Some(name);
+                engine.config.preferred_output_device = Some(name);
                 if running {
                     if let Err(e) = engine.connect() {
                         state.last_error_banner = Some(e);
@@ -808,6 +819,91 @@ fn render_controls_content(
     ui.same_line();
     if ui.button_with_size("Scan", [refresh_w, 0.0]) {
         engine.refresh_devices();
+    }
+
+    if !engine.config.virtual_wire {
+        ui.text_colored(EL_MUTED, "Audio In (RX / Mic)");
+        let auto_in_lbl = if engine.config.is_loopback {
+            "Auto (Match Output)"
+        } else {
+            "Auto (Default Mic)"
+        };
+        let current_in_label = engine
+            .config
+            .preferred_input_device
+            .as_deref()
+            .unwrap_or(auto_in_lbl);
+        ui.set_next_item_width(-1.0);
+        if let Some(_cb) = ui.begin_combo("##audio_in", current_in_label) {
+            if ui
+                .selectable_config(auto_in_lbl)
+                .selected(engine.config.preferred_input_device.is_none())
+                .build()
+            {
+                engine.config.preferred_input_device = None;
+                if running {
+                    if let Err(e) = engine.connect() {
+                        state.last_error_banner = Some(e);
+                    }
+                }
+            }
+            let in_names: Vec<String> = engine.devices.input_devices.clone();
+            for name in in_names {
+                let is_sel = engine.config.preferred_input_device.as_deref() == Some(name.as_str());
+                if ui.selectable_config(&name).selected(is_sel).build() {
+                    engine.config.preferred_input_device = Some(name);
+                    if running {
+                        if let Err(e) = engine.connect() {
+                            state.last_error_banner = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Live RX Input Level VU Meter (dBFS) + Mic Gain / Soft AGC for acoustic speaker+mic tuning.
+    let rx_rms = engine
+        .audio_params
+        .get_rx_rms(0)
+        .max(engine.audio_params.get_rx_rms(1));
+    let rx_db = if rx_rms > 1e-4 {
+        (20.0 * rx_rms.log10()).clamp(-48.0, 0.0)
+    } else {
+        -48.0
+    };
+    draw_rx_vu_meter(ui, avail_w, rx_db);
+
+    let mut rx_gain = engine.audio_params.get_rx_gain();
+    let agc_w = 56.0;
+    ui.set_next_item_width((avail_w - agc_w - 6.0).max(80.0));
+    if ui
+        .slider_config("##rx_gain", 0.25, 8.0)
+        .display_format("RX Gain: %.2fx")
+        .build(&mut rx_gain)
+    {
+        engine.config.rx_gain = rx_gain;
+        engine.audio_params.set_rx_gain(rx_gain);
+    }
+    ui.same_line();
+    let mut rx_agc = engine.audio_params.get_rx_agc();
+    if ui.checkbox("AGC##rxagc", &mut rx_agc) {
+        engine.config.rx_agc = rx_agc;
+        engine.audio_params.set_rx_agc(rx_agc);
+    }
+
+    if engine.config.duplex == DuplexMode::HalfDuplexMono {
+        let mut blank_ms = engine.audio_params.get_echo_blank_ms() as i32;
+        ui.set_next_item_width(-1.0);
+        if ui
+            .slider_config("##echo_blank", 50, 600)
+            .display_format("Echo Blank: %d ms")
+            .build(&mut blank_ms)
+        {
+            let v = blank_ms.clamp(50, 600) as u32;
+            engine.config.echo_blank_ms = v;
+            engine.audio_params.set_echo_blank_ms(v);
+        }
     }
 
     if engine.config.virtual_wire {
@@ -1844,85 +1940,271 @@ fn render_copyable_cmd(
     }
 }
 
+/// Draw a compact pixel-sharp amber EL horizontal RX level VU meter (`-48..0 dBFS`).
+fn draw_rx_vu_meter(ui: &Ui, width: f32, db: f32) {
+    let raw = ui.cursor_screen_pos();
+    let x0 = raw[0].floor();
+    let y0 = raw[1].floor();
+    let w = width.floor().max(80.0);
+    let h = 14.0;
+    let draw = ui.get_window_draw_list();
+
+    draw.add_rect([x0, y0], [x0 + w, y0 + h], EL_BG_GLASS)
+        .filled(true)
+        .build();
+    draw.add_rect([x0, y0], [x0 + w, y0 + h], EL_GRID).build();
+
+    let norm = ((db + 48.0) / 48.0).clamp(0.0, 1.0);
+    let inner_w = (w - 4.0).max(1.0);
+    let segs = 24usize;
+    let lit_segs = (norm * segs as f32).round() as usize;
+    let seg_step = inner_w / segs as f32;
+    for s in 0..lit_segs {
+        let sx0 = (x0 + 2.0 + s as f32 * seg_step).floor();
+        let sx1 = (x0 + 2.0 + (s + 1) as f32 * seg_step - 1.0).floor().max(sx0 + 1.0);
+        let col = if s >= 21 {
+            EL_CRIT
+        } else if s >= 16 {
+            EL_ORANGE
+        } else {
+            EL_BRIGHT
+        };
+        draw.add_rect([sx0, y0 + 2.0], [sx1, y0 + h - 2.0], col)
+            .filled(true)
+            .build();
+    }
+
+    let lbl = if db <= -47.5 {
+        "RX: --- dBFS".to_string()
+    } else {
+        format!("RX: {:5.1} dBFS", db)
+    };
+    let tw = ui.calc_text_size(&lbl)[0];
+    let tx = (x0 + (w - tw) * 0.5).floor();
+    draw.add_rect([tx - 2.0, y0 + 1.0], [tx + tw + 2.0, y0 + h - 1.0], EL_BG_GLASS)
+        .filled(true)
+        .build();
+    draw.add_text(
+        [tx, y0 + 1.0],
+        if db > -3.0 { EL_CRIT } else { EL_HOT },
+        &lbl,
+    );
+    ui.dummy([width, h]);
+}
+
 fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState) {
-    ui.text_colored(EL_HOT, "MODEM-TUN - QUICK GUIDE");
-    ui.text_colored(
-        EL_MUTED,
-        "Click [Copy] or select any command field and press Cmd+C.",
-    );
-    ui.separator();
-
-    ui.text_colored(EL_HOT, "1. Single-Mac Loopback (BlackHole 2ch, sudo)");
-    render_copyable_cmd(
-        ui,
-        "lb_start",
-        "Start",
-        "sudo ./target/release/modem-tun loopback --monitor",
-        state,
-    );
-    render_copyable_cmd(ui, "lb_ping", "Ping", "ping -c 5 10.66.0.2", state);
-    render_copyable_cmd(
-        ui,
-        "lb_http",
-        "HTTP",
-        "python3 -m http.server --bind 10.66.1.1 8080",
-        state,
-    );
-    render_copyable_cmd(ui, "lb_curl", "Curl", "curl -v http://10.66.0.2:8080/", state);
-    render_copyable_cmd(ui, "lb_nc_s", "NC Srv", "nc -l 10.66.1.1 9000", state);
-    render_copyable_cmd(ui, "lb_nc_c", "NC Cli", "nc 10.66.0.2 9000", state);
-
-    ui.spacing();
-    ui.text_colored(EL_HOT, "2. Two-Machine Mode (Cable or Speakers + Mic)");
-    render_copyable_cmd(
-        ui,
-        "n_call",
-        "Caller",
-        "sudo ./target/release/modem-tun node --role caller --duplex fdd-mono --preset v22bis --monitor",
-        state,
-    );
-    render_copyable_cmd(
-        ui,
-        "n_ans",
-        "Answer",
-        "sudo ./target/release/modem-tun node --role answerer --duplex fdd-mono --preset v22bis --monitor",
-        state,
-    );
-
-    ui.spacing();
-    ui.text_colored(EL_HOT, "3. Acoustic Interference Test (BlackHole 2ch)");
-    render_copyable_cmd(
-        ui,
-        "jam_say",
-        "Voice",
-        "say -a \"BlackHole 2ch\" \"Testing acoustic interference on the modem line\"",
-        state,
-    );
-
-    ui.spacing();
-    ui.text_colored(EL_HOT, "4. Dry-Run & Constellation Demo (No sudo)");
-    ui.text("  Select 'Virtual Wire' + 'Dry-Run (No TUN)', click DIAL / CONNECT,");
-    ui.text("  click 'Burst x4', and drag SNR slider to observe EVM & clusters.");
-
-    ui.spacing();
-    ui.text_colored(EL_HOT, "5. Status LEDs & Layout");
-    ui.text("  PWR: Power   OH: Off-Hook   CD: Carrier   TXD/RXD: Data   ERR: CRC");
-    ui.text("  Drag window titles to dock, split, or tab. Layout -> Default Layout resets.");
-
-    ui.separator();
+    let copy_key = if cfg!(target_os = "macos") {
+        "Cmd+C"
+    } else {
+        "Ctrl+C"
+    };
+    ui.text_colored(EL_HOT, "MODEM-TUN - CROSS-PLATFORM GUIDE");
     ui.text_colored(
         EL_MUTED,
         format!(
-            "Mode: {} | Preset: {} | MTU: {}",
-            if engine.config.is_loopback {
-                "Loopback"
-            } else {
-                engine.config.node_role.label()
-            },
-            engine.config.preset.label(),
-            engine.config.mtu
+            "Click [Copy] or select any command field and press {}.",
+            copy_key
         ),
     );
+    ui.separator();
+
+    if let Some(_tb) = ui.tab_bar("##help_tabs") {
+        if let Some(_t) = ui.tab_item("Quick Start") {
+            ui.text_colored(EL_HOT, "1. Dry-Run Demo (Any OS, No Admin / No Cable)");
+            ui.text_wrapped(
+                "Select 'Virtual Wire' + 'Dry-Run (No TUN)', choose any preset (e.g. V.29, V.32, or V.X1 HyperBand 80k), click DIAL / CONNECT, then click 'Burst x4' and drag the SNR slider.",
+            );
+            ui.spacing();
+
+            ui.text_colored(EL_HOT, "2. IP Traffic Tests (Once Link is ONLINE)");
+            render_copyable_cmd(ui, "qs_ping", "Ping", "ping 10.66.0.2", state);
+            render_copyable_cmd(
+                ui,
+                "qs_http",
+                "HTTP Srv",
+                "python3 -m http.server --bind 10.66.1.1 8080",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "qs_curl",
+                "Curl",
+                "curl -v http://10.66.0.2:8080/",
+                state,
+            );
+            render_copyable_cmd(ui, "qs_nc_s", "NC Srv", "nc -l 10.66.1.1 9000", state);
+            render_copyable_cmd(ui, "qs_nc_c", "NC Cli", "nc 10.66.0.2 9000", state);
+
+            ui.spacing();
+            ui.text_colored(EL_HOT, "3. Status LEDs & Docking");
+            ui.text_wrapped("PWR: Power | OH: Off-Hook | CD: Carrier | TXD/RXD: Data | ERR: CRC");
+            ui.text_wrapped(
+                "Drag window titles to dock, tile, or tab. Use Layout -> Default Layout to reset.",
+            );
+        }
+
+        if let Some(_t) = ui.tab_item("macOS") {
+            ui.text_colored(EL_HOT, "macOS Setup (utun + BlackHole 2ch)");
+            ui.text_wrapped(
+                "1. Install BlackHole 2ch virtual audio driver (brew install blackhole-2ch).",
+            );
+            ui.text_wrapped("2. Run with sudo so macOS permits PF_SYSTEM utun creation:");
+            render_copyable_cmd(
+                ui,
+                "mac_lb",
+                "Loopback",
+                "sudo ./target/release/modem-tun loopback --preset vx1 --monitor",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "mac_v32",
+                "V.32",
+                "sudo ./target/release/modem-tun loopback --preset v32-9600 --monitor",
+                state,
+            );
+            ui.spacing();
+            ui.text_colored(EL_HOT, "Acoustic Interference Injection (BlackHole 2ch)");
+            render_copyable_cmd(
+                ui,
+                "mac_say",
+                "Voice",
+                "say -a \"BlackHole 2ch\" \"Testing acoustic interference on the modem line\"",
+                state,
+            );
+        }
+
+        if let Some(_t) = ui.tab_item("Windows") {
+            ui.text_colored(EL_HOT, "Windows Setup (Wintun + VB-Audio Virtual Cable)");
+            ui.text_wrapped(
+                "1. For IP routing (TUN): download wintun.dll (from wintun.net) matching your CPU arch and place it next to modem-tun.exe.",
+            );
+            ui.text_wrapped(
+                "2. For single-PC loopback: install VB-Audio Virtual Cable (CABLE Input / CABLE Output). WASAPI 44.1/48 kHz resampling is automatic.",
+            );
+            ui.text_wrapped("3. Launch from an Administrator PowerShell:");
+            render_copyable_cmd(
+                ui,
+                "win_lb",
+                "Loopback",
+                ".\\target\\release\\modem-tun.exe loopback --preset vx1 --monitor",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "win_dry",
+                "Dry-Run",
+                ".\\target\\release\\modem-tun.exe loopback --no-tun --virtual-wire --monitor",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "win_ping",
+                "Ping",
+                "ping -n 5 10.66.0.2",
+                state,
+            );
+        }
+
+        if let Some(_t) = ui.tab_item("Linux") {
+            ui.text_colored(EL_HOT, "Linux Setup (/dev/net/tun + PipeWire / PulseAudio)");
+            ui.text_wrapped(
+                "1. Create a stereo virtual loopback sink (PipeWire/PulseAudio) for single-host loopback:",
+            );
+            render_copyable_cmd(
+                ui,
+                "lin_sink",
+                "NullSink",
+                "pactl load-module module-null-sink sink_name=modem_cable channels=2 rate=48000",
+                state,
+            );
+            ui.text_wrapped("2. Run with sudo (or grant CAP_NET_ADMIN to the binary):");
+            render_copyable_cmd(
+                ui,
+                "lin_cap",
+                "SetCap",
+                "sudo setcap cap_net_admin+eip ./target/release/modem-tun",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "lin_lb",
+                "Loopback",
+                "sudo ./target/release/modem-tun loopback --preset vx1 --monitor",
+                state,
+            );
+            ui.text_wrapped(
+                "3. In Control, pick the null sink for Audio Out and its 'Monitor of ...' for Audio In.",
+            );
+        }
+
+        if let Some(_t) = ui.tab_item("Speaker+Mic") {
+            ui.text_colored(EL_HOT, "Two-Device Real Air (Speaker + Microphone) Guide");
+            ui.text_wrapped(
+                "IMPORTANT: Disable OS Voice Isolation / Mic Noise Suppression / Acoustic Echo Cancellation on both devices (they filter out modem tones!).",
+            );
+            ui.spacing();
+
+            ui.text_colored(EL_HOT, "Option A: Full-Duplex FDD Mono (Recommended First Test)");
+            ui.text_wrapped(
+                "Bell 103, V.21, V.22, and V.22bis split Caller & Answerer into separate bands (>55 dB isolation), allowing true simultaneous TX/RX over one room:",
+            );
+            render_copyable_cmd(
+                ui,
+                "sm_fdd_a",
+                "Answer",
+                "sudo ./target/release/modem-tun node --role answerer --preset v22bis --duplex fdd-mono --rx-agc",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "sm_fdd_c",
+                "Caller",
+                "sudo ./target/release/modem-tun node --role caller --preset v22bis --duplex fdd-mono --rx-agc",
+                state,
+            );
+
+            ui.spacing();
+            ui.text_colored(EL_HOT, "Option B: Half-Duplex Mono Acoustic (V.32 / V.X1 HyperBand)");
+            ui.text_wrapped(
+                "Uses TX-mutes-RX Echo Blanking (default 260 ms) + Carrier Sense so single-band high-speed modes never loop their own speaker echo:",
+            );
+            render_copyable_cmd(
+                ui,
+                "sm_hd_a",
+                "Answer",
+                "sudo ./target/release/modem-tun node --role answerer --preset vx1 --duplex half-duplex-mono --rx-agc",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "sm_hd_c",
+                "Caller",
+                "sudo ./target/release/modem-tun node --role caller --preset vx1 --duplex half-duplex-mono --rx-agc",
+                state,
+            );
+
+            ui.spacing();
+            ui.text_wrapped(
+                "Steps: 1) Select Speakers (Audio Out) & Mic (Audio In) on both PCs. 2) Click DIAL on Answerer first, then Caller. 3) Keep RX VU meter between -18 and -4 dBFS (no red clip). 4) On Caller: ping 10.66.0.2.",
+            );
+        }
+    }
+
+    ui.separator();
+    let _muted = ui.push_style_color(imgui::StyleColor::Text, EL_MUTED);
+    ui.text_wrapped(format!(
+        "OS: {} | Mode: {} | Preset: {} | Duplex: {} | MTU: {}",
+        std::env::consts::OS,
+        if engine.config.is_loopback {
+            "Loopback"
+        } else {
+            engine.config.node_role.label()
+        },
+        engine.config.preset.label(),
+        engine.config.duplex.label(),
+        engine.config.mtu
+    ));
 }
 
 fn render_packets_content(

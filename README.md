@@ -1,89 +1,110 @@
-# modem-tun
+# `modem-tun` — Cross-Platform IP-over-Audio Dial-Up & Wideband Modem
 
-An IP-over-Audio dial-up modem demo for macOS built in Rust. It reads real IP packets from native macOS `utun` virtual network interfaces, modulates them into Continuous-Phase FSK (CPFSK) audio over `BlackHole 2ch` (or any real audio device), and demodulates them back into network packets on the other end—complete with a Dear ImGui (Metal) oscilloscope, FFT spectrum analyzer, 2D demodulation constellation diagram, hardware-style modem LEDs, and a synthesized 90s dial-up handshake.
+A real-time Rust IP-over-Audio modem that routes live IPv4 packets (`ping`, HTTP, `nc`, SSH) through virtual TUN network interfaces and soundcards — supporting **8 authentic Bell / ITU-T historical PSTN standards** plus our original **80,000 bps `V.X1 HyperBand v1.0`** wideband 32-Cross QAM protocol, complete with live two-way acoustic handshakes and a retro 585 nm Amber Electroluminescent (EL) Dear ImGui Docking cockpit.
 
-## Features
+## Supported Platforms
 
-- **Dual Operating Topologies**:
-  - **Single-Mac Loopback (`loopback`)**: Opens two real `utun` interfaces (`10.66.0.1 -> 10.66.0.2` and `10.66.1.1 -> 10.66.1.2`) with stateless IPv4 Loopback NAT so real `ping`, `nc`, and `curl` traffic genuinely traverses `utunA -> CPFSK Mod -> BlackHole 2ch (Ch 0) -> CPFSK Demod -> utunB` (and back on `Ch 1`) without macOS kernel `lo0` shortcutting.
-  - **Two-Machine / Single-Endpoint Mode (`node`)**: Transparent `utun` endpoint (`--role caller` or `--role answerer`) supporting **Stereo Split** (virtual/AUX cable) and **FDD Mono** (non-overlapping dual-band frequencies for mono links or speakers + microphone over air).
-- **8 Authentic Historical Bell & ITU-T PSTN Standards** (all strictly inside the **300–3400 Hz** telephone voiceband at 48 kHz):
-  - `bell103` — **Bell 103 (1962)**: 300 bps FDD BFSK (`1070/1270 Hz` & `2025/2225 Hz`)
-  - `v21` — **ITU-T V.21 (1964)**: 300 bps FDD BFSK (`980/1180 Hz` & `1650/1850 Hz`)
-  - `bell202` — **Bell 202 (1976)**: 1200 bps BFSK (`1200/2200 Hz`, APRS / `minimodem 1200`)
-  - `v22` — **ITU-T V.22 (1980)**: 1200 bps FDD 4-DPSK (600 Bd, `1200/2400 Hz`, RRC $\alpha=0.75$, 17-bit ITU scrambler)
-  - `v22bis` — **ITU-T V.22bis (1984)**: 2400 bps FDD 16-QAM (600 Bd, `1200/2400 Hz`, RRC $\alpha=0.75$, 4×4 grid)
-  - `v32-4800` — **ITU-T V.32 (4800)**: 4800 bps QPSK (2400 Bd, `1800 Hz`, RRC $\alpha=0.15$, 23-bit ITU scrambler)
-  - `v29-9600` *(default)* — **ITU-T V.29 (1976)**: 9600 bps 16-Star QAM (2400 Bd, `1700 Hz`, 3-ring star constellation, 9-tap complex LMS equalizer)
-  - `v32-9600` — **ITU-T V.32 (9600)**: 9600 bps 16-QAM (2400 Bd, `1800 Hz`, 4×4 square QAM, 9-tap complex LMS equalizer)
-- **Dear ImGui Metal Cockpit**:
-  - Hardware-style status LEDs (`PWR`, `OH`, `CD`, `TXD`, `RXD`, `ERR`).
-  - Dual-channel live **Oscilloscope** (`Ch 0` / `Ch 1`).
-  - Real-time 512-point **FFT Spectrum** (`0 - 24 kHz`) with active FSK tone frequency markers.
-  - Real-time **Audio Demodulation Constellation Diagram** with ideal target crosshairs, Gray-code bit labels, phosphor-fading symbol trail, EVM / per-symbol coloring toggle, and live RMS EVM (%) readout.
-  - Live **Packet Inspector** and English **System Event Log**.
-  - Uses ImGui's built-in default font by default; supports `--fallback-font <PATH>` or `--system-font-fallback` to merge a system fallback font.
-- **Extras**:
-  - `--monitor`: Low-volume live speaker monitor with stereo panning (Node A left, Node B right).
-  - Synthesized retro dial-up handshake (dial tone, DTMF, ringback, V.25 answer tone, negotiation warble).
-  - `--virtual-wire`: Built-in 48 kHz channel simulator with a live **SNR (dB)** slider so you can watch the constellation diagram bloom into Gaussian clouds as noise increases.
+| Platform | Virtual TUN Backend | Audio Backend | GPU GUI Backend |
+| :--- | :--- | :--- | :--- |
+| **macOS** | Native `PF_SYSTEM` `utun` (`sudo`) | CoreAudio (`cpal`) + `BlackHole 2ch` | Metal (`wgpu`) |
+| **Windows** | Runtime-loaded [`wintun.dll`](https://www.wintun.net/) (Admin) | WASAPI (`cpal`, auto 44.1/48 kHz resampling) + `VB-Cable` | DX12 / Vulkan (`wgpu`) |
+| **Linux** | Native `/dev/net/tun` (`sudo` or `CAP_NET_ADMIN`) | ALSA / PipeWire / PulseAudio (`cpal`, `f32`/`i16` + resampling) | Vulkan / OpenGL (`wgpu`) |
 
-## Quick Start
+> **No Admin / No Virtual Cable?** Pass `--no-tun --virtual-wire` on any OS to run the full DSP, handshake, FFT, Oscilloscope, and Constellation Diagram in dry-run simulator mode!
 
-### 1. Build
+---
+
+## Supported Modem Protocols
+
+| CLI `--preset` | Standard | Bitrate | Baud | Modulation | Occupied Band | Mono Speaker+Mic Mode |
+| :--- | :--- | ---: | ---: | :--- | :--- | :--- |
+| `bell103` | Bell 103 (1962) | 300 bps | 300 Bd | FDD BFSK | 1070/1270 & 2025/2225 Hz | `fdd-mono` (Full-Duplex) |
+| `v21` | ITU-T V.21 (1964) | 300 bps | 300 Bd | FDD BFSK | 980/1180 & 1650/1850 Hz | `fdd-mono` (Full-Duplex) |
+| `bell202` | Bell 202 (1976) | 1,200 bps | 1,200 Bd | AFSK | 1200 / 2200 Hz | `half-duplex-mono` |
+| `v22` | ITU-T V.22 (1980) | 1,200 bps | 600 Bd | FDD 4-DPSK | 1200 & 2400 Hz | `fdd-mono` (Full-Duplex) |
+| `v22bis` | ITU-T V.22bis (1984) | 2,400 bps | 600 Bd | FDD 16-QAM | 1200 & 2400 Hz | `fdd-mono` (Full-Duplex) |
+| `v32-4800` | ITU-T V.32 (1984) | 4,800 bps | 2,400 Bd | QPSK | 420 – 3,180 Hz | `half-duplex-mono` |
+| `v29-9600` | ITU-T V.29 (1976) | 9,600 bps | 2,400 Bd | 16-Star QAM | 320 – 3,080 Hz | `half-duplex-mono` |
+| `v32-9600` | ITU-T V.32 (1984) | 9,600 bps | 2,400 Bd | 16-Square QAM | 420 – 3,180 Hz | `half-duplex-mono` |
+| `vx1` | **V.X1 HyperBand v1.0** | **up to 80,000 bps** | **16,000 Bd** | **Adaptive 32-Cross QAM** | **1,400 – 19,800 Hz** (44.1 kHz safe) | `half-duplex-mono` |
+
+---
+
+## Building
+
 ```bash
 cargo build --release
-```
-
-### 2. Try the GUI without `sudo` (Audio / DSP Dry-Run)
-```bash
-# Over BlackHole 2ch with audible speaker monitor:
-./target/release/modem-tun loopback --no-tun --monitor
-
-# Or using the built-in Virtual Wire simulator (try dragging the SNR slider!):
-./target/release/modem-tun loopback --no-tun --virtual-wire --monitor
-```
-Click **Dial & Connect**, listen to the dial-up handshake, and click **Burst x4** to watch the oscilloscope, FFT tone peaks, constellation diagram, and packet inspector light up.
-
-### 3. Full End-to-End IP over `BlackHole 2ch` on One Mac (`sudo`)
-Ensure your Terminal app has macOS **Microphone** permission (*System Settings -> Privacy & Security -> Microphone*) so CoreAudio can capture from `BlackHole 2ch`.
-
-```bash
-sudo ./target/release/modem-tun loopback --monitor
-```
-Click **Dial & Connect**, then open another terminal:
-```bash
-# Real ICMP ping through audio:
-ping -c 5 10.66.0.2
-
-# Real HTTP over audio:
-# Terminal 2 (server bound to Node B's utunB):
-python3 -m http.server --bind 10.66.1.1 8080
-# Terminal 3 (client talking to Node A's peer IP):
-curl -v http://10.66.0.2:8080/
-
-# Real TCP chat over audio:
-# Terminal 2: nc -l 10.66.1.1 9000
-# Terminal 3: nc 10.66.0.2 9000
-```
-
-### 4. Two-Machine Mode (Over Cable or Real Speakers + Microphone)
-```bash
-# Machine A (Caller):
-sudo ./target/release/modem-tun node --role caller --duplex fdd-mono --preset v22bis --monitor
-
-# Machine B (Answerer):
-sudo ./target/release/modem-tun node --role answerer --duplex fdd-mono --preset v22bis --monitor
-```
-
-### 5. Optional System Font Fallback
-```bash
-./target/release/modem-tun loopback --no-tun --system-font-fallback
-# Or specify an explicit font file:
-./target/release/modem-tun loopback --no-tun --fallback-font "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
-```
-
-## Running Tests
-```bash
 cargo test
 ```
+
+Linux build prerequisites (Arch / Debian / Ubuntu):
+- Arch Linux: `sudo pacman -S alsa-lib pkgconf`
+- Debian / Ubuntu: `sudo apt install libasound2-dev pkg-config`
+
+---
+
+## Quick Start by Platform
+
+### 1. Dry-Run Simulator (macOS / Windows / Linux, No Admin)
+```bash
+./target/release/modem-tun loopback --preset vx1 --no-tun --virtual-wire --monitor
+```
+
+### 2. macOS Single-Machine IP Loopback (`BlackHole 2ch`)
+```bash
+brew install blackhole-2ch
+sudo ./target/release/modem-tun loopback --preset vx1 --monitor
+```
+Once `ONLINE`:
+```bash
+ping -c 5 10.66.0.2
+python3 -m http.server --bind 10.66.1.1 8080
+curl -v http://10.66.0.2:8080/
+```
+
+### 3. Windows Single-Machine IP Loopback (`wintun.dll` + `VB-Audio Virtual Cable`)
+1. Download `wintun.dll` from [wintun.net](https://www.wintun.net/) (matching `amd64` / `arm64`) and place it next to `modem-tun.exe`.
+2. Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (`CABLE Input` / `CABLE Output`).
+3. Run in an **Administrator PowerShell**:
+```powershell
+.\target\release\modem-tun.exe loopback --preset vx1 --monitor
+ping -n 5 10.66.0.2
+```
+
+### 4. Linux Single-Machine IP Loopback (`/dev/net/tun` + PipeWire / PulseAudio)
+```bash
+pactl load-module module-null-sink sink_name=modem_cable channels=2 rate=48000
+sudo ./target/release/modem-tun loopback --preset vx1 --monitor
+# In GUI Control panel: Audio Out = modem_cable, Audio In = Monitor of modem_cable
+ping -c 5 10.66.0.2
+```
+
+---
+
+## Two-Device Real-Air Communication (Speakers + Microphone)
+
+> **Critical OS Audio Setting**: Disable OS **Voice Isolation / Mic Noise Suppression / Acoustic Echo Cancellation** on both machines — voice DSP aggressively notches out modem tones!
+
+### Option A — True Full-Duplex over Air (`FDD Mono`, Recommended First Test)
+`Bell 103`, `V.21`, `V.22`, and `V.22bis` separate Caller and Answerer into non-overlapping frequency bands (`> 55 dB` FIR isolation):
+```bash
+# Machine B (Answerer — click DIAL first):
+sudo ./target/release/modem-tun node --role answerer --preset v22bis --duplex fdd-mono --rx-agc
+
+# Machine A (Caller — click DIAL second):
+sudo ./target/release/modem-tun node --role caller --preset v22bis --duplex fdd-mono --rx-agc
+```
+
+### Option B — High-Speed Single-Band Acoustic (`Half-Duplex Mono`)
+Uses **TX-mutes-RX Echo Blanking** (`--echo-blank-ms 260`) + **Carrier-Sense Turn-Taking** so neither machine demodulates its own speaker echo:
+```bash
+# Machine B (Answerer):
+sudo ./target/release/modem-tun node --role answerer --preset vx1 --duplex half-duplex-mono --rx-agc
+
+# Machine A (Caller):
+sudo ./target/release/modem-tun node --role caller --preset vx1 --duplex half-duplex-mono --rx-agc
+```
+
+1. Select physical **Speakers** in `Audio Out (TX)` and **Microphone** in `Audio In (RX / Mic)` (or pass `--output-device` / `--input-device`).
+2. Adjust speaker volume while watching the **RX dBFS VU Meter** (`-18` to `-4 dBFS`, no red clipping).
+3. Once `ONLINE`, run `ping 10.66.0.2` from Machine A (Caller) to Machine B (Answerer)!

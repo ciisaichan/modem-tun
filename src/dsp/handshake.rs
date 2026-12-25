@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ringbuf::traits::{Consumer, Producer};
+use ringbuf::traits::{Consumer, Observer, Producer};
 
 use crate::config::{HandshakeStyle, ModemPreset, NodeRole, Vx1Tier};
 use crate::dsp::framing::FLAG_CTRL;
@@ -434,7 +434,7 @@ fn block_energy_and_rms(samples: &[f32]) -> (f32, f32) {
 /// Detect whether a single target tone (e.g. `2100 Hz ANSam`, `2225 Hz`, `1800 Hz AA`) dominates the block.
 pub fn block_matches_single_tone(samples: &[f32], freq_hz: f64, min_ratio: f32) -> bool {
     let (total_e, rms) = block_energy_and_rms(samples);
-    if rms < 0.035 {
+    if rms < 0.015 {
         return false;
     }
     let p = dft_power(samples, freq_hz, SAMPLE_RATE as f64);
@@ -445,7 +445,7 @@ pub fn block_matches_single_tone(samples: &[f32], freq_hz: f64, min_ratio: f32) 
 /// are simultaneously present in the block.
 pub fn block_matches_dual_tone(samples: &[f32], f1: f64, f2: f64, min_each_ratio: f32) -> bool {
     let (total_e, rms) = block_energy_and_rms(samples);
-    if rms < 0.035 {
+    if rms < 0.015 {
         return false;
     }
     let sr = SAMPLE_RATE as f64;
@@ -457,7 +457,7 @@ pub fn block_matches_dual_tone(samples: &[f32], f1: f64, f2: f64, min_each_ratio
 /// Detect any valid ITU-T Q.23 DTMF digit pair in a 20 ms block.
 pub fn block_matches_dtmf(samples: &[f32]) -> bool {
     let (total_e, rms) = block_energy_and_rms(samples);
-    if rms < 0.04 {
+    if rms < 0.018 {
         return false;
     }
     let sr = SAMPLE_RATE as f64;
@@ -483,7 +483,7 @@ pub fn analyze_v34_comb_block(samples: &[f32]) -> Option<f32> {
     }
     let block = &samples[..1920];
     let (total_e, rms) = block_energy_and_rms(block);
-    if rms < 0.035 {
+    if rms < 0.015 {
         return None;
     }
 
@@ -534,7 +534,7 @@ fn measure_vx1_comb_raw(samples: &[f32]) -> Option<Vx1RawBlockStats> {
     }
     let block = &samples[..960];
     let (total_e, rms) = block_energy_and_rms(block);
-    if rms < 0.030 {
+    if rms < 0.015 {
         return None;
     }
 
@@ -674,12 +674,17 @@ struct HandshakeIo<'a> {
     rx: &'a mut ringbuf::HeapCons<f32>,
     rx_channel_idx: usize,
     is_node_b: bool,
+    /// When > 0 (acoustic mono modes), wait for TX playback + room echo tail before arming RX.
+    echo_blank_ms: u64,
     telemetry: &'a SharedTelemetry,
     stop: &'a Arc<AtomicBool>,
 }
 
 impl<'a> HandshakeIo<'a> {
     /// Transmit `samples` while continuously draining `rx` into the visualizer so buffers never stall.
+    ///
+    /// When `echo_blank_ms > 0` (real speaker + mic mono modes), waits until TX audio has drained
+    /// from the output ring buffer plus the acoustic echo tail so local speaker echo never false-triggers RX.
     fn tx_and_drain(&mut self, samples: &[f32]) -> bool {
         let mut idx = 0;
         let mut rx_chunk = [0.0f32; 256];
@@ -691,7 +696,6 @@ impl<'a> HandshakeIo<'a> {
             let pushed = self.tx.push_slice(&samples[idx..end]);
             idx += pushed;
 
-            // Drain any pending RX audio into the live oscilloscope & FFT.
             let mut n = 0;
             while n < rx_chunk.len() {
                 if let Some(s) = self.rx.try_pop() {
@@ -702,10 +706,27 @@ impl<'a> HandshakeIo<'a> {
                 }
             }
             if n > 0 {
-                self.telemetry.push_waveform(self.rx_channel_idx, &rx_chunk[..n]);
+                self.telemetry
+                    .push_waveform(self.rx_channel_idx, &rx_chunk[..n]);
             }
             if pushed == 0 {
                 thread::sleep(Duration::from_millis(3));
+            }
+        }
+
+        if self.echo_blank_ms > 0 {
+            // Wait for TX output ring buffer to drain so the speaker actually finished playing.
+            let drain_deadline = Instant::now() + Duration::from_secs(3);
+            while !self.tx.is_empty() && Instant::now() < drain_deadline {
+                if self.stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let _ = self.read_rx_chunk(&mut rx_chunk);
+                thread::sleep(Duration::from_millis(3));
+            }
+            // Discard remaining OS buffer + room reverberation tail.
+            if !self.sleep_and_drain(self.echo_blank_ms) {
+                return false;
             }
         }
         true
@@ -902,6 +923,11 @@ impl<'a> HandshakeIo<'a> {
                         frame.airtime_ms,
                         true,
                     );
+                    // In echo-blanked mono mode, pause briefly before replying so the sender's
+                    // post-TX echo blanking window has finished and its RX is open.
+                    if self.echo_blank_ms > 0 {
+                        let _ = self.sleep_and_drain(self.echo_blank_ms);
+                    }
                     return Ok(msg);
                 }
             }
@@ -925,6 +951,7 @@ impl<'a> HandshakeIo<'a> {
 pub fn run_caller_handshake(
     preset: ModemPreset,
     style: HandshakeStyle,
+    echo_blank_ms: u64,
     tx: &mut ringbuf::HeapProd<f32>,
     rx: &mut ringbuf::HeapCons<f32>,
     rx_channel_idx: usize,
@@ -938,6 +965,7 @@ pub fn run_caller_handshake(
         rx,
         rx_channel_idx,
         is_node_b: false,
+        echo_blank_ms,
         telemetry,
         stop,
     };
@@ -968,7 +996,8 @@ pub fn run_caller_handshake(
             })
             .map_err(|_| format!("No {:.0} Hz answer tone detected", ans_freq))?;
             telemetry.push_log(format!("Caller: Detected {:.0} Hz answer tone", ans_freq));
-            if !io.sleep_and_drain(550) {
+            // Wait for Answerer's 850 ms answer tone + post-TX echo blanking to finish before sending CM.
+            if !io.sleep_and_drain(840 + io.echo_blank_ms) {
                 return Err("Aborted".to_string());
             }
 
@@ -984,9 +1013,9 @@ pub fn run_caller_handshake(
                     return Err("Aborted".to_string());
                 }
                 let wait = if preset.bitrate_bps() <= 300 {
-                    Duration::from_millis(3800)
+                    Duration::from_millis(4500 + io.echo_blank_ms * 2)
                 } else {
-                    Duration::from_millis(2000)
+                    Duration::from_millis(2500 + io.echo_blank_ms * 2)
                 };
                 if let Ok(jm) = io.recv_ctrl_frame(&mut fsk_rx, "B -> A", wait) {
                     telemetry.push_log(format!("Caller: RX {}", jm));
@@ -1019,7 +1048,8 @@ pub fn run_caller_handshake(
             })
             .map_err(|_| "No V.22bis USB1 (2400+1800 Hz) detected".to_string())?;
             telemetry.push_log("Caller: Detected V.22bis USB1 (2400 Hz + 1800 Hz guard)");
-            if !io.sleep_and_drain(350) {
+            // Wait for Answerer's 580 ms USB1 + post-TX echo blanking to complete.
+            if !io.sleep_and_drain(560 + io.echo_blank_ms) {
                 return Err("Aborted".to_string());
             }
 
@@ -1035,7 +1065,11 @@ pub fn run_caller_handshake(
                 return Err("Aborted".to_string());
             }
             let jm = io
-                .recv_ctrl_frame(rx_m.as_mut(), "B -> A", Duration::from_millis(2200))
+                .recv_ctrl_frame(
+                    rx_m.as_mut(),
+                    "B -> A",
+                    Duration::from_millis(2600 + io.echo_blank_ms * 3),
+                )
                 .map_err(|_| "V.22bis JM/SB1 response timed out".to_string())?;
             telemetry.push_log(format!("Caller: RX {}", jm));
 
@@ -1054,22 +1088,24 @@ pub fn run_caller_handshake(
             })
             .map_err(|_| "No 2100 Hz V.25 answer tone detected".to_string())?;
             telemetry.push_log("Caller: Detected V.25 ANS (2100 Hz)");
-            if !io.sleep_and_drain(550) {
+            // Wait for Answerer's 900 ms ANS + post-TX echo blanking to finish before sending AA.
+            if !io.sleep_and_drain(880 + io.echo_blank_ms) {
                 return Err("Aborted".to_string());
             }
 
             // Transmit AA (1800 Hz) and listen for Answerer's AC (600 + 3000 Hz dual-tone).
             telemetry.set_handshake_stage("V.32 AA (1800) -> AC (600+3000)");
-            let aa = gen_single_tone(1800.0, 0.34, 0.44);
+            let aa = gen_single_tone(1800.0, if io.echo_blank_ms > 0 { 0.48 } else { 0.34 }, 0.44);
             if !io.tx_and_drain(&aa) {
                 return Err("Aborted".to_string());
             }
-            io.wait_for_blocks(960, 3, Duration::from_secs(3), |b| {
+            io.wait_for_blocks(960, 3, Duration::from_secs(4), |b| {
                 block_matches_dual_tone(b, 600.0, 3000.0, 0.16)
             })
             .map_err(|_| "No V.32 AC (600+3000 Hz) detected".to_string())?;
             telemetry.push_log("Caller: Detected V.32 AC (600 + 3000 Hz)");
-            if !io.sleep_and_drain(350) {
+            // Wait for Answerer's 550 ms AC + post-TX echo blanking before sending R1/R2.
+            if !io.sleep_and_drain(540 + io.echo_blank_ms) {
                 return Err("Aborted".to_string());
             }
 
@@ -1081,7 +1117,11 @@ pub fn run_caller_handshake(
                 return Err("Aborted".to_string());
             }
             let r3 = io
-                .recv_ctrl_frame(rx_m.as_mut(), "B -> A", Duration::from_millis(2000))
+                .recv_ctrl_frame(
+                    rx_m.as_mut(),
+                    "B -> A",
+                    Duration::from_millis(2400 + io.echo_blank_ms * 2),
+                )
                 .map_err(|_| "V.32 R3/E rate ack timed out".to_string())?;
             telemetry.push_log(format!("Caller: RX {}", r3));
 
@@ -1100,8 +1140,8 @@ pub fn run_caller_handshake(
             })
             .map_err(|_| "No V.8 ANSam (2100 Hz) answer tone detected".to_string())?;
             telemetry.push_log("Caller: Detected V.8 ANSam (2100 Hz, 15 Hz AM)");
-            // Wait for ANSam segments to complete so 2-wire / FDD turns stay crisp.
-            if !io.sleep_and_drain(950) {
+            // Wait for Answerer's 1.25 s ANSam + post-TX echo blanking to complete before V.21 CM.
+            if !io.sleep_and_drain(1220 + io.echo_blank_ms) {
                 return Err("Aborted".to_string());
             }
 
@@ -1116,7 +1156,11 @@ pub fn run_caller_handshake(
                 if !io.send_ctrl_frame(&mut v21_tx, &cm) {
                     return Err("Aborted".to_string());
                 }
-                if let Ok(jm) = io.recv_ctrl_frame(&mut v21_rx, "B -> A", Duration::from_millis(3800)) {
+                if let Ok(jm) = io.recv_ctrl_frame(
+                    &mut v21_rx,
+                    "B -> A",
+                    Duration::from_millis(4400 + io.echo_blank_ms * 2),
+                ) {
                     telemetry.push_log(format!("Caller: RX {}", jm));
                     negotiated = true;
                     break;
@@ -1174,7 +1218,7 @@ pub fn run_caller_handshake(
             })
             .map_err(|_| "No V.X1 X-ANS answer beacon detected".to_string())?;
             telemetry.push_log("Caller: Detected V.X1 X-ANS beacon (2.1+6.3 kHz)");
-            if !io.sleep_and_drain(420) {
+            if !io.sleep_and_drain(580 + io.echo_blank_ms) {
                 return Err("Aborted".to_string());
             }
 
@@ -1204,7 +1248,7 @@ pub fn run_caller_handshake(
                 n.measured_snr_db = Some(ba.overall_snr_db);
                 n.measured_fmax_hz = Some(ba.fmax_hz);
             });
-            if !io.sleep_and_drain(240) {
+            if !io.sleep_and_drain(240 + io.echo_blank_ms) {
                 return Err("Aborted".to_string());
             }
 
@@ -1261,6 +1305,7 @@ pub fn run_caller_handshake(
 pub fn run_answerer_handshake(
     preset: ModemPreset,
     style: HandshakeStyle,
+    echo_blank_ms: u64,
     tx: &mut ringbuf::HeapProd<f32>,
     rx: &mut ringbuf::HeapCons<f32>,
     rx_channel_idx: usize,
@@ -1275,6 +1320,7 @@ pub fn run_answerer_handshake(
         rx,
         rx_channel_idx,
         is_node_b,
+        echo_blank_ms,
         telemetry,
         stop,
     };
@@ -1308,7 +1354,11 @@ pub fn run_answerer_handshake(
             let mut fsk_rx = FskDemodulator::new(FskProfile::for_standard(preset, false));
             let mut fsk_tx = FskModulator::new(FskProfile::for_standard(preset, true));
             let cm = io
-                .recv_ctrl_frame(&mut fsk_rx, "A -> B", Duration::from_secs(4))
+                .recv_ctrl_frame(
+                    &mut fsk_rx,
+                    "A -> B",
+                    Duration::from_millis(5200 + io.echo_blank_ms * 2),
+                )
                 .map_err(|_| "Timed out waiting for Caller FSK CM".to_string())?;
             telemetry.push_log(format!("Answerer: RX {}", cm));
 
@@ -1331,7 +1381,11 @@ pub fn run_answerer_handshake(
 
             let (mut tx_m, mut rx_m) = build_tx_rx_modems(ModemPreset::V22, NodeRole::Answerer);
             let cm = io
-                .recv_ctrl_frame(rx_m.as_mut(), "A -> B", Duration::from_secs(3))
+                .recv_ctrl_frame(
+                    rx_m.as_mut(),
+                    "A -> B",
+                    Duration::from_millis(4200 + io.echo_blank_ms * 2),
+                )
                 .map_err(|_| "Timed out waiting for Caller V.22bis S1/CM".to_string())?;
             telemetry.push_log(format!("Answerer: RX {}", cm));
 
@@ -1358,11 +1412,18 @@ pub fn run_answerer_handshake(
             }
 
             // Detect Caller's AA (1800 Hz), reply with classic AC (600 + 3000 Hz dual-tone).
-            io.wait_for_blocks(960, 3, Duration::from_secs(3), |b| {
-                block_matches_single_tone(b, 1800.0, 0.35)
-            })
+            io.wait_for_blocks(
+                960,
+                3,
+                Duration::from_millis(4200 + io.echo_blank_ms * 2),
+                |b| block_matches_single_tone(b, 1800.0, 0.35),
+            )
             .map_err(|_| "No V.32 AA (1800 Hz) detected from Caller".to_string())?;
             telemetry.push_log("Answerer: Detected V.32 AA (1800 Hz), sending AC (600+3000 Hz)");
+            // In echo-blanked mono mode, wait for Caller's remaining 480 ms AA + echo blank tail before sending AC.
+            if io.echo_blank_ms > 0 && !io.sleep_and_drain(440 + io.echo_blank_ms) {
+                return Err("Aborted".to_string());
+            }
 
             let ac = gen_dual_tone(600.0, 3000.0, 0.55, 0.44);
             if !io.tx_and_drain(&ac) {
@@ -1371,7 +1432,11 @@ pub fn run_answerer_handshake(
 
             let (mut tx_m, mut rx_m) = build_tx_rx_modems(ModemPreset::V32_4800, NodeRole::Answerer);
             let r1 = io
-                .recv_ctrl_frame(rx_m.as_mut(), "A -> B", Duration::from_secs(3))
+                .recv_ctrl_frame(
+                    rx_m.as_mut(),
+                    "A -> B",
+                    Duration::from_millis(4000 + io.echo_blank_ms * 2),
+                )
                 .map_err(|_| "Timed out waiting for V.32 R1/R2".to_string())?;
             telemetry.push_log(format!("Answerer: RX {}", r1));
 
@@ -1398,7 +1463,11 @@ pub fn run_answerer_handshake(
             let mut v21_rx = FskDemodulator::new(FskProfile::for_standard(ModemPreset::V21, false));
             let mut v21_tx = FskModulator::new(FskProfile::for_standard(ModemPreset::V21, true));
             let cm = io
-                .recv_ctrl_frame(&mut v21_rx, "A -> B", Duration::from_secs(4))
+                .recv_ctrl_frame(
+                    &mut v21_rx,
+                    "A -> B",
+                    Duration::from_millis(5500 + io.echo_blank_ms * 2),
+                )
                 .map_err(|_| "Timed out waiting for V.8 CM (V.21 300 bps)".to_string())?;
             telemetry.push_log(format!("Answerer: RX {}", cm));
 

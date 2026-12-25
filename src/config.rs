@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[command(
     name = "modem-tun",
     version,
-    about = "IP-over-Audio authentic historical dial-up modem demo for macOS (Bell 103 / V.21 / Bell 202 / V.22 / V.22bis / V.29 / V.32)"
+    about = "Cross-platform IP-over-Audio dial-up & wideband modem (Bell 103 / V.21 / Bell 202 / V.22 / V.22bis / V.29 / V.32 / V.X1 HyperBand)"
 )]
 pub struct CliArgs {
     /// Operating topology (defaults to single-Mac loopback when omitted).
@@ -23,9 +23,29 @@ pub struct CliArgs {
     #[arg(long, value_enum, default_value_t = DuplexMode::StereoSplit, global = true)]
     pub duplex: DuplexMode,
 
-    /// Preferred CoreAudio device name substring (defaults to auto-detecting BlackHole 2ch).
+    /// Preferred audio device name substring for both TX & RX (shorthand for `--output-device` + `--input-device`).
     #[arg(long, global = true)]
     pub device: Option<String>,
+
+    /// Preferred audio output (speaker / TX) device name substring.
+    #[arg(long, global = true)]
+    pub output_device: Option<String>,
+
+    /// Preferred audio input (microphone / RX) device name substring.
+    #[arg(long, global = true)]
+    pub input_device: Option<String>,
+
+    /// Linear RX input gain multiplier (`0.25..=8.0`, useful for quiet microphones).
+    #[arg(long, default_value_t = 1.0, global = true)]
+    pub rx_gain: f32,
+
+    /// Enable soft RX automatic gain control (recommended for real speaker + microphone links).
+    #[arg(long, default_value_t = false, global = true)]
+    pub rx_agc: bool,
+
+    /// Acoustic echo-blanking tail holdoff in milliseconds for Half-Duplex Mono mode (`50..=600`).
+    #[arg(long, default_value_t = 260, global = true)]
+    pub echo_blank_ms: u32,
 
     /// Enable low-volume speaker monitoring so modulated audio is audible live.
     #[arg(long, default_value_t = false, global = true)]
@@ -123,20 +143,50 @@ impl NodeRole {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum DuplexMode {
-    /// Stereo channel isolation: Caller TX=Ch0/RX=Ch1, Answerer TX=Ch1/RX=Ch0 (4-wire / BlackHole 2ch).
+    /// Stereo channel isolation: Caller TX=Ch0/RX=Ch1, Answerer TX=Ch1/RX=Ch0 (4-wire / BlackHole / VB-Cable).
     StereoSplit,
     /// Frequency-Division Duplex on a single shared mono channel (Bell 103 / V.21 / V.22 / V.22bis).
     FddMono,
+    /// Echo-blanked half-duplex on a single shared mono channel (single-band standards: Bell 202 / V.29 / V.32 / V.X1).
+    HalfDuplexMono,
 }
 
 impl DuplexMode {
-    pub const ALL: [DuplexMode; 2] = [DuplexMode::StereoSplit, DuplexMode::FddMono];
+    pub const ALL: [DuplexMode; 3] = [
+        DuplexMode::StereoSplit,
+        DuplexMode::FddMono,
+        DuplexMode::HalfDuplexMono,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             DuplexMode::StereoSplit => "Stereo Split (4-Wire)",
             DuplexMode::FddMono => "FDD Mono (2-Wire)",
+            DuplexMode::HalfDuplexMono => "Half-Duplex Mono (Acoustic)",
         }
+    }
+
+    pub fn is_mono(self) -> bool {
+        matches!(self, DuplexMode::FddMono | DuplexMode::HalfDuplexMono)
+    }
+
+    /// Normalize duplex mode to the valid option for `preset`:
+    /// - `StereoSplit` is supported by every standard.
+    /// - FDD-capable standards (`Bell 103`, `V.21`, `V.22`, `V.22bis`) use `FddMono` for mono
+    ///   (true simultaneous full-duplex via separated frequency bands; half-duplex blanking is redundant).
+    /// - Single-band standards (`Bell 202`, `V.29`, `V.32`, `V.X1 HyperBand`) use `HalfDuplexMono` for mono.
+    pub fn normalize_for_preset(self, preset: ModemPreset) -> Self {
+        match self {
+            DuplexMode::StereoSplit => DuplexMode::StereoSplit,
+            DuplexMode::FddMono if !preset.supports_fdd_mono() => DuplexMode::HalfDuplexMono,
+            DuplexMode::HalfDuplexMono if preset.supports_fdd_mono() => DuplexMode::FddMono,
+            other => other,
+        }
+    }
+
+    /// True if `self` is an applicable duplex option for `preset`.
+    pub fn is_supported_for(self, preset: ModemPreset) -> bool {
+        self.normalize_for_preset(preset) == self
     }
 }
 
@@ -356,9 +406,13 @@ pub struct AppConfig {
     pub peer_ip: String,
     pub preset: ModemPreset,
     pub duplex: DuplexMode,
-    pub preferred_device: Option<String>,
+    pub preferred_output_device: Option<String>,
+    pub preferred_input_device: Option<String>,
     pub monitor_enabled: bool,
     pub monitor_volume: f32,
+    pub rx_gain: f32,
+    pub rx_agc: bool,
+    pub echo_blank_ms: u32,
     pub handshake_style: HandshakeStyle,
     pub virtual_wire: bool,
     pub snr_db: f32,
@@ -399,16 +453,16 @@ impl AppConfig {
             }
         };
 
-        let mut duplex = cli.duplex;
-        if duplex == DuplexMode::FddMono && !cli.preset.supports_fdd_mono() {
-            duplex = DuplexMode::StereoSplit;
-        }
+        let duplex = cli.duplex.normalize_for_preset(cli.preset);
 
         let handshake_style = if cli.no_handshake {
             HandshakeStyle::Off
         } else {
             cli.handshake_style
         };
+
+        let preferred_output_device = cli.output_device.or_else(|| cli.device.clone());
+        let preferred_input_device = cli.input_device.or(cli.device);
 
         Self {
             is_loopback,
@@ -417,9 +471,13 @@ impl AppConfig {
             peer_ip,
             preset: cli.preset,
             duplex,
-            preferred_device: cli.device,
+            preferred_output_device,
+            preferred_input_device,
             monitor_enabled: cli.monitor,
             monitor_volume: cli.monitor_volume.clamp(0.0, 1.0),
+            rx_gain: cli.rx_gain.clamp(0.25, 8.0),
+            rx_agc: cli.rx_agc || !is_loopback,
+            echo_blank_ms: cli.echo_blank_ms.clamp(50, 600),
             handshake_style,
             virtual_wire: cli.virtual_wire,
             snr_db: cli.snr_db.clamp(0.0, 60.0),

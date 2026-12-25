@@ -7,13 +7,33 @@ use std::path::{Path, PathBuf};
 
 use imgui::{Context, FontConfig, FontGlyphRanges, FontSource};
 
-const MACOS_FALLBACK_FONT_CANDIDATES: &[&str] = &[
+#[cfg(target_os = "macos")]
+const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     "/System/Library/Fonts/SFNS.ttf",
     "/System/Library/Fonts/Geneva.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
     "/System/Library/Fonts/Supplemental/Arial.ttf",
 ];
+
+#[cfg(target_os = "windows")]
+const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[
+    r"C:\Windows\Fonts\consola.ttf",
+    r"C:\Windows\Fonts\segoeui.ttf",
+    r"C:\Windows\Fonts\arial.ttf",
+];
+
+#[cfg(target_os = "linux")]
+const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+    "/usr/share/fonts/gnu-free/FreeMono.ttf",
+];
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[];
 
 /// Configure ImGui's font atlas with the built-in default font and optional system fallback.
 ///
@@ -32,7 +52,7 @@ pub fn configure_fonts(
     let fallback_path: Option<PathBuf> = if let Some(path) = explicit_fallback {
         Some(path.to_path_buf())
     } else if enable_system_fallback {
-        MACOS_FALLBACK_FONT_CANDIDATES
+        SYSTEM_FALLBACK_FONT_CANDIDATES
             .iter()
             .map(PathBuf::from)
             .find(|p| p.exists())

@@ -15,7 +15,9 @@ use ringbuf::traits::{Consumer, Producer, Split};
 use ringbuf::HeapRb;
 
 use crate::audio::coreaudio::start_monitor_only_stream;
-use crate::audio::{allocate_ring_pairs, AudioEndpoints, LiveAudioParams, AUDIO_RING_CAPACITY};
+use crate::audio::{
+    allocate_ring_pairs, AudioEndpoints, LiveAudioParams, SoftAgc, AUDIO_RING_CAPACITY,
+};
 use crate::config::DuplexMode;
 use crate::dsp::rrc::PstnLineFilter;
 use crate::dsp::SAMPLE_RATE;
@@ -57,7 +59,7 @@ pub fn start_virtual_wire(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
-    let is_fdd = duplex == DuplexMode::FddMono;
+    let is_mono = duplex.is_mono();
 
     let worker = thread::Builder::new()
         .name("virtual-wire-audio".to_string())
@@ -65,6 +67,8 @@ pub fn start_virtual_wire(
             let mut rng = StdRng::seed_from_u64(0x1995_0480);
             let mut pstn_ch0 = PstnLineFilter::new(SAMPLE_RATE);
             let mut pstn_ch1 = PstnLineFilter::new(SAMPLE_RATE);
+            let mut agc0 = SoftAgc::default();
+            let mut agc1 = SoftAgc::default();
             // Process in 5 ms blocks (240 frames at 48 kHz) for smooth low-latency pacing.
             const BLOCK: usize = 240;
             let block_dur = Duration::from_micros(5_000);
@@ -92,6 +96,10 @@ pub fn start_virtual_wire(
                 let pstn_on = params.get_pstn_filter();
                 let mon_on = params.get_monitor_enabled();
                 let mon_vol = params.get_monitor_volume();
+                let rx_gain = params.get_rx_gain();
+                let rx_agc = params.get_rx_agc();
+                let mut last_rms0 = 0.0f32;
+                let mut last_rms1 = 0.0f32;
 
                 for _ in 0..BLOCK {
                     let s0 = tx0_c.try_pop().unwrap_or(0.0);
@@ -107,7 +115,7 @@ pub fn start_virtual_wire(
                         (0.0, 0.0)
                     };
 
-                    let (mut out0, mut out1) = if is_fdd {
+                    let (mut out0, mut out1) = if is_mono {
                         let mono = ((s0 + s1) * 0.5 + n0).clamp(-1.0, 1.0);
                         (mono, mono)
                     } else {
@@ -116,15 +124,24 @@ pub fn start_virtual_wire(
 
                     if pstn_on {
                         out0 = pstn_ch0.process(out0).clamp(-1.0, 1.0);
-                        out1 = if is_fdd {
+                        out1 = if is_mono {
                             out0
                         } else {
                             pstn_ch1.process(out1).clamp(-1.0, 1.0)
                         };
                     }
 
-                    let _ = rx0_p.try_push(out0);
-                    let _ = rx1_p.try_push(out1);
+                    let (rx0, rms0) = agc0.process(out0, rx_gain, rx_agc);
+                    let (rx1, rms1) = if is_mono {
+                        (rx0, rms0)
+                    } else {
+                        agc1.process(out1, rx_gain, rx_agc)
+                    };
+                    last_rms0 = rms0;
+                    last_rms1 = rms1;
+
+                    let _ = rx0_p.try_push(rx0);
+                    let _ = rx1_p.try_push(rx1);
 
                     if mon_on {
                         let ml = ((out0 * 0.72 + out1 * 0.28) * mon_vol).clamp(-0.95, 0.95);
@@ -133,6 +150,8 @@ pub fn start_virtual_wire(
                         let _ = mon_mix_p.try_push(mr);
                     }
                 }
+                params.set_rx_rms(0, last_rms0);
+                params.set_rx_rms(1, last_rms1);
             }
         })
         .expect("Failed to spawn virtual wire thread");

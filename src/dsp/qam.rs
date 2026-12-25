@@ -669,7 +669,7 @@ impl QamDemodulator {
             search_step,
             state: QamRxState::Searching { pending_lock: None },
             carrier_detect: false,
-            squelch_power: 0.004,
+            squelch_power: 0.00025,
         }
     }
 
