@@ -1131,8 +1131,8 @@ impl OfdmDemodulator {
             let combined_snr = if eq_err_cnt[sb_idx] >= 16 {
                 let mse = (eq_err_sum[sb_idx] / eq_err_cnt[sb_idx] as f64).max(1e-6);
                 let eq_snr = (10.0 * (1.0 / mse).log10()).clamp(0.0, 55.0);
-                // Conservative blend: catches both additive noise (LTS) and multipath/CP ISI (DATA EQ).
-                lts_snr.min(eq_snr + 1.5)
+                // Honest conservative minimum: catches both additive noise (LTS) and real-channel ISI/crosstalk (DATA EQ).
+                lts_snr.min(eq_snr)
             } else {
                 lts_snr
             };
@@ -1723,7 +1723,12 @@ impl SraController {
             }
 
             if self.consecutive_crc_errs >= 2 || margin_breached {
-                let mut target = Vx2Profile::from_subband_snrs(&self.ema_snr_db, &eff_atten);
+                let backed_off = if self.consecutive_crc_errs >= 2 {
+                    self.ema_snr_db.map(|s| (s - 2.0).max(0.0))
+                } else {
+                    self.ema_snr_db
+                };
+                let mut target = Vx2Profile::from_subband_snrs(&backed_off, &eff_atten);
                 if self.consecutive_crc_errs >= 2 && target.net_bitrate_bps() >= cur_bps {
                     target = cur.step_down_one_notch();
                 }

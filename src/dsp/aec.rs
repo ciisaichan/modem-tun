@@ -14,9 +14,8 @@
 //!    and resets Background back to Foreground if double-talk causes divergence. This guarantees
 //!    zero divergence under 100% continuous simultaneous full-duplex QAM/OFDM traffic.
 
-#![allow(dead_code)]
-
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
@@ -37,7 +36,9 @@ const BULK_PRE_CURSOR_SAMPLES: usize = 48;
 const DELAY_LINE_CAP: usize = 8_192;
 const DELAY_LINE_MASK: usize = DELAY_LINE_CAP - 1;
 /// Number of active TX/RX samples captured before auto-locking bulk delay during `EC-TRN`.
-const CAL_CAPTURE_SAMPLES: usize = 11_520; // 240 ms at 48 kHz
+/// `7680` samples (`160 ms`) gives >33 dB correlation gain across `0..110 ms` delays while
+/// leaving the remaining `~520 ms` of `EC-TRN` for zero-stall real-time PBFDAF convergence.
+const CAL_CAPTURE_SAMPLES: usize = 7_680; // 160 ms at 48 kHz
 
 /// Configuration parameters for [`AcousticEchoCanceller`].
 #[derive(Clone, Debug)]
@@ -59,7 +60,7 @@ impl Default for AecConfig {
         Self {
             partitions: AEC_DEFAULT_PARTITIONS,
             max_bulk_delay_samples: AEC_MAX_BULK_DELAY_SAMPLES,
-            mu_training: 1.55,
+            mu_training: 1.72,
             mu_single_talk: 1.05,
             mu_double_talk: 0.012,
         }
@@ -77,6 +78,86 @@ pub struct AecMetrics {
     pub training_active: bool,
     pub shadow_copies: u64,
     pub shadow_resets: u64,
+}
+
+/// Lock-free command & telemetry bridge between the real-time audio callback (which owns
+/// [`AcousticEchoCanceller`]) and the handshake / engine / GUI threads.
+pub struct AecControl {
+    cmd: AtomicU8,
+    erle_db_bits: AtomicU32,
+    delay_ms_bits: AtomicU32,
+    calibrated: AtomicBool,
+    ir_preview: Mutex<Vec<f32>>,
+}
+
+impl AecControl {
+    pub const CMD_NONE: u8 = 0;
+    pub const CMD_BEGIN_CAL: u8 = 1;
+    pub const CMD_FINISH_TRAIN: u8 = 2;
+
+    pub fn new() -> Self {
+        Self {
+            cmd: AtomicU8::new(Self::CMD_NONE),
+            erle_db_bits: AtomicU32::new(0.0f32.to_bits()),
+            delay_ms_bits: AtomicU32::new(0.0f32.to_bits()),
+            calibrated: AtomicBool::new(false),
+            ir_preview: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn request_begin_calibration(&self) {
+        self.cmd.store(Self::CMD_BEGIN_CAL, Ordering::Release);
+    }
+
+    pub fn request_finish_training(&self) {
+        self.cmd.store(Self::CMD_FINISH_TRAIN, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn take_cmd(&self) -> u8 {
+        self.cmd.swap(Self::CMD_NONE, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub fn publish_metrics(&self, m: &AecMetrics) {
+        self.erle_db_bits.store(m.erle_db.to_bits(), Ordering::Relaxed);
+        self.delay_ms_bits
+            .store(m.bulk_delay_ms.to_bits(), Ordering::Relaxed);
+        self.calibrated.store(m.calibrated, Ordering::Relaxed);
+    }
+
+    /// Non-blocking IR preview update safe to invoke from real-time audio threads.
+    #[inline]
+    pub fn try_publish_ir(&self, ir: Vec<f32>) {
+        if let Ok(mut guard) = self.ir_preview.try_lock() {
+            *guard = ir;
+        }
+    }
+
+    pub fn erle_db(&self) -> f32 {
+        f32::from_bits(self.erle_db_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn delay_ms(&self) -> f32 {
+        f32::from_bits(self.delay_ms_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn is_calibrated(&self) -> bool {
+        self.calibrated.load(Ordering::Relaxed)
+    }
+
+    pub fn ir_preview(&self) -> Vec<f32> {
+        self.ir_preview
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Default for AecControl {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Generate a flat-spectrum, zero-PAPR maximal-length LFSR PRBS burst (`EC-TRN`) optimized for
@@ -233,6 +314,9 @@ pub struct AcousticEchoCanceller {
     ema_bg: f32,
     bg_better_streak: u32,
     bg_worse_streak: u32,
+    echo_leak_streak: u32,
+    reconverge_blocks: u32,
+    single_talk_streak: u32,
     erle_db: f32,
     shadow_copies: u64,
     shadow_resets: u64,
@@ -286,6 +370,9 @@ impl AcousticEchoCanceller {
             ema_bg: 0.0,
             bg_better_streak: 0,
             bg_worse_streak: 0,
+            echo_leak_streak: 0,
+            reconverge_blocks: 0,
+            single_talk_streak: 0,
             erle_db: 0.0,
             shadow_copies: 0,
             shadow_resets: 0,
@@ -307,6 +394,9 @@ impl AcousticEchoCanceller {
         self.ema_bg = 0.0;
         self.bg_better_streak = 0;
         self.bg_worse_streak = 0;
+        self.echo_leak_streak = 0;
+        self.reconverge_blocks = 0;
+        self.single_talk_streak = 0;
     }
 
     /// Begin automatic `EC-TRN` bulk-delay calibration + fast silent-peer training.
@@ -337,6 +427,9 @@ impl AcousticEchoCanceller {
         }
         self.bg_better_streak = 0;
         self.bg_worse_streak = 0;
+        self.echo_leak_streak = 0;
+        self.reconverge_blocks = 0;
+        self.single_talk_streak = 0;
         self.shadow_copies = 0;
         self.shadow_resets = 0;
     }
@@ -447,6 +540,7 @@ impl AcousticEchoCanceller {
     }
 
     /// Process a contiguous slice of `(tx_ref, rx_mic)` pairs (convenience wrapper for tests/batch).
+    #[allow(dead_code)]
     pub fn process_slice(&mut self, tx_ref: &[f32], rx_mic: &[f32]) -> Vec<f32> {
         let n = tx_ref.len().min(rx_mic.len());
         let mut out = Vec::with_capacity(n);
@@ -473,39 +567,8 @@ impl AcousticEchoCanceller {
         self.reset_filters();
         self.calibrated = true;
 
-        // Run 4 iterative PBFDAF passes over the block-aligned silent `EC-TRN` buffer (`240 ms`,
-        // 4.5x over-determined vs 2560 taps) to converge rapidly to the Wiener/MMSE room IR!
-        let total = self.cal_tx.len().min(self.cal_rx.len());
-        let blocks = total / AEC_BLOCK_SIZE;
-        let mut tx_blk = [0.0f32; AEC_BLOCK_SIZE];
-        let mut rx_blk = [0.0f32; AEC_BLOCK_SIZE];
-        let mut dummy_out = [0.0f32; AEC_BLOCK_SIZE];
-
-        const REPLAY_PASSES: usize = 4;
-        for _pass in 0..REPLAY_PASSES {
-            // Reset only the input history (`x_prev` / `x_hist`), keeping learned weights `w_fg/w_bg`!
-            self.x_prev = [0.0; AEC_BLOCK_SIZE];
-            self.x_hist_head = 0;
-            for p in 0..self.config.partitions {
-                self.x_hist[p].fill(Complex::new(0.0, 0.0));
-            }
-            for b in 0..blocks {
-                let base = b * AEC_BLOCK_SIZE;
-                for i in 0..AEC_BLOCK_SIZE {
-                    let t = base + i;
-                    tx_blk[i] = if t >= self.bulk_delay {
-                        self.cal_tx[t - self.bulk_delay]
-                    } else {
-                        0.0
-                    };
-                    rx_blk[i] = self.cal_rx[t];
-                }
-                self.process_block(&tx_blk, &rx_blk, &mut dummy_out);
-            }
-        }
-
-        // Refresh the current `tx_block` (which just finished accumulating at `block_pos == 0`)
-        // using the newly locked `bulk_delay` so the immediately following `process_block` is seamless!
+        // Seed `tx_block`, `x_prev`, and `x_hist` directly from the circular `delay_line`
+        // using the newly locked `bulk_delay` — O(P) tiny FFTs (<0.2 ms), ZERO real-time audio stall!
         for i in 0..AEC_BLOCK_SIZE {
             let back = AEC_BLOCK_SIZE - i;
             let idx = self
@@ -514,14 +577,9 @@ impl AcousticEchoCanceller {
                 & DELAY_LINE_MASK;
             self.tx_block[i] = self.delay_line[idx];
         }
-        // Keep `x_prev` & `x_hist` aligned right before the current block (`blocks - 1` was ALREADY
-        // the exact current block during replay; shift back 1 block only for `tx_block`? Wait:
-        // `self.cal_tx` ended AT the current block, so `self.process_block` already processed it!
-        // Re-seed `x_prev` from `delay_line` one block earlier so the post-replay call won't double-step).
         for p in 0..self.config.partitions {
-            let p_back_blocks = p + 1;
             for i in 0..AEC_FFT_SIZE {
-                let back = (p_back_blocks + 1) * AEC_BLOCK_SIZE + AEC_BLOCK_SIZE - i;
+                let back = (p + 3) * AEC_BLOCK_SIZE - i;
                 let idx = self
                     .delay_write
                     .wrapping_sub(back + self.bulk_delay)
@@ -670,15 +728,34 @@ impl AcousticEchoCanceller {
             0.0
         };
         let far_ratio = p_fg / (p_y_fg + 1e-5);
-        let is_single_talk = far_ratio < 0.10;
-        let echo_path_changed = !self.calibrated || corr_ef_yf > 0.30 || p_y_fg < 0.02 * p_d;
+        let is_single_talk = far_ratio < 0.04 && p_y_fg > 1e-4;
+        if !self.training_mode {
+            // Compare `p_y_fg` against `p_x` (NOT `p_d`!) so loud far-end double-talk never
+            // mimics a missing echo estimate; require sustained correlation across >= 22 blocks (~59 ms).
+            let leak_now =
+                p_x > 0.005 && (corr_ef_yf > 0.32 || (p_y_fg < 0.03 * p_x && p_d > 0.005));
+            if leak_now {
+                self.echo_leak_streak = self.echo_leak_streak.saturating_add(1).min(48);
+            } else {
+                self.echo_leak_streak = self.echo_leak_streak.saturating_sub(2);
+            }
+        }
+        // Require >= 22 consecutive blocks (~59 ms) of sustained correlated echo leakage before
+        // treating the echo path as changed — completely immune to identical TX/RX modem preambles!
+        // Once a genuine shadow promotion occurs, keep a brief reconvergence window open so all
+        // remaining reverberation partitions settle cleanly past 40 dB ERLE.
+        let reconverging = self.reconverge_blocks > 0;
+        if reconverging {
+            self.reconverge_blocks -= 1;
+        }
+        let echo_path_changed = !self.calibrated || self.echo_leak_streak >= 22 || reconverging;
 
         let mu = if self.training_mode {
             self.config.mu_training
-        } else if is_single_talk {
-            self.config.mu_single_talk
         } else if echo_path_changed {
             self.config.mu_single_talk * 0.85
+        } else if is_single_talk {
+            self.config.mu_single_talk * 0.35
         } else {
             // Active double-talk while foreground echo canceller is healthy: keep BG frozen (0.0)
             // so uncorrelated far-end QAM/OFDM frames can never be overfit!
@@ -743,16 +820,19 @@ impl AcousticEchoCanceller {
             }
         } else {
             // Online Full-Duplex Shadow Filter Guard:
-            // Promote BG -> FG only when BG achieves a decisive sustained margin over FG!
+            // Promote BG -> FG only when adaptation is actively permitted and BG beats FG decisively!
             let promo_thresh = if is_single_talk { 0.80 } else { 0.58 };
             let need_streak = if is_single_talk { 6 } else { 10 };
-            if self.ema_bg < promo_thresh * self.ema_fg && self.ema_bg < 0.85 * self.ema_d {
+            if mu > 0.0 && self.ema_bg < promo_thresh * self.ema_fg && self.ema_bg < 0.85 * self.ema_d {
                 self.bg_better_streak += 1;
                 self.bg_worse_streak = 0;
                 if self.bg_better_streak >= need_streak {
                     self.copy_bg_to_fg();
                     self.ema_fg = self.ema_bg;
                     self.bg_better_streak = 0;
+                    if !is_single_talk {
+                        self.reconverge_blocks = 180;
+                    }
                 }
             } else if self.ema_bg > 1.25 * self.ema_fg {
                 // Double-talk pushed BG off track -> snap BG right back to safe FG!
@@ -768,15 +848,21 @@ impl AcousticEchoCanceller {
                 self.bg_worse_streak = 0;
             }
 
-            // Update single-talk ERLE readout only during single-talk pauses (never deflated by far-end!).
-            let single_talk_pause = is_single_talk && p_d > 1e-5;
-            if single_talk_pause {
-                let inst_erle = (10.0 * (p_d / p_fg.max(1e-11)).log10()).clamp(0.0, 65.0);
-                self.erle_db = if self.erle_db < 1.0 {
-                    inst_erle
-                } else {
-                    self.erle_db * 0.85 + inst_erle * 0.15
-                };
+            // Update single-talk ERLE readout only during sustained pure single-talk pauses
+            // (>= 10 consecutive blocks = 27 ms with < -18 dB residual), never deflated by far-end edges!
+            let pure_single_talk = far_ratio < 0.015 && p_y_fg > 5e-4 && p_d > 5e-4;
+            if pure_single_talk {
+                self.single_talk_streak = self.single_talk_streak.saturating_add(1);
+                if self.single_talk_streak >= 10 {
+                    let inst_erle = (10.0 * (p_d / p_fg.max(1e-11)).log10()).clamp(0.0, 65.0);
+                    self.erle_db = if self.erle_db < 1.0 {
+                        inst_erle
+                    } else {
+                        self.erle_db * 0.92 + inst_erle * 0.08
+                    };
+                }
+            } else {
+                self.single_talk_streak = 0;
             }
         }
     }
@@ -841,6 +927,26 @@ impl RoomEchoChannel {
         }
     }
 
+    /// Mild direct-path acoustic coupling with bulk propagation delay (`bulk_delay_ms`) and
+    /// realistic `< 1 ms` microphone/speaker dispersion (models far-end arrival across a desk).
+    pub fn direct_acoustic_path(bulk_delay_ms: f32, gain: f32) -> Self {
+        let d0 = ((bulk_delay_ms.clamp(0.0, 80.0) / 1000.0) * SAMPLE_RATE as f32).round() as usize;
+        let mut raw_taps = vec![(d0, 0.96f32), (d0 + 3, -0.08), (d0 + 18, 0.05)];
+        let energy: f32 = raw_taps.iter().map(|&(_, a)| a * a).sum();
+        let norm = gain / energy.sqrt().max(1e-6);
+        for (_, a) in &mut raw_taps {
+            *a *= norm;
+        }
+        let max_tap = raw_taps.iter().map(|&(idx, _)| idx).max().unwrap_or(0);
+        let cap = (max_tap + 64).next_power_of_two().max(256);
+        Self {
+            taps: raw_taps,
+            ring: vec![0.0; cap],
+            write_pos: 0,
+            mask: cap - 1,
+        }
+    }
+
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         self.ring[self.write_pos] = x;
@@ -879,7 +985,7 @@ mod tests {
         let mut room = RoomEchoChannel::realistic_room(25.0, 0.78, true);
         let mut aec = AcousticEchoCanceller::new(AecConfig::default());
 
-        let prbs = gen_aec_training_prbs(0.42);
+        let prbs = gen_aec_training_prbs(0.68);
         let mut mic: Vec<f32> = prbs.iter().map(|&x| room.process(x)).collect();
         // Add faint -50 dBFS room noise floor so ERLE test reflects real physics.
         add_awgn(&mut mic, 0.0005, 42);
@@ -902,8 +1008,8 @@ mod tests {
             1200 - BULK_PRE_CURSOR_SAMPLES
         );
 
-        // Measure true ground-truth ERLE on the final 70 ms of the 420 ms burst (after 350 ms!).
-        let eval_start = (0.35 * SAMPLE_RATE as f32) as usize;
+        // Measure true ground-truth ERLE on the final 80 ms of the 680 ms zero-stall EC-TRN burst!
+        let eval_start = (0.60 * SAMPLE_RATE as f32) as usize;
         let eval_end = prbs.len() - AEC_BLOCK_SIZE;
         let p_in: f32 = mic[eval_start..eval_end].iter().map(|s| s * s).sum();
         // Account for the constant `AEC_BLOCK_SIZE` streaming latency when aligning residual!
@@ -964,8 +1070,8 @@ mod tests {
             let mut echo_room = RoomEchoChannel::realistic_room(22.0, 0.85, false);
             let mut aec = AcousticEchoCanceller::new(AecConfig::default());
 
-            // 1. Silent EC-TRN calibration (420 ms PRBS + 40 ms tail)
-            let mut trn_tx = gen_aec_training_prbs(0.42);
+            // 1. Silent EC-TRN calibration (680 ms zero-stall PRBS + 40 ms tail)
+            let mut trn_tx = gen_aec_training_prbs(0.68);
             trn_tx.extend(std::iter::repeat_n(0.0f32, 1920));
             let trn_mic: Vec<f32> = trn_tx.iter().map(|&x| echo_room.process(x)).collect();
             aec.begin_calibration();
@@ -1053,7 +1159,7 @@ mod tests {
         let mut room_b = RoomEchoChannel::realistic_room(20.0, 0.54, true); // Moved & inverted!
         let mut aec = AcousticEchoCanceller::new(AecConfig::default());
 
-        let prbs = gen_aec_training_prbs(0.42);
+        let prbs = gen_aec_training_prbs(0.68);
         let mic_a: Vec<f32> = prbs.iter().map(|&x| room_a.process(x)).collect();
         aec.begin_calibration();
         let _ = aec.process_slice(&prbs, &mic_a);

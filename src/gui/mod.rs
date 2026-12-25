@@ -964,6 +964,19 @@ mod ui_snapshot_tests {
             n.subband_snr_db = snrs;
             n.bin_snr_db = bins;
             n.sra_switches = 3;
+            n.aec_erle_db = 44.6;
+            n.aec_delay_ms = 21.0;
+            n.aec_ir_preview = (0..64)
+                .map(|i| match i {
+                    1 => 1.0,
+                    3 => 0.42,
+                    6 => 0.28,
+                    10 => 0.19,
+                    16 => 0.14,
+                    22 => 0.09,
+                    _ => (0.12 * (-(i as f32) / 14.0).exp()).max(0.01),
+                })
+                .collect();
         });
         let mut diag_state = DashboardState::default();
         diag_state.fft_voiceband_zoom = false;

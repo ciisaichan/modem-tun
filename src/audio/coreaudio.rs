@@ -7,15 +7,18 @@
 //! - Automatic `f32` / `i16` sample format fallback
 //! - Full-gain single-node mono fan-out + live RX gain / soft AGC / VU metering
 
+use std::sync::Arc;
+
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, SampleFormat, Stream, StreamConfig};
-use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
 use crate::audio::{
     allocate_ring_pairs, AudioEndpoints, LiveAudioParams, SoftAgc, AUDIO_RING_CAPACITY,
 };
 use crate::config::DuplexMode;
+use crate::dsp::aec::{AcousticEchoCanceller, AecConfig, AecControl};
 use crate::dsp::SAMPLE_RATE;
 
 /// Discovered host audio device names for display in the GUI device selectors.
@@ -448,8 +451,26 @@ pub fn start_coreaudio(
     let out_channels = out_config.channels as usize;
     let in_channels = in_config.channels as usize;
 
-    let (endpoints, mut tx0_c, mut tx1_c, mut rx0_p, mut rx1_p) = allocate_ring_pairs();
+    let (mut endpoints, mut tx0_c, mut tx1_c, mut rx0_p, mut rx1_p) = allocate_ring_pairs();
     let (mut mon_mix_p, mut mon_mix_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY * 2).split();
+
+    let use_aec = duplex == DuplexMode::AecFullDuplexMono;
+    let (mut aec_ref0_p, mut aec_ref0_c) = HeapRb::<f32>::new(16_384).split();
+    let (mut aec_ref1_p, mut aec_ref1_c) = HeapRb::<f32>::new(16_384).split();
+    let aec_caller_ctrl = if use_aec {
+        let c = Arc::new(AecControl::new());
+        endpoints.aec_caller = Some(c.clone());
+        Some(c)
+    } else {
+        None
+    };
+    let aec_answerer_ctrl = if use_aec {
+        let c = Arc::new(AecControl::new());
+        endpoints.aec_answerer = Some(c.clone());
+        Some(c)
+    } else {
+        None
+    };
 
     let params_out = params.clone();
     let is_mono = duplex.is_mono();
@@ -458,14 +479,34 @@ pub fn start_coreaudio(
 
     let mut produce_out_frame = move || -> (f32, f32) {
         let s0 = if out_sr == SAMPLE_RATE {
-            tx0_c.try_pop().unwrap_or(0.0)
+            let v = tx0_c.try_pop().unwrap_or(0.0);
+            if use_aec {
+                let _ = aec_ref0_p.try_push(v);
+            }
+            v
         } else {
-            resamp_out0.next_dst(|| tx0_c.try_pop().unwrap_or(0.0))
+            resamp_out0.next_dst(|| {
+                let v = tx0_c.try_pop().unwrap_or(0.0);
+                if use_aec {
+                    let _ = aec_ref0_p.try_push(v);
+                }
+                v
+            })
         };
         let s1 = if out_sr == SAMPLE_RATE {
-            tx1_c.try_pop().unwrap_or(0.0)
+            let v = tx1_c.try_pop().unwrap_or(0.0);
+            if use_aec {
+                let _ = aec_ref1_p.try_push(v);
+            }
+            v
         } else {
-            resamp_out1.next_dst(|| tx1_c.try_pop().unwrap_or(0.0))
+            resamp_out1.next_dst(|| {
+                let v = tx1_c.try_pop().unwrap_or(0.0);
+                if use_aec {
+                    let _ = aec_ref1_p.try_push(v);
+                }
+                v
+            })
         };
 
         let line0 = s0.clamp(-1.0, 1.0);
@@ -543,6 +584,16 @@ pub fn start_coreaudio(
     let params_in = params.clone();
     let mut agc0 = SoftAgc::default();
     let mut agc1 = SoftAgc::default();
+    let mut aec_caller = if use_aec {
+        Some(AcousticEchoCanceller::new(AecConfig::default()))
+    } else {
+        None
+    };
+    let mut aec_answerer = if use_aec {
+        Some(AcousticEchoCanceller::new(AecConfig::default()))
+    } else {
+        None
+    };
     let mut resamp_in0 = StreamingResampler::new(in_sr, SAMPLE_RATE);
     let mut resamp_in1 = StreamingResampler::new(in_sr, SAMPLE_RATE);
     let mut vu_tick: usize = 0;
@@ -560,12 +611,94 @@ pub fn start_coreaudio(
                 raw0
             };
             let mut emit_mono = |s: f32| {
-                let (out, rms) = agc0.process(s, user_gain, agc_on);
-                let _ = rx0_p.try_push(out);
-                let _ = rx1_p.try_push(out);
-                if update_vu {
-                    params_in.set_rx_rms(0, rms);
-                    params_in.set_rx_rms(1, rms);
+                if use_aec {
+                    if update_vu {
+                        if let (Some(ctrl), Some(dsp)) = (&aec_caller_ctrl, &mut aec_caller) {
+                            match ctrl.take_cmd() {
+                                AecControl::CMD_BEGIN_CAL => {
+                                    // Trim ref ring backlog down to <= 64 samples so bulk delay stays causal!
+                                    while aec_ref0_c.occupied_len() > 64 {
+                                        let _ = aec_ref0_c.try_pop();
+                                    }
+                                    dsp.begin_calibration();
+                                }
+                                AecControl::CMD_FINISH_TRAIN => {
+                                    dsp.finish_training();
+                                    ctrl.publish_metrics(&dsp.metrics());
+                                    ctrl.try_publish_ir(dsp.export_ir_preview(64));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let (Some(ctrl), Some(dsp)) = (&aec_answerer_ctrl, &mut aec_answerer) {
+                            match ctrl.take_cmd() {
+                                AecControl::CMD_BEGIN_CAL => {
+                                    while aec_ref1_c.occupied_len() > 64 {
+                                        let _ = aec_ref1_c.try_pop();
+                                    }
+                                    dsp.begin_calibration();
+                                }
+                                AecControl::CMD_FINISH_TRAIN => {
+                                    dsp.finish_training();
+                                    ctrl.publish_metrics(&dsp.metrics());
+                                    ctrl.try_publish_ir(dsp.export_ir_preview(64));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+
+                    // Keep ref rings bounded if output ran ahead before AEC started.
+                    while aec_ref0_c.occupied_len() > 4096 {
+                        let _ = aec_ref0_c.try_pop();
+                    }
+                    while aec_ref1_c.occupied_len() > 4096 {
+                        let _ = aec_ref1_c.try_pop();
+                    }
+                    let ref0 = aec_ref0_c.try_pop().unwrap_or(0.0);
+                    let ref1 = aec_ref1_c.try_pop().unwrap_or(0.0);
+
+                    // Pre-AGC AEC: cancel local TX reference strictly BEFORE SoftAgc!
+                    let clean_ans = aec_answerer
+                        .as_mut()
+                        .map(|d| d.process_sample(ref1, s))
+                        .unwrap_or(s);
+                    let clean_cal = aec_caller
+                        .as_mut()
+                        .map(|d| d.process_sample(ref0, s))
+                        .unwrap_or(s);
+
+                    let (out0, rms0) = agc0.process(clean_ans, user_gain, agc_on);
+                    let (out1, rms1) = agc1.process(clean_cal, user_gain, agc_on);
+                    let _ = rx0_p.try_push(out0);
+                    let _ = rx1_p.try_push(out1);
+                    if update_vu {
+                        params_in.set_rx_rms(0, rms0);
+                        params_in.set_rx_rms(1, rms1);
+                        if vu_tick.is_multiple_of(4096) {
+                            let export_ir = vu_tick.is_multiple_of(12_288);
+                            if let (Some(ctrl), Some(dsp)) = (&aec_caller_ctrl, &mut aec_caller) {
+                                ctrl.publish_metrics(&dsp.metrics());
+                                if export_ir {
+                                    ctrl.try_publish_ir(dsp.export_ir_preview(64));
+                                }
+                            }
+                            if let (Some(ctrl), Some(dsp)) = (&aec_answerer_ctrl, &mut aec_answerer) {
+                                ctrl.publish_metrics(&dsp.metrics());
+                                if export_ir {
+                                    ctrl.try_publish_ir(dsp.export_ir_preview(64));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let (out, rms) = agc0.process(s, user_gain, agc_on);
+                    let _ = rx0_p.try_push(out);
+                    let _ = rx1_p.try_push(out);
+                    if update_vu {
+                        params_in.set_rx_rms(0, rms);
+                        params_in.set_rx_rms(1, rms);
+                    }
                 }
             };
             if in_sr == SAMPLE_RATE {

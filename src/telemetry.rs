@@ -99,10 +99,12 @@ pub struct NodeTelemetry {
     pub subband_atten_db: [f32; 8],
     /// Live 228-bin (`0.38..21.66 kHz`) subcarrier SNR curve (dB) for Channel Diagnostics UI.
     pub bin_snr_db: Vec<f32>,
-    /// Live Acoustic Echo Canceller ERLE (dB) when AEC 2-wire full-duplex is active (Phase 2/3).
+    /// Live Acoustic Echo Canceller ERLE (dB) when AEC 2-wire full-duplex is active.
     pub aec_erle_db: f32,
-    /// Estimated bulk echo delay in milliseconds (Phase 2/3).
+    /// Estimated bulk echo delay in milliseconds.
     pub aec_delay_ms: f32,
+    /// Downsampled magnitude envelope (`0..1`) of the active AEC foreground echo impulse response (`0..53 ms`).
+    pub aec_ir_preview: Vec<f32>,
     pub evm_rms_percent: f32,
     /// Real acoustic line SNR (dB) measured during V.34 / V.X1 comb probing (when available).
     pub measured_snr_db: Option<f32>,
@@ -151,6 +153,7 @@ impl NodeTelemetry {
             bin_snr_db: Vec::new(),
             aec_erle_db: 0.0,
             aec_delay_ms: 0.0,
+            aec_ir_preview: Vec::new(),
             evm_rms_percent: 0.0,
             measured_snr_db: None,
             measured_fmax_hz: None,

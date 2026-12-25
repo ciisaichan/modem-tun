@@ -167,15 +167,18 @@ pub enum DuplexMode {
     StereoSplit,
     /// Frequency-Division Duplex on a single shared mono channel (Bell 103 / V.21 / V.22 / V.22bis).
     FddMono,
-    /// Echo-blanked half-duplex on a single shared mono channel (single-band standards: Bell 202 / V.29 / V.32 / V.X1).
+    /// Echo-blanked half-duplex on a single shared mono channel (single-band standards: Bell 202 / V.29 / V.32 / V.X1 / V.X2).
     HalfDuplexMono,
+    /// True 2-wire simultaneous full-duplex mono using PBFDAF-MDF Adaptive Acoustic Echo Cancellation (V.32 / V.X1 / V.X2).
+    AecFullDuplexMono,
 }
 
 impl DuplexMode {
-    pub const ALL: [DuplexMode; 3] = [
+    pub const ALL: [DuplexMode; 4] = [
         DuplexMode::StereoSplit,
         DuplexMode::FddMono,
         DuplexMode::HalfDuplexMono,
+        DuplexMode::AecFullDuplexMono,
     ];
 
     pub fn label(self) -> &'static str {
@@ -183,23 +186,32 @@ impl DuplexMode {
             DuplexMode::StereoSplit => "Stereo Split (4-Wire)",
             DuplexMode::FddMono => "FDD Mono (2-Wire)",
             DuplexMode::HalfDuplexMono => "Half-Duplex Mono (Acoustic)",
+            DuplexMode::AecFullDuplexMono => "AEC Full-Duplex Mono (2-Wire)",
         }
     }
 
     pub fn is_mono(self) -> bool {
-        matches!(self, DuplexMode::FddMono | DuplexMode::HalfDuplexMono)
+        matches!(
+            self,
+            DuplexMode::FddMono | DuplexMode::HalfDuplexMono | DuplexMode::AecFullDuplexMono
+        )
     }
 
     /// Normalize duplex mode to the valid option for `preset`:
     /// - `StereoSplit` is supported by every standard.
     /// - FDD-capable standards (`Bell 103`, `V.21`, `V.22`, `V.22bis`) use `FddMono` for mono
-    ///   (true simultaneous full-duplex via separated frequency bands; half-duplex blanking is redundant).
-    /// - Single-band standards (`Bell 202`, `V.29`, `V.32`, `V.X1 HyperBand`) use `HalfDuplexMono` for mono.
+    ///   (true simultaneous full-duplex via separated frequency bands; echo cancellation is redundant).
+    /// - Single-band standards (`Bell 202`, `V.29`, `V.32`, `V.X1`, `V.X2`) support BOTH
+    ///   `HalfDuplexMono` (echo-blanking) and `AecFullDuplexMono` (true simultaneous 2-wire AEC).
     pub fn normalize_for_preset(self, preset: ModemPreset) -> Self {
         match self {
             DuplexMode::StereoSplit => DuplexMode::StereoSplit,
             DuplexMode::FddMono if !preset.supports_fdd_mono() => DuplexMode::HalfDuplexMono,
-            DuplexMode::HalfDuplexMono if preset.supports_fdd_mono() => DuplexMode::FddMono,
+            DuplexMode::HalfDuplexMono | DuplexMode::AecFullDuplexMono
+                if preset.supports_fdd_mono() =>
+            {
+                DuplexMode::FddMono
+            }
             other => other,
         }
     }

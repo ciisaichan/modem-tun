@@ -19,7 +19,7 @@ use crate::audio::{
     allocate_ring_pairs, AudioEndpoints, LiveAudioParams, SoftAgc, AUDIO_RING_CAPACITY,
 };
 use crate::config::DuplexMode;
-use crate::dsp::aec::RoomEchoChannel;
+use crate::dsp::aec::{AcousticEchoCanceller, AecConfig, AecControl, RoomEchoChannel};
 use crate::dsp::rrc::PstnLineFilter;
 use crate::dsp::SAMPLE_RATE;
 
@@ -49,7 +49,23 @@ pub fn start_virtual_wire(
     params: LiveAudioParams,
     enable_speaker_monitor: bool,
 ) -> (VirtualWireSession, AudioEndpoints) {
-    let (endpoints, mut tx0_c, mut tx1_c, mut rx0_p, mut rx1_p) = allocate_ring_pairs();
+    let (mut endpoints, mut tx0_c, mut tx1_c, mut rx0_p, mut rx1_p) = allocate_ring_pairs();
+
+    let use_aec = duplex == DuplexMode::AecFullDuplexMono;
+    let aec_caller_ctrl = if use_aec {
+        let c = Arc::new(AecControl::new());
+        endpoints.aec_caller = Some(c.clone());
+        Some(c)
+    } else {
+        None
+    };
+    let aec_answerer_ctrl = if use_aec {
+        let c = Arc::new(AecControl::new());
+        endpoints.aec_answerer = Some(c.clone());
+        Some(c)
+    } else {
+        None
+    };
 
     let (mut mon_mix_p, mon_mix_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY * 2).split();
     let monitor_stream = if enable_speaker_monitor {
@@ -70,8 +86,26 @@ pub fn start_virtual_wire(
             let mut pstn_ch1 = PstnLineFilter::new(SAMPLE_RATE);
             let mut agc0 = SoftAgc::default();
             let mut agc1 = SoftAgc::default();
+            let mut aec_caller = if use_aec {
+                Some(AcousticEchoCanceller::new(AecConfig::default()))
+            } else {
+                None
+            };
+            let mut aec_answerer = if use_aec {
+                Some(AcousticEchoCanceller::new(AecConfig::default()))
+            } else {
+                None
+            };
+            let mut aec_pub_tick: u32 = 0;
             let mut active_room_delay_ms = params.get_room_echo_delay_ms();
-            let mut room_echo = RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.85, false);
+            let mut echo_self_a =
+                RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, false);
+            let mut echo_self_b =
+                RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, true);
+            let mut far_a_to_b =
+                RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34);
+            let mut far_b_to_a =
+                RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34);
             // Process in 5 ms blocks (240 frames at 48 kHz) for smooth low-latency pacing.
             const BLOCK: usize = 240;
             let block_dur = Duration::from_micros(5_000);
@@ -105,10 +139,40 @@ pub fn start_virtual_wire(
                 let desired_delay_ms = params.get_room_echo_delay_ms();
                 if desired_delay_ms != active_room_delay_ms {
                     active_room_delay_ms = desired_delay_ms;
-                    room_echo = RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.85, false);
+                    echo_self_a =
+                        RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, false);
+                    echo_self_b =
+                        RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, true);
+                    far_a_to_b =
+                        RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34);
+                    far_b_to_a =
+                        RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34);
                 }
                 let mut last_rms0 = 0.0f32;
                 let mut last_rms1 = 0.0f32;
+
+                if let (Some(ctrl), Some(dsp)) = (&aec_caller_ctrl, &mut aec_caller) {
+                    match ctrl.take_cmd() {
+                        AecControl::CMD_BEGIN_CAL => dsp.begin_calibration(),
+                        AecControl::CMD_FINISH_TRAIN => {
+                            dsp.finish_training();
+                            ctrl.publish_metrics(&dsp.metrics());
+                            ctrl.try_publish_ir(dsp.export_ir_preview(64));
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(ctrl), Some(dsp)) = (&aec_answerer_ctrl, &mut aec_answerer) {
+                    match ctrl.take_cmd() {
+                        AecControl::CMD_BEGIN_CAL => dsp.begin_calibration(),
+                        AecControl::CMD_FINISH_TRAIN => {
+                            dsp.finish_training();
+                            ctrl.publish_metrics(&dsp.metrics());
+                            ctrl.try_publish_ir(dsp.export_ir_preview(64));
+                        }
+                        _ => {}
+                    }
+                }
 
                 for _ in 0..BLOCK {
                     let s0 = tx0_c.try_pop().unwrap_or(0.0);
@@ -125,32 +189,54 @@ pub fn start_virtual_wire(
                     };
 
                     let (mut out0, mut out1) = if is_mono {
-                        let mixed = (s0 + s1) * 0.5;
-                        let acoustic = if room_echo_on {
-                            room_echo.process(mixed)
+                        if room_echo_on {
+                            // Realistic two-endpoint acoustic room:
+                            // - Each mic picks up strong multi-tap reverberant SELF-ECHO (0.72x, +3.5 dB)
+                            //   PLUS delayed direct-path FAR-END arrival (0.48x) on the same mono channel!
+                            let mic_b = (echo_self_b.process(s1) + far_a_to_b.process(s0) + n0)
+                                .clamp(-1.0, 1.0);
+                            let mic_a = (echo_self_a.process(s0) + far_b_to_a.process(s1) + n1)
+                                .clamp(-1.0, 1.0);
+                            (mic_b, mic_a)
                         } else {
-                            mixed
-                        };
-                        let mono = (acoustic + n0).clamp(-1.0, 1.0);
-                        (mono, mono)
+                            let mono = ((s0 + s1) * 0.5 + n0).clamp(-1.0, 1.0);
+                            (mono, mono)
+                        }
                     } else {
                         ((s0 + n0).clamp(-1.0, 1.0), (s1 + n1).clamp(-1.0, 1.0))
                     };
 
                     if pstn_on {
                         out0 = pstn_ch0.process(out0).clamp(-1.0, 1.0);
-                        out1 = if is_mono {
+                        out1 = if is_mono && !room_echo_on {
                             out0
                         } else {
                             pstn_ch1.process(out1).clamp(-1.0, 1.0)
                         };
                     }
 
-                    let (rx0, rms0) = agc0.process(out0, rx_gain, rx_agc);
-                    let (rx1, rms1) = if is_mono {
+                    // Pre-AGC Adaptive Acoustic Echo Cancellation (strictly BEFORE SoftAgc!).
+                    // rx_ch0 = Answerer RX (cancel Answerer's own TX `s1`);
+                    // rx_ch1 = Caller RX (cancel Caller's own TX `s0`).
+                    let (pre_agc0, pre_agc1) = if use_aec {
+                        let c_ans = aec_answerer
+                            .as_mut()
+                            .map(|d| d.process_sample(s1, out0))
+                            .unwrap_or(out0);
+                        let c_cal = aec_caller
+                            .as_mut()
+                            .map(|d| d.process_sample(s0, out1))
+                            .unwrap_or(out1);
+                        (c_ans, c_cal)
+                    } else {
+                        (out0, out1)
+                    };
+
+                    let (rx0, rms0) = agc0.process(pre_agc0, rx_gain, rx_agc);
+                    let (rx1, rms1) = if is_mono && !use_aec && !room_echo_on {
                         (rx0, rms0)
                     } else {
-                        agc1.process(out1, rx_gain, rx_agc)
+                        agc1.process(pre_agc1, rx_gain, rx_agc)
                     };
                     last_rms0 = rms0;
                     last_rms1 = rms1;
@@ -167,6 +253,25 @@ pub fn start_virtual_wire(
                 }
                 params.set_rx_rms(0, last_rms0);
                 params.set_rx_rms(1, last_rms1);
+
+                if use_aec {
+                    aec_pub_tick = aec_pub_tick.wrapping_add(1);
+                    if aec_pub_tick.is_multiple_of(20) {
+                        let export_ir = aec_pub_tick.is_multiple_of(60);
+                        if let (Some(ctrl), Some(dsp)) = (&aec_caller_ctrl, &mut aec_caller) {
+                            ctrl.publish_metrics(&dsp.metrics());
+                            if export_ir {
+                                ctrl.try_publish_ir(dsp.export_ir_preview(64));
+                            }
+                        }
+                        if let (Some(ctrl), Some(dsp)) = (&aec_answerer_ctrl, &mut aec_answerer) {
+                            ctrl.publish_metrics(&dsp.metrics());
+                            if export_ir {
+                                ctrl.try_publish_ir(dsp.export_ir_preview(64));
+                            }
+                        }
+                    }
+                }
             }
         })
         .expect("Failed to spawn virtual wire thread");

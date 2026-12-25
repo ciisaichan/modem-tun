@@ -16,6 +16,7 @@ use crate::audio::{ActiveAudioHandle, LiveAudioParams};
 use crate::config::{
     AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole, Vx1Tier, Vx2Profile,
 };
+use crate::dsp::aec::{gen_aec_training_prbs, AecControl};
 use crate::dsp::framing::{
     summarize_packet, FLAG_CTRL, FLAG_IPV4, FLAG_TEST, FLAG_V42_I, FLAG_V42_S,
 };
@@ -294,10 +295,16 @@ impl ModemEngine {
         };
 
         let handshake_style = self.config.handshake_style;
-        if handshake_style == HandshakeStyle::Off {
+        let aec_mono = self.config.duplex == DuplexMode::AecFullDuplexMono;
+        if handshake_style == HandshakeStyle::Off && !aec_mono {
             self.telemetry.set_link_state(LinkState::Online);
             self.telemetry
                 .push_log("Handshake disabled - Link is ONLINE immediately");
+        } else if handshake_style == HandshakeStyle::Off && aec_mono {
+            self.telemetry.set_link_state(LinkState::Handshaking);
+            self.telemetry.set_handshake_stage("AEC EC-TRN");
+            self.telemetry
+                .push_log("Handshake disabled - Running AEC EC-TRN echo calibration...");
         } else if !self.config.is_loopback && self.config.node_role == NodeRole::Answerer {
             self.telemetry.set_link_state(LinkState::WaitingForCall);
             self.telemetry.set_handshake_stage("Waiting for DTMF");
@@ -336,6 +343,7 @@ impl ModemEngine {
                 true,
                 endpoints.tx_ch0,
                 endpoints.rx_ch1,
+                endpoints.aec_caller,
                 tx_a_receiver,
                 utun_a.clone(),
                 Some(LoopbackNatRule::for_node_a_rx()),
@@ -361,6 +369,7 @@ impl ModemEngine {
                 true,
                 endpoints.tx_ch1,
                 endpoints.rx_ch0,
+                endpoints.aec_answerer,
                 tx_b_receiver.unwrap(),
                 utun_b.clone(),
                 Some(LoopbackNatRule::for_node_b_rx()),
@@ -397,9 +406,21 @@ impl ModemEngine {
             }
         } else {
             let role = self.config.node_role;
-            let (tx_prod, rx_cons, rx_ch_idx, rx_dir) = match role {
-                NodeRole::Caller => (endpoints.tx_ch0, endpoints.rx_ch1, 1, "PEER -> CALLER"),
-                NodeRole::Answerer => (endpoints.tx_ch1, endpoints.rx_ch0, 0, "PEER -> ANSWER"),
+            let (tx_prod, rx_cons, aec_ctrl, rx_ch_idx, rx_dir) = match role {
+                NodeRole::Caller => (
+                    endpoints.tx_ch0,
+                    endpoints.rx_ch1,
+                    endpoints.aec_caller,
+                    1,
+                    "PEER -> CALLER",
+                ),
+                NodeRole::Answerer => (
+                    endpoints.tx_ch1,
+                    endpoints.rx_ch0,
+                    endpoints.aec_answerer,
+                    0,
+                    "PEER -> ANSWER",
+                ),
             };
 
             let ready_count = Arc::new(AtomicUsize::new(0));
@@ -417,6 +438,7 @@ impl ModemEngine {
                 false,
                 tx_prod,
                 rx_cons,
+                aec_ctrl,
                 tx_a_receiver,
                 utun_a.clone(),
                 None,
@@ -593,6 +615,7 @@ fn spawn_node_lifecycle(
     is_loopback: bool,
     audio_tx: ringbuf::HeapProd<f32>,
     audio_rx: ringbuf::HeapCons<f32>,
+    aec_ctrl: Option<Arc<AecControl>>,
     rx_packets: Receiver<TxPacket>,
     utun: Option<Arc<UtunDevice>>,
     nat_rule: Option<LoopbackNatRule>,
@@ -615,6 +638,7 @@ fn spawn_node_lifecycle(
         is_loopback,
         audio_tx,
         audio_rx,
+        aec_ctrl,
         rx_packets,
         utun,
         nat_rule,
@@ -641,6 +665,7 @@ fn spawn_node_lifecycle_with_options(
     is_loopback: bool,
     mut audio_tx: ringbuf::HeapProd<f32>,
     mut audio_rx: ringbuf::HeapCons<f32>,
+    aec_ctrl: Option<Arc<AecControl>>,
     rx_packets: Receiver<TxPacket>,
     utun: Option<Arc<UtunDevice>>,
     nat_rule: Option<LoopbackNatRule>,
@@ -667,8 +692,11 @@ fn spawn_node_lifecycle_with_options(
                 } else {
                     None
                 };
-            // In Half-Duplex Mono (or mono FDD handshake turns), blank local echo tail during handshake turns.
-            let hs_echo_blank_ms = if duplex == DuplexMode::HalfDuplexMono {
+            // In mono handshake turns (before AEC EC-TRN locks), blank local echo tail during turns.
+            let hs_echo_blank_ms = if matches!(
+                duplex,
+                DuplexMode::HalfDuplexMono | DuplexMode::AecFullDuplexMono
+            ) {
                 audio_params.get_echo_blank_ms() as u64
             } else if duplex == DuplexMode::FddMono {
                 if is_loopback {
@@ -680,9 +708,11 @@ fn spawn_node_lifecycle_with_options(
                 0
             };
 
+            let needs_ec_trn = duplex == DuplexMode::AecFullDuplexMono && aec_ctrl.is_some();
+
             if handshake_style != HandshakeStyle::Off {
                 let wait_timeout = if is_loopback {
-                    Duration::from_secs(options.carrier_wait_secs.clamp(3, 10) as u64)
+                    Duration::from_secs(options.carrier_wait_secs.clamp(3, 6) as u64)
                 } else {
                     Duration::from_secs(options.carrier_wait_secs.clamp(3, 90) as u64)
                 };
@@ -742,7 +772,7 @@ fn spawn_node_lifecycle_with_options(
                     }
                 }
 
-                // Wait for peer node in loopback mode so both finish handshake before spawning RX.
+                // Wait for peer node in loopback mode so both finish handshake before EC-TRN / RX.
                 let sync_deadline = Instant::now() + Duration::from_secs(3);
                 while ready_count.load(Ordering::SeqCst) < expected_ready {
                     if stop.load(Ordering::Relaxed) || failed_flag.load(Ordering::Relaxed) {
@@ -758,6 +788,40 @@ fn spawn_node_lifecycle_with_options(
             } else {
                 while rx_packets.try_recv().is_ok() {}
                 while audio_rx.try_pop().is_some() {}
+                if needs_ec_trn {
+                    ready_count.fetch_add(1, Ordering::SeqCst);
+                    let sync_deadline = Instant::now() + Duration::from_secs(2);
+                    while ready_count.load(Ordering::SeqCst) < expected_ready {
+                        if stop.load(Ordering::Relaxed) || failed_flag.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if Instant::now() > sync_deadline {
+                            break;
+                        }
+                        while audio_rx.try_pop().is_some() {}
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                }
+            }
+
+            // 1.5. Alternating Silent Acoustic Echo Canceller Training (`EC-TRN`) for 2-Wire Full-Duplex!
+            if let Some(ref ctrl) = aec_ctrl {
+                if duplex == DuplexMode::AecFullDuplexMono {
+                    if !run_aec_ec_trn(
+                        role,
+                        is_node_b,
+                        rx_channel_idx,
+                        &mut audio_tx,
+                        &mut audio_rx,
+                        ctrl,
+                        &telemetry,
+                        &stop,
+                    ) {
+                        return;
+                    }
+                    while rx_packets.try_recv().is_ok() {}
+                    while audio_rx.try_pop().is_some() {}
+                }
             }
 
             // 2. Online Data Phase: hand audio_rx to a dedicated RX thread, run TX loop on this thread.
@@ -829,12 +893,13 @@ fn spawn_node_lifecycle_with_options(
                 sra_ctrl,
                 pending_sra_to_peer.clone(),
                 pending_local_tx_profile.clone(),
+                aec_ctrl.clone(),
                 telemetry.clone(),
                 stop.clone(),
             );
 
             // Only publish `LinkState::Online` once every node's RX worker is live and stale buffers are flushed.
-            if handshake_style != HandshakeStyle::Off {
+            if handshake_style != HandshakeStyle::Off || needs_ec_trn {
                 let live = ready_count.fetch_add(1, Ordering::SeqCst) + 1;
                 if live >= expected_ready * 2 && !failed_flag.load(Ordering::Relaxed) {
                     telemetry.clear_constellations();
@@ -858,9 +923,10 @@ fn spawn_node_lifecycle_with_options(
                     } else {
                         ""
                     };
+                    let aec_tag = if needs_ec_trn { " | AEC 2-Wire FDX" } else { "" };
                     telemetry.push_log(format!(
-                        "CARRIER LOCKED - Link ONLINE ({}{})",
-                        mode_desc, v42_tag
+                        "CARRIER LOCKED - Link ONLINE ({}{}{})",
+                        mode_desc, v42_tag, aec_tag
                     ));
                 }
             }
@@ -1204,6 +1270,7 @@ fn spawn_rx_data_worker(
     mut sra_ctrl: Option<SraController>,
     pending_sra_to_peer: Arc<Mutex<Option<Vx2Profile>>>,
     pending_local_tx_profile: Arc<Mutex<Option<Vx2Profile>>>,
+    aec_ctrl: Option<Arc<AecControl>>,
     telemetry: SharedTelemetry,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -1212,8 +1279,24 @@ fn spawn_rx_data_worker(
         .spawn(move || {
             let mut chunk = vec![0.0f32; 256];
             let zeros = [0.0f32; 256];
+            let mut last_aec_poll = Instant::now();
 
             while !stop.load(Ordering::Relaxed) {
+                if let Some(ref ctrl) = aec_ctrl {
+                    if last_aec_poll.elapsed() >= Duration::from_millis(200) {
+                        last_aec_poll = Instant::now();
+                        let erle = ctrl.erle_db();
+                        let delay = ctrl.delay_ms();
+                        let ir = ctrl.ir_preview();
+                        telemetry.update_node(is_node_b, |n| {
+                            n.aec_erle_db = erle;
+                            n.aec_delay_ms = delay;
+                            if !ir.is_empty() {
+                                n.aec_ir_preview = ir;
+                            }
+                        });
+                    }
+                }
                 let mut count = 0;
                 while count < chunk.len() {
                     if let Some(s) = audio_rx.try_pop() {
@@ -1461,6 +1544,208 @@ fn push_samples_blocking(
     }
 }
 
+/// Alternating silent Acoustic Echo Canceller training (`EC-TRN`) executed right before
+/// `ONLINE` in [`DuplexMode::AecFullDuplexMono`].
+///
+/// - **Slot 1 (Caller trains, Answerer silent)**: Caller triggers `CMD_BEGIN_CAL`, sends a `420 ms`
+///   flat-spectrum LFSR PRBS burst + `80 ms` tail, locks bulk delay + PBFDAF weights, and finishes.
+/// - **Slot 2 (Answerer trains, Caller silent)**: Exact symmetric mirror for Answerer.
+#[allow(clippy::too_many_arguments)]
+fn run_aec_ec_trn(
+    role: NodeRole,
+    is_node_b: bool,
+    rx_channel_idx: usize,
+    audio_tx: &mut ringbuf::HeapProd<f32>,
+    audio_rx: &mut ringbuf::HeapCons<f32>,
+    aec_ctrl: &Arc<AecControl>,
+    telemetry: &SharedTelemetry,
+    stop: &AtomicBool,
+) -> bool {
+    let drain_rx_for = |dur: Duration,
+                        rx: &mut ringbuf::HeapCons<f32>,
+                        tel: &SharedTelemetry,
+                        stop_flag: &AtomicBool|
+     -> bool {
+        let deadline = Instant::now() + dur;
+        let mut buf = [0.0f32; 256];
+        while Instant::now() < deadline {
+            if stop_flag.load(Ordering::Relaxed) {
+                return false;
+            }
+            let mut n = 0;
+            while n < buf.len() {
+                if let Some(s) = rx.try_pop() {
+                    buf[n] = s;
+                    n += 1;
+                } else {
+                    break;
+                }
+            }
+            if n > 0 {
+                tel.push_waveform(rx_channel_idx, &buf[..n]);
+            } else {
+                thread::sleep(Duration::from_millis(3));
+            }
+        }
+        true
+    };
+
+    let run_my_slot = |tx: &mut ringbuf::HeapProd<f32>,
+                       rx: &mut ringbuf::HeapCons<f32>|
+     -> bool {
+        telemetry.set_handshake_stage(format!("AEC EC-TRN ({})", role.label()));
+        if !drain_rx_for(Duration::from_millis(30), rx, telemetry, stop) {
+            return false;
+        }
+        aec_ctrl.request_begin_calibration();
+        // Give the audio callback ~20 ms to apply CMD_BEGIN_CAL & trim ref ring before PRBS starts.
+        if !drain_rx_for(Duration::from_millis(20), rx, telemetry, stop) {
+            return false;
+        }
+
+        let mut prbs = gen_aec_training_prbs(0.68);
+        prbs.extend(std::iter::repeat_n(0.0f32, 4_800)); // 100 ms trailing silence for reverb tail
+        let mut idx = 0;
+        let mut rx_buf = [0.0f32; 256];
+        while idx < prbs.len() {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            let pushed = tx.push_slice(&prbs[idx..]);
+            idx += pushed;
+            let mut n = 0;
+            while n < rx_buf.len() {
+                if let Some(s) = rx.try_pop() {
+                    rx_buf[n] = s;
+                    n += 1;
+                } else {
+                    break;
+                }
+            }
+            if n > 0 {
+                telemetry.push_waveform(rx_channel_idx, &rx_buf[..n]);
+            } else if pushed == 0 {
+                thread::sleep(Duration::from_millis(3));
+            }
+        }
+
+        // Wait until TX ring fully drains through DAC/VirtualWire, plus 90 ms acoustic propagation tail.
+        let drain_deadline = Instant::now() + Duration::from_millis(1400);
+        while tx.occupied_len() > 0 && Instant::now() < drain_deadline {
+            if !drain_rx_for(Duration::from_millis(10), rx, telemetry, stop) {
+                return false;
+            }
+        }
+        if !drain_rx_for(Duration::from_millis(90), rx, telemetry, stop) {
+            return false;
+        }
+
+        aec_ctrl.request_finish_training();
+        if !drain_rx_for(Duration::from_millis(35), rx, telemetry, stop) {
+            return false;
+        }
+
+        let erle = aec_ctrl.erle_db();
+        let delay = aec_ctrl.delay_ms();
+        let cal = aec_ctrl.is_calibrated();
+        let ir = aec_ctrl.ir_preview();
+        telemetry.update_node(is_node_b, |n| {
+            n.aec_erle_db = erle;
+            n.aec_delay_ms = delay;
+            if !ir.is_empty() {
+                n.aec_ir_preview = ir;
+            }
+        });
+        telemetry.push_log(format!(
+            "{}: AEC EC-TRN {} (delay={:.1}ms, ERLE={:.1}dB)",
+            role.label(),
+            if cal { "locked" } else { "bypassed (no echo)" },
+            delay,
+            erle
+        ));
+        true
+    };
+
+    // Energy-gated turn-around wait: listens for peer's EC-TRN PRBS burst to start AND finish
+    // cleanly (130 ms post-burst silence) so Caller & Answerer never collide regardless of OS latency!
+    let wait_peer_slot = |rx: &mut ringbuf::HeapCons<f32>| -> bool {
+        let start = Instant::now();
+        let start_timeout = Duration::from_millis(950);
+        let hard_timeout = Duration::from_millis(1900);
+        let mut seen_burst = false;
+        let mut active_blocks = 0u32;
+        let mut quiet_blocks = 0u32;
+        let mut buf = [0.0f32; 256];
+        let mut filled = 0usize;
+
+        while start.elapsed() < hard_timeout {
+            if stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            while filled < buf.len() {
+                if let Some(s) = rx.try_pop() {
+                    buf[filled] = s;
+                    filled += 1;
+                } else {
+                    break;
+                }
+            }
+            if filled < buf.len() {
+                if !seen_burst && start.elapsed() > start_timeout {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(3));
+                continue;
+            }
+
+            telemetry.push_waveform(rx_channel_idx, &buf);
+            let rms = (buf.iter().map(|s| s * s).sum::<f32>() / buf.len() as f32).sqrt();
+            filled = 0;
+
+            if !seen_burst {
+                if rms > 0.020 {
+                    active_blocks += 1;
+                    if active_blocks >= 4 {
+                        seen_burst = true;
+                        quiet_blocks = 0;
+                    }
+                } else {
+                    active_blocks = 0;
+                    if start.elapsed() > start_timeout {
+                        break;
+                    }
+                }
+            } else if rms < 0.012 {
+                quiet_blocks += 1;
+                // 26 blocks * 256 / 48000 = 138 ms of clean silence after peer PRBS + reverb tail.
+                if quiet_blocks >= 26 {
+                    break;
+                }
+            } else {
+                quiet_blocks = 0;
+            }
+        }
+        true
+    };
+
+    match role {
+        NodeRole::Caller => {
+            if !run_my_slot(audio_tx, audio_rx) {
+                return false;
+            }
+            telemetry.set_handshake_stage("AEC EC-TRN (Answerer)");
+            wait_peer_slot(audio_rx)
+        }
+        NodeRole::Answerer => {
+            telemetry.set_handshake_stage("AEC EC-TRN (Caller)");
+            if !wait_peer_slot(audio_rx) {
+                return false;
+            }
+            run_my_slot(audio_tx, audio_rx)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1495,6 +1780,7 @@ mod tests {
             true,
             eps.tx_ch0,
             eps.rx_ch1,
+            eps.aec_caller,
             tx_a_r,
             None,
             None,
@@ -1517,6 +1803,7 @@ mod tests {
             true,
             eps.tx_ch1,
             eps.rx_ch0,
+            eps.aec_answerer,
             tx_b_r,
             None,
             None,
@@ -1616,6 +1903,7 @@ mod tests {
                 true,
                 eps.tx_ch0,
                 eps.rx_ch1,
+                eps.aec_caller,
                 tx_a_r,
                 None,
                 None,
@@ -1638,6 +1926,7 @@ mod tests {
                 true,
                 eps.tx_ch1,
                 eps.rx_ch0,
+                eps.aec_answerer,
                 tx_b_r,
                 None,
                 None,
@@ -1700,6 +1989,7 @@ mod tests {
             true,
             eps.tx_ch0,
             eps.rx_ch1,
+            eps.aec_caller,
             tx_a_r,
             None,
             None,
@@ -1722,6 +2012,7 @@ mod tests {
             true,
             eps.tx_ch1,
             eps.rx_ch0,
+            eps.aec_answerer,
             tx_b_r,
             None,
             None,
@@ -1790,6 +2081,7 @@ mod tests {
                 true,
                 eps.tx_ch0,
                 eps.rx_ch1,
+                eps.aec_caller,
                 tx_a_r,
                 None,
                 None,
@@ -1812,6 +2104,7 @@ mod tests {
                 true,
                 eps.tx_ch1,
                 eps.rx_ch0,
+                eps.aec_answerer,
                 tx_b_r,
                 None,
                 None,
@@ -2006,6 +2299,7 @@ mod tests {
             false,
             eps.tx_ch0,
             eps.rx_ch1,
+            eps.aec_caller,
             tx_a_r,
             None,
             None,
@@ -2028,6 +2322,7 @@ mod tests {
             false,
             eps.tx_ch1,
             eps.rx_ch0,
+            eps.aec_answerer,
             tx_b_r,
             None,
             None,
@@ -2129,6 +2424,7 @@ mod tests {
                 false,
                 eps.tx_ch0,
                 eps.rx_ch1,
+                eps.aec_caller,
                 tx_a_r,
                 None,
                 None,
@@ -2151,6 +2447,7 @@ mod tests {
                 false,
                 eps.tx_ch1,
                 eps.rx_ch0,
+                eps.aec_answerer,
                 tx_b_r,
                 None,
                 None,
@@ -2339,6 +2636,7 @@ mod tests {
                 true,
                 eps.tx_ch0,
                 eps.rx_ch1,
+                eps.aec_caller,
                 tx_a_r,
                 None,
                 None,
@@ -2361,6 +2659,7 @@ mod tests {
                 true,
                 eps.tx_ch1,
                 eps.rx_ch0,
+                eps.aec_answerer,
                 tx_b_r,
                 None,
                 None,
@@ -2529,6 +2828,7 @@ mod tests {
                 true,
                 eps.tx_ch0,
                 eps.rx_ch1,
+                eps.aec_caller,
                 tx_a_r,
                 None,
                 None,
@@ -2551,6 +2851,7 @@ mod tests {
                 true,
                 eps.tx_ch1,
                 eps.rx_ch0,
+                eps.aec_answerer,
                 tx_b_r,
                 None,
                 None,
@@ -3185,6 +3486,7 @@ mod tests {
             true,
             eps.tx_ch0,
             eps.rx_ch1,
+            eps.aec_caller,
             tx_a_r,
             None,
             None,
@@ -3207,6 +3509,7 @@ mod tests {
             true,
             eps.tx_ch1,
             eps.rx_ch0,
+            eps.aec_answerer,
             tx_b_r,
             None,
             None,
@@ -3350,6 +3653,7 @@ mod tests {
             true,
             eps.tx_ch0,
             eps.rx_ch1,
+            eps.aec_caller,
             tx_a_r,
             None,
             None,
@@ -3373,6 +3677,7 @@ mod tests {
             true,
             eps.tx_ch1,
             eps.rx_ch0,
+            eps.aec_answerer,
             tx_b_r,
             None,
             None,
@@ -3506,6 +3811,7 @@ mod tests {
             true,
             eps.tx_ch0,
             eps.rx_ch1,
+            eps.aec_caller,
             tx_a_r,
             None,
             None,
@@ -3529,6 +3835,7 @@ mod tests {
             true,
             eps.tx_ch1,
             eps.rx_ch0,
+            eps.aec_answerer,
             tx_b_r,
             None,
             None,
@@ -3636,5 +3943,540 @@ mod tests {
         let _ = ha.join();
         let _ = hb.join();
         drop(vw);
+    }
+
+    #[test]
+    fn aec_full_duplex_mono_simultaneous_bidirectional_v32_vx1_vx2() {
+        // Full-stack Virtual Wire test with realistic 22 ms reverberant room echo simulator ON:
+        // proves true 2-wire simultaneous bidirectional full-duplex on ONE shared mono channel!
+        let cases: &[(&str, ModemPreset, HandshakeStyle)] = &[
+            ("V.32 9600", ModemPreset::V32_9600, HandshakeStyle::Off),
+            ("V.X1 80k", ModemPreset::Vx1HyperBand, HandshakeStyle::Off),
+            ("V.X2 HyperOFDM (Live HS+EC-TRN)", ModemPreset::Vx2HyperOfdm, HandshakeStyle::Auto),
+        ];
+
+        for &(label, preset, hs_style) in cases {
+            let params = LiveAudioParams::new(false, 0.0, 42.0, false);
+            params.set_room_echo_enabled(true);
+            params.set_room_echo_delay_ms(22);
+
+            let (vw, eps) =
+                start_virtual_wire(DuplexMode::AecFullDuplexMono, params.clone(), false);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicUsize::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let tel = SharedTelemetry::new(
+                NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+                Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+            );
+            tel.set_link_state(LinkState::Handshaking);
+            tel.set_v42_mode(true, true);
+
+            let (tx_a_s, tx_a_r) = bounded(32);
+            let (tx_b_s, tx_b_r) = bounded(32);
+
+            let opts = LinkOptions {
+                v42_enabled: true,
+                v42bis_enabled: false,
+                sra_enabled: preset == ModemPreset::Vx2HyperOfdm,
+                ..LinkOptions::default()
+            };
+
+            let ha = spawn_node_lifecycle_with_options(
+                "aec-a",
+                false,
+                NodeRole::Caller,
+                1,
+                "B->A",
+                preset,
+                DuplexMode::AecFullDuplexMono,
+                hs_style,
+                true,
+                eps.tx_ch0,
+                eps.rx_ch1,
+                eps.aec_caller,
+                tx_a_r,
+                None,
+                None,
+                ready.clone(),
+                2,
+                failed.clone(),
+                params.clone(),
+                tel.clone(),
+                stop.clone(),
+                opts.clone(),
+            );
+            let hb = spawn_node_lifecycle_with_options(
+                "aec-b",
+                true,
+                NodeRole::Answerer,
+                0,
+                "A->B",
+                preset,
+                DuplexMode::AecFullDuplexMono,
+                hs_style,
+                true,
+                eps.tx_ch1,
+                eps.rx_ch0,
+                eps.aec_answerer,
+                tx_b_r,
+                None,
+                None,
+                ready,
+                2,
+                failed,
+                params.clone(),
+                tel.clone(),
+                stop.clone(),
+                opts,
+            );
+
+            // Wait for Handshake + Alternating EC-TRN -> ONLINE!
+            let online_deadline = Instant::now() + Duration::from_secs(12);
+            while tel.snapshot().link_state != LinkState::Online {
+                if Instant::now() > online_deadline {
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = ha.join();
+                    let _ = hb.join();
+                    panic!(
+                        "[{}] AEC 2-wire failed to reach ONLINE: state={:?} logs={:?}",
+                        label,
+                        tel.snapshot().link_state,
+                        tel.snapshot().logs
+                    );
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+
+            // Blast 3 frames in BOTH directions SIMULTANEOUSLY on the single mono channel!
+            for k in 0..3usize {
+                let pa: Vec<u8> = (0..220).map(|i| ((i * 29 + k * 17 + 5) & 0xFF) as u8).collect();
+                let pb: Vec<u8> = (0..220).map(|i| ((i * 43 + k * 31 + 9) & 0xFF) as u8).collect();
+                tx_a_s
+                    .send(TxPacket {
+                        flags: FLAG_TEST,
+                        payload: pa,
+                    })
+                    .unwrap();
+                tx_b_s
+                    .send(TxPacket {
+                        flags: FLAG_TEST,
+                        payload: pb,
+                    })
+                    .unwrap();
+                thread::sleep(Duration::from_millis(35));
+            }
+
+            let data_deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let snap = tel.snapshot();
+                let ab_ok = snap
+                    .packets
+                    .iter()
+                    .filter(|p| p.direction == "A->B" && p.crc_ok && p.size_bytes == 220)
+                    .count();
+                let ba_ok = snap
+                    .packets
+                    .iter()
+                    .filter(|p| p.direction == "B->A" && p.crc_ok && p.size_bytes == 220)
+                    .count();
+                if ab_ok >= 3 && ba_ok >= 3 {
+                    break;
+                }
+                if Instant::now() > data_deadline {
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = ha.join();
+                    let _ = hb.join();
+                    panic!(
+                        "[{}] Simultaneous 2-wire AEC FDX incomplete (A->B={}/3, B->A={}/3) ERLE=({:.1},{:.1})dB CRC=({},{}) HDR=({},{}) RETX=({},{}) pkts={:?} logs={:?}",
+                        label,
+                        ab_ok,
+                        ba_ok,
+                        snap.node_a.aec_erle_db,
+                        snap.node_b.as_ref().unwrap().aec_erle_db,
+                        snap.node_b.as_ref().unwrap().crc_errors,
+                        snap.node_a.crc_errors,
+                        snap.node_b.as_ref().unwrap().header_errors,
+                        snap.node_a.header_errors,
+                        snap.node_a.v42_retransmits,
+                        snap.node_b.as_ref().unwrap().v42_retransmits,
+                        snap.packets,
+                        snap.logs
+                    );
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+
+            let snap = tel.snapshot();
+            let erle_a = snap.node_a.aec_erle_db;
+            let erle_b = snap.node_b.as_ref().unwrap().aec_erle_db;
+            let delay_a = snap.node_a.aec_delay_ms;
+            let delay_b = snap.node_b.as_ref().unwrap().aec_delay_ms;
+            println!(
+                "AEC 2-Wire FDX E2E [{}] (22ms Room Echo): A(ERLE={:.1}dB D={:.1}ms) B(ERLE={:.1}dB D={:.1}ms) | A->B=3/3 B->A=3/3 CRC_ERR=({},{})",
+                label,
+                erle_a,
+                delay_a,
+                erle_b,
+                delay_b,
+                snap.node_b.as_ref().unwrap().crc_errors,
+                snap.node_a.crc_errors
+            );
+            assert!(
+                erle_a >= 28.0 && erle_b >= 28.0,
+                "[{}] Expected >= 28 dB live ERLE on both nodes, got ({:.1}, {:.1}) dB",
+                label,
+                erle_a,
+                erle_b
+            );
+            assert!(
+                (delay_a - 21.0).abs() <= 2.5 && (delay_b - 21.0).abs() <= 2.5,
+                "[{}] Expected ~21 ms bulk delay (22ms - 1ms precursor), got ({:.1}, {:.1}) ms",
+                label,
+                delay_a,
+                delay_b
+            );
+
+            stop.store(true, Ordering::Relaxed);
+            let _ = ha.join();
+            let _ = hb.join();
+            drop(vw);
+        }
+    }
+
+    #[test]
+    fn hw_aec_full_duplex_mono_and_vx2_sra_loopback() {
+        let (Ok(out_dev), Ok(in_dev)) = (
+            std::env::var("MODEM_TUN_HW_OUT"),
+            std::env::var("MODEM_TUN_HW_IN"),
+        ) else {
+            return;
+        };
+
+        println!("=== LIVE HARDWARE TEST: OUT='{}' -> IN='{}' ===", out_dev, in_dev);
+
+        // 1. Live Hardware 2-Wire AEC Full-Duplex Mono (`V.32 9600` & `V.X2 HyperOFDM`)!
+        for &(label, preset, hs_style) in &[
+            ("V.32 9600", ModemPreset::V32_9600, HandshakeStyle::Off),
+            ("V.X2 HyperOFDM", ModemPreset::Vx2HyperOfdm, HandshakeStyle::Auto),
+        ] {
+            let params = LiveAudioParams::new(false, 0.0, 55.0, false);
+            let (ca, eps) = start_coreaudio(
+                Some(&out_dev),
+                Some(&in_dev),
+                DuplexMode::AecFullDuplexMono,
+                true,
+                params.clone(),
+            )
+            .expect("Failed to open hardware audio in AEC Mono mode");
+            println!("[HW AEC {}] Opened: {}", label, ca.device_label);
+            thread::sleep(Duration::from_millis(250));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicUsize::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let tel = SharedTelemetry::new(
+                NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+                Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+            );
+            tel.set_link_state(LinkState::Handshaking);
+            tel.set_v42_mode(true, true);
+
+            let (tx_a_s, tx_a_r) = bounded(32);
+            let (tx_b_s, tx_b_r) = bounded(32);
+            let opts = LinkOptions {
+                v42_enabled: true,
+                v42bis_enabled: false,
+                sra_enabled: preset == ModemPreset::Vx2HyperOfdm,
+                ..LinkOptions::default()
+            };
+
+            let ha = spawn_node_lifecycle_with_options(
+                "hw-aec-a",
+                false,
+                NodeRole::Caller,
+                1,
+                "B->A",
+                preset,
+                DuplexMode::AecFullDuplexMono,
+                hs_style,
+                true,
+                eps.tx_ch0,
+                eps.rx_ch1,
+                eps.aec_caller,
+                tx_a_r,
+                None,
+                None,
+                ready.clone(),
+                2,
+                failed.clone(),
+                params.clone(),
+                tel.clone(),
+                stop.clone(),
+                opts.clone(),
+            );
+            let hb = spawn_node_lifecycle_with_options(
+                "hw-aec-b",
+                true,
+                NodeRole::Answerer,
+                0,
+                "A->B",
+                preset,
+                DuplexMode::AecFullDuplexMono,
+                hs_style,
+                true,
+                eps.tx_ch1,
+                eps.rx_ch0,
+                eps.aec_answerer,
+                tx_b_r,
+                None,
+                None,
+                ready,
+                2,
+                failed,
+                params.clone(),
+                tel.clone(),
+                stop.clone(),
+                opts,
+            );
+
+            let online_dl = Instant::now() + Duration::from_secs(14);
+            while tel.snapshot().link_state != LinkState::Online && Instant::now() < online_dl {
+                thread::sleep(Duration::from_millis(30));
+            }
+            let snap_trn = tel.snapshot();
+            println!(
+                "[HW AEC {}] Post EC-TRN: state={:?} A(ERLE={:.1}dB D={:.1}ms) B(ERLE={:.1}dB D={:.1}ms)",
+                label,
+                snap_trn.link_state,
+                snap_trn.node_a.aec_erle_db,
+                snap_trn.node_a.aec_delay_ms,
+                snap_trn.node_b.as_ref().unwrap().aec_erle_db,
+                snap_trn.node_b.as_ref().unwrap().aec_delay_ms
+            );
+
+            // Send 4 simultaneous bidirectional frames over real hardware mono cable!
+            for k in 0..4usize {
+                let pa: Vec<u8> = (0..180).map(|i| ((i * 19 + k * 23 + 3) & 0xFF) as u8).collect();
+                let pb: Vec<u8> = (0..180).map(|i| ((i * 31 + k * 41 + 7) & 0xFF) as u8).collect();
+                let _ = tx_a_s.send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: pa,
+                });
+                let _ = tx_b_s.send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: pb,
+                });
+                thread::sleep(Duration::from_millis(80));
+            }
+
+            let wait_dl = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < wait_dl {
+                let s = tel.snapshot();
+                let ab = s
+                    .packets
+                    .iter()
+                    .filter(|p| p.direction == "A->B" && p.crc_ok && p.size_bytes == 180)
+                    .count();
+                let ba = s
+                    .packets
+                    .iter()
+                    .filter(|p| p.direction == "B->A" && p.crc_ok && p.size_bytes == 180)
+                    .count();
+                if ab >= 4 && ba >= 4 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+
+            let s = tel.snapshot();
+            let ab = s
+                .packets
+                .iter()
+                .filter(|p| p.direction == "A->B" && p.crc_ok && p.size_bytes == 180)
+                .count();
+            let ba = s
+                .packets
+                .iter()
+                .filter(|p| p.direction == "B->A" && p.crc_ok && p.size_bytes == 180)
+                .count();
+            println!(
+                "[HW AEC {}] Result: A->B={}/4 B->A={}/4 | EVM=({:.1}%,{:.1}%) | CRC_ERR=({},{}) | Retx=({},{}) | SRA=({},{})",
+                label,
+                ab,
+                ba,
+                s.node_b.as_ref().unwrap().evm_rms_percent,
+                s.node_a.evm_rms_percent,
+                s.node_b.as_ref().unwrap().crc_errors,
+                s.node_a.crc_errors,
+                s.node_a.v42_retransmits,
+                s.node_b.as_ref().unwrap().v42_retransmits,
+                s.node_a.sra_switches,
+                s.node_b.as_ref().unwrap().sra_switches,
+            );
+            for line in &s.logs {
+                if line.contains("AEC") || line.contains("SRA") || line.contains("ONLINE") {
+                    println!("  LOG: {}", line);
+                }
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            let _ = ha.join();
+            let _ = hb.join();
+            drop(ca);
+            thread::sleep(Duration::from_millis(150));
+        }
+
+        // 2. Live Hardware Stereo Split V.X2 HyperOFDM + Live Handshake + Dynamic SRA!
+        {
+            let params = LiveAudioParams::new(false, 0.0, 55.0, false);
+            let (ca, eps) = start_coreaudio(
+                Some(&out_dev),
+                Some(&in_dev),
+                DuplexMode::StereoSplit,
+                true,
+                params.clone(),
+            )
+            .expect("Failed to open hardware stereo loopback");
+            thread::sleep(Duration::from_millis(250));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicUsize::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let tel = SharedTelemetry::new(
+                NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+                Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+            );
+            tel.set_link_state(LinkState::Handshaking);
+            tel.set_v42_mode(true, true);
+
+            let (tx_a_s, tx_a_r) = bounded(32);
+            let (tx_b_s, tx_b_r) = bounded(32);
+            let opts = LinkOptions {
+                v42_enabled: true,
+                v42bis_enabled: false,
+                sra_enabled: true,
+                ..LinkOptions::default()
+            };
+
+            let ha = spawn_node_lifecycle_with_options(
+                "hw-sra-a",
+                false,
+                NodeRole::Caller,
+                1,
+                "B->A",
+                ModemPreset::Vx2HyperOfdm,
+                DuplexMode::StereoSplit,
+                HandshakeStyle::Auto,
+                true,
+                eps.tx_ch0,
+                eps.rx_ch1,
+                None,
+                tx_a_r,
+                None,
+                None,
+                ready.clone(),
+                2,
+                failed.clone(),
+                params.clone(),
+                tel.clone(),
+                stop.clone(),
+                opts.clone(),
+            );
+            let hb = spawn_node_lifecycle_with_options(
+                "hw-sra-b",
+                true,
+                NodeRole::Answerer,
+                0,
+                "A->B",
+                ModemPreset::Vx2HyperOfdm,
+                DuplexMode::StereoSplit,
+                HandshakeStyle::Auto,
+                true,
+                eps.tx_ch1,
+                eps.rx_ch0,
+                None,
+                tx_b_r,
+                None,
+                None,
+                ready,
+                2,
+                failed,
+                params.clone(),
+                tel.clone(),
+                stop.clone(),
+                opts,
+            );
+
+            let dl = Instant::now() + Duration::from_secs(12);
+            while tel.snapshot().link_state != LinkState::Online && Instant::now() < dl {
+                thread::sleep(Duration::from_millis(30));
+            }
+            for k in 0..8usize {
+                let pkt: Vec<u8> = (0..576).map(|i| ((i * 53 + k * 29 + 7) & 0xFF) as u8).collect();
+                let _ = tx_a_s.send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: pkt.clone(),
+                });
+                let _ = tx_b_s.send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: pkt,
+                });
+                thread::sleep(Duration::from_millis(120));
+            }
+            let wait_sra_dl = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < wait_sra_dl {
+                let s = tel.snapshot();
+                let ab = s
+                    .packets
+                    .iter()
+                    .filter(|p| p.direction == "A->B" && p.crc_ok && p.size_bytes == 576)
+                    .count();
+                let ba = s
+                    .packets
+                    .iter()
+                    .filter(|p| p.direction == "B->A" && p.crc_ok && p.size_bytes == 576)
+                    .count();
+                if ab >= 8 && ba >= 8 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            let s = tel.snapshot();
+            let ab = s
+                .packets
+                .iter()
+                .filter(|p| p.direction == "A->B" && p.crc_ok && p.size_bytes == 576)
+                .count();
+            let ba = s
+                .packets
+                .iter()
+                .filter(|p| p.direction == "B->A" && p.crc_ok && p.size_bytes == 576)
+                .count();
+            println!(
+                "[HW V.X2+SRA Stereo] state={:?} neg={:?} | A->B={}/8 B->A={}/8 | CRC_ERR=({},{}) | Retx=({},{}) | SRA=({},{}) | A_tx={:?} B_tx={:?}",
+                s.link_state,
+                s.negotiated_vx2_profile.map(|p| p.label()),
+                ab,
+                ba,
+                s.node_b.as_ref().unwrap().crc_errors,
+                s.node_a.crc_errors,
+                s.node_a.v42_retransmits,
+                s.node_b.as_ref().unwrap().v42_retransmits,
+                s.node_a.sra_switches,
+                s.node_b.as_ref().unwrap().sra_switches,
+                s.node_a.tx_vx2_profile.map(|p| p.label()),
+                s.node_b.as_ref().unwrap().tx_vx2_profile.map(|p| p.label()),
+            );
+            println!(
+                "  SB0..SB7 Live SNR(A RX): {:?}",
+                s.node_a.subband_snr_db.map(|v| (v * 10.0).round() / 10.0)
+            );
+            stop.store(true, Ordering::Relaxed);
+            let _ = ha.join();
+            let _ = hb.join();
+            drop(ca);
+        }
     }
 }

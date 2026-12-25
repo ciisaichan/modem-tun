@@ -10,6 +10,8 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
+use crate::dsp::aec::AecControl;
+
 /// Capacity of each lock-free audio ring buffer (~2 seconds at 48 kHz).
 pub const AUDIO_RING_CAPACITY: usize = 96_000;
 
@@ -23,6 +25,10 @@ pub struct AudioEndpoints {
     pub rx_ch0: HeapCons<f32>,
     /// Channel 1 RX consumer (captured audio from Ch 1 -> Caller RX).
     pub rx_ch1: HeapCons<f32>,
+    /// Optional lock-free AEC control handle for Caller (`tx_ch0` ref -> cleans `rx_ch1`).
+    pub aec_caller: Option<Arc<AecControl>>,
+    /// Optional lock-free AEC control handle for Answerer (`tx_ch1` ref -> cleans `rx_ch0`).
+    pub aec_answerer: Option<Arc<AecControl>>,
 }
 
 /// Shared live audio parameters modified safely from the ImGui thread without locking callbacks.
@@ -146,7 +152,6 @@ impl LiveAudioParams {
         self.room_echo_enabled.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
     pub fn set_room_echo_enabled(&self, v: bool) {
         self.room_echo_enabled.store(v, Ordering::Relaxed);
     }
@@ -155,7 +160,6 @@ impl LiveAudioParams {
         self.room_echo_delay_ms.load(Ordering::Relaxed).clamp(0, 80)
     }
 
-    #[allow(dead_code)]
     pub fn set_room_echo_delay_ms(&self, ms: u32) {
         self.room_echo_delay_ms
             .store(ms.clamp(0, 80), Ordering::Relaxed);
@@ -295,6 +299,8 @@ pub(crate) fn allocate_ring_pairs() -> (
         tx_ch1: tx1_p,
         rx_ch0: rx0_c,
         rx_ch1: rx1_c,
+        aec_caller: None,
+        aec_answerer: None,
     };
     (endpoints, tx0_c, tx1_c, rx0_p, rx1_p)
 }

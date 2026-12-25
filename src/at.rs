@@ -469,6 +469,7 @@ impl AtProcessor {
                 "STEREO" | "4W" | "SPLIT" => Some(DuplexMode::StereoSplit),
                 "FDD" | "FDD-MONO" => Some(DuplexMode::FddMono),
                 "HALF" | "HDX" | "MONO" => Some(DuplexMode::HalfDuplexMono),
+                "AEC" | "AEC-MONO" | "2WIRE" | "FDX-AEC" => Some(DuplexMode::AecFullDuplexMono),
                 _ => None,
             };
             if let Some(d) = parsed {
@@ -505,6 +506,53 @@ impl AtProcessor {
                 self.emit_ok();
             } else {
                 self.emit_error();
+            }
+            return;
+        }
+
+        if let Some(arg) = upper.strip_prefix("+AEC") {
+            let arg = arg.trim();
+            if arg.is_empty() || arg == "?" {
+                let snap = engine.telemetry.snapshot();
+                let active = engine.config.duplex == DuplexMode::AecFullDuplexMono;
+                self.push_line(
+                    AtLineKind::Info,
+                    format!(
+                        "+AEC: {} | NodeA ERLE={:.1}dB Delay={:.1}ms",
+                        if active { "ON (2-Wire FDX)" } else { "OFF" },
+                        snap.node_a.aec_erle_db,
+                        snap.node_a.aec_delay_ms
+                    ),
+                );
+                if let Some(ref b) = snap.node_b {
+                    self.push_line(
+                        AtLineKind::Info,
+                        format!(
+                            "      NodeB ERLE={:.1}dB Delay={:.1}ms",
+                            b.aec_erle_db, b.aec_delay_ms
+                        ),
+                    );
+                }
+                self.emit_ok();
+                return;
+            }
+            let val = arg.strip_prefix('=').unwrap_or(arg).trim();
+            match val {
+                "1" | "ON" => {
+                    let norm = DuplexMode::AecFullDuplexMono.normalize_for_preset(engine.config.preset);
+                    engine.config.duplex = norm;
+                    self.push_line(AtLineKind::Info, format!("Duplex -> {}", norm.label()));
+                    self.emit_ok();
+                }
+                "0" | "OFF" => {
+                    engine.config.duplex = DuplexMode::StereoSplit;
+                    self.push_line(
+                        AtLineKind::Info,
+                        format!("Duplex -> {}", DuplexMode::StereoSplit.label()),
+                    );
+                    self.emit_ok();
+                }
+                _ => self.emit_error(),
             }
             return;
         }
@@ -1035,6 +1083,23 @@ impl AtProcessor {
                         snr_str, fmax_str, a.evm_rms_percent
                     ),
                 );
+                if engine.config.duplex == DuplexMode::AecFullDuplexMono
+                    || a.aec_erle_db > 0.1
+                    || a.aec_delay_ms > 0.1
+                {
+                    let b_part = snap
+                        .node_b
+                        .as_ref()
+                        .map(|b| format!("  |  B: ERLE={:.1}dB D={:.1}ms", b.aec_erle_db, b.aec_delay_ms))
+                        .unwrap_or_default();
+                    self.push_line(
+                        AtLineKind::Info,
+                        format!(
+                            "AEC Echo   : A: ERLE={:.1}dB D={:.1}ms{}",
+                            a.aec_erle_db, a.aec_delay_ms, b_part
+                        ),
+                    );
+                }
                 self.push_line(
                     AtLineKind::Info,
                     format!(
@@ -1091,6 +1156,7 @@ impl AtProcessor {
                     DuplexMode::StereoSplit => "STEREO",
                     DuplexMode::FddMono => "FDD",
                     DuplexMode::HalfDuplexMono => "HALF",
+                    DuplexMode::AecFullDuplexMono => "AEC",
                 }
             ),
         );
@@ -1133,7 +1199,7 @@ impl AtProcessor {
         );
         self.push_line(
             AtLineKind::Info,
-            "  AT+DUP=<STEREO|FDD|HALF> | AT+HS=<AUTO|V8|OFF> | AT+AGC=<0|1> | AT+SRA=<0|1>",
+            "  AT+DUP=<STEREO|FDD|HALF|AEC> | AT+AEC? | AT+HS=<AUTO|V8|OFF> | AT+SRA=<0|1>",
         );
         self.push_line(
             AtLineKind::Info,
@@ -1220,6 +1286,18 @@ mod tests {
         assert_eq!(engine.config.dtmf_duration_ms, 95);
         assert_eq!(engine.config.carrier_wait_secs, 25);
         assert_eq!(at.lines.back().unwrap().text, "OK");
+
+        // Verify V.X2 SRA and AEC 2-Wire Full-Duplex AT commands.
+        at.execute_line("AT+MS=VX2", &mut engine);
+        assert_eq!(engine.config.preset, ModemPreset::Vx2HyperOfdm);
+        at.execute_line("AT+SRA=1", &mut engine);
+        assert!(engine.config.sra_enabled);
+        at.execute_line("AT+DUP=AEC", &mut engine);
+        assert_eq!(engine.config.duplex, DuplexMode::AecFullDuplexMono);
+        at.execute_line("AT+AEC?", &mut engine);
+        assert!(at.lines.iter().any(|l| l.text.contains("+AEC: ON")));
+        at.execute_line("AT+DUP=STEREO", &mut engine);
+        assert_eq!(engine.config.duplex, DuplexMode::StereoSplit);
 
         // Re-enable V.42 + V.42bis and switch preset via AT+MS=VX1.
         at.execute_line("AT &Q5 %C1", &mut engine);

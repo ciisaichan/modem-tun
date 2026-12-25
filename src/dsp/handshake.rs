@@ -1774,6 +1774,9 @@ pub fn run_answerer_handshake(
             let final_tier = ab_tier.min(peer_tier);
 
             let lock_msg = format!("VX1/1.0 L {}", final_tier.code());
+            if io.echo_blank_ms > 0 && !io.sleep_and_drain(io.echo_blank_ms + 40) {
+                return Err("Aborted".to_string());
+            }
             if !io.send_ctrl_frame(neg_tx.as_mut(), &lock_msg) {
                 return Err("Aborted".to_string());
             }
@@ -1849,6 +1852,9 @@ pub fn run_answerer_handshake(
             let final_prof = ab_prof.intersect(peer_prof);
 
             let lock_msg = format!("VX2/2.0 L {}", final_prof.encode_compact());
+            if io.echo_blank_ms > 0 && !io.sleep_and_drain(io.echo_blank_ms + 40) {
+                return Err("Aborted".to_string());
+            }
             if !io.send_ctrl_frame(&mut neg_tx, &lock_msg) {
                 return Err("Aborted".to_string());
             }

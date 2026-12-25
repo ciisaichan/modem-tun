@@ -1010,6 +1010,25 @@ fn render_controls_content(
             engine.config.pstn_filter = pstn;
             engine.audio_params.set_pstn_filter(pstn);
         }
+
+        if engine.config.duplex.is_mono() {
+            let mut room_echo = engine.audio_params.get_room_echo_enabled();
+            if ui.checkbox("Room Echo Sim", &mut room_echo) {
+                engine.audio_params.set_room_echo_enabled(room_echo);
+            }
+            if room_echo {
+                ui.same_line();
+                let mut d_ms = engine.audio_params.get_room_echo_delay_ms() as i32;
+                ui.set_next_item_width(-1.0);
+                if ui
+                    .slider_config("##room_dly", 0, 60)
+                    .display_format("%d ms")
+                    .build(&mut d_ms)
+                {
+                    engine.audio_params.set_room_echo_delay_ms(d_ms.clamp(0, 60) as u32);
+                }
+            }
+        }
     }
 
     ui.separator();
@@ -2254,6 +2273,9 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
             render_copyable_cmd(ui, "at_dial", "Dial", "ATDT 1145141919", state);
             render_copyable_cmd(ui, "at_vx2", "Set V.X2", "AT+MS=VX2", state);
             render_copyable_cmd(ui, "at_vx1", "Set V.X1", "AT+MS=VX1", state);
+            render_copyable_cmd(ui, "at_aec", "AEC 2W", "AT+DUP=AEC", state);
+            render_copyable_cmd(ui, "at_aecq", "AEC Info", "AT+AEC?", state);
+            render_copyable_cmd(ui, "at_sra", "SRA On", "AT+SRA=1", state);
             render_copyable_cmd(ui, "at_v42", "V.42+DC", "AT&Q5 %C1", state);
             render_copyable_cmd(ui, "at_diag", "Link Info", "ATI6", state);
             render_copyable_cmd(ui, "at_prof", "Profile", "AT&V", state);
@@ -2414,6 +2436,26 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
                 "sm_hd_c",
                 "Caller",
                 "sudo modem-tun node --role caller --preset vx2 --duplex half-duplex-mono --rx-agc",
+                state,
+            );
+
+            ui.spacing();
+            ui.text_colored(EL_HOT, "Option C: True 2-Wire AEC Full-Duplex Mono (V.32 / V.X1 / V.X2)");
+            ui.text_wrapped(
+                "Runs PBFDAF-MDF Adaptive Acoustic Echo Cancellation + alternating EC-TRN calibration so both ends transmit simultaneously on ONE mono channel:",
+            );
+            render_copyable_cmd(
+                ui,
+                "sm_aec_a",
+                "Answer",
+                "sudo modem-tun node --role answerer --preset vx2 --duplex aec-full-duplex-mono --rx-agc",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "sm_aec_c",
+                "Caller",
+                "sudo modem-tun node --role caller --preset vx2 --duplex aec-full-duplex-mono --rx-agc",
                 state,
             );
 
@@ -2801,8 +2843,18 @@ fn render_channel_diag_content(
     let avail = ui.content_region_avail();
     let w = avail[0].max(100.0).floor();
     let total_h = avail[1].max(110.0).floor();
-    let upper_h = (total_h * 0.56).floor().max(54.0);
-    let lower_h = (total_h - upper_h - 6.0).floor().max(50.0);
+    let has_aec_ir = !node.aec_ir_preview.is_empty();
+    let (upper_h, lower_h, aec_h) = if has_aec_ir {
+        let ah = (total_h * 0.24).floor().clamp(38.0, 64.0);
+        let rem = (total_h - ah - 10.0).max(80.0);
+        let uh = (rem * 0.54).floor().max(42.0);
+        let lh = (rem - uh - 4.0).floor().max(38.0);
+        (uh, lh, ah)
+    } else {
+        let uh = (total_h * 0.56).floor().max(54.0);
+        let lh = (total_h - uh - 6.0).floor().max(50.0);
+        (uh, lh, 0.0)
+    };
 
     // 1. Upper plot: 228-bin live subcarrier SNR (0..55 dB) with QAM threshold guide lines.
     {
@@ -2930,5 +2982,49 @@ fn render_channel_diag_content(
         }
 
         ui.dummy([w, lower_h]);
+    }
+
+    // 3. Optional AEC Echo Impulse Response strip (`0..53.3 ms` after `D_bulk`) when AEC is active.
+    if has_aec_ir && aec_h > 10.0 {
+        ui.dummy([0.0, 4.0]);
+        let raw = ui.cursor_screen_pos();
+        let origin = [raw[0].floor(), raw[1].floor()];
+        let end = [origin[0] + w, origin[1] + aec_h];
+        let draw = ui.get_window_draw_list();
+
+        draw.add_rect(origin, end, EL_BG_GLASS).filled(true).build();
+        draw.add_rect(origin, end, EL_GRID).build();
+
+        let n = node.aec_ir_preview.len().max(1);
+        let plot_top = origin[1] + 13.0;
+        let plot_bot = end[1] - 2.0;
+        let plot_h = (plot_bot - plot_top).max(10.0);
+        let bar_w = ((w - 8.0) / n as f32).max(2.0);
+        for (i, &amp) in node.aec_ir_preview.iter().enumerate() {
+            let bx0 = (origin[0] + 4.0 + i as f32 * bar_w).floor();
+            let bx1 = (bx0 + (bar_w - 1.0).max(1.0)).floor();
+            let bh = (amp.clamp(0.0, 1.0) * plot_h).floor();
+            if bh >= 1.0 {
+                let col = if amp > 0.55 {
+                    EL_HOT
+                } else if amp > 0.20 {
+                    EL_ORANGE
+                } else {
+                    EL_MID
+                };
+                draw.add_rect([bx0, plot_bot - bh], [bx1, plot_bot], col)
+                    .filled(true)
+                    .build();
+            }
+        }
+        draw.add_text(
+            [origin[0] + 4.0, origin[1] + 1.0],
+            EL_HOT,
+            format!(
+                "AEC Echo IR (0..53ms) | ERLE:{:.1}dB D:{:.1}ms",
+                node.aec_erle_db, node.aec_delay_ms
+            ),
+        );
+        ui.dummy([w, aec_h]);
     }
 }
