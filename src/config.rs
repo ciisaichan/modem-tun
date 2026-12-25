@@ -169,7 +169,84 @@ impl HandshakeStyle {
     }
 }
 
-/// Authentic historical PSTN dial-up modem standards (all operating within 300–3400 Hz).
+/// Adaptive modulation & bandwidth gear tiers negotiated by `V.X1 HyperBand v1.0`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Vx1Tier {
+    /// Emergency voiceband fallback when line cutoff < 10.5 kHz (e.g. PSTN 300-3400 Hz filter ON).
+    VbPstn4800,
+    /// Robust wideband fallback: 8,000 Bd QPSK (1.8-11.0 kHz), 16,000 bps.
+    T1Robust16k,
+    /// Wideband 16-QAM: 8,000 Bd 16-Square QAM (1.8-11.0 kHz), 32,000 bps.
+    T2Wide32k,
+    /// Hi-Fi 32-QAM: 12,000 Bd 32-Cross QAM (2.7-16.5 kHz), 60,000 bps.
+    T3HiFi60k,
+    /// Full 44.1 kHz passband Turbo 32-QAM: 16,000 Bd 32-Cross QAM (1.4-19.8 kHz), 80,000 bps.
+    T4Turbo80k,
+}
+
+impl Vx1Tier {
+    #[allow(dead_code)]
+    pub const ALL: [Vx1Tier; 5] = [
+        Vx1Tier::T4Turbo80k,
+        Vx1Tier::T3HiFi60k,
+        Vx1Tier::T2Wide32k,
+        Vx1Tier::T1Robust16k,
+        Vx1Tier::VbPstn4800,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Vx1Tier::T4Turbo80k => "T4",
+            Vx1Tier::T3HiFi60k => "T3",
+            Vx1Tier::T2Wide32k => "T2",
+            Vx1Tier::T1Robust16k => "T1",
+            Vx1Tier::VbPstn4800 => "VB",
+        }
+    }
+
+    pub fn from_code(s: &str) -> Option<Self> {
+        match s.trim() {
+            "T4" => Some(Vx1Tier::T4Turbo80k),
+            "T3" => Some(Vx1Tier::T3HiFi60k),
+            "T2" => Some(Vx1Tier::T2Wide32k),
+            "T1" => Some(Vx1Tier::T1Robust16k),
+            "VB" => Some(Vx1Tier::VbPstn4800),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Vx1Tier::T4Turbo80k => "VX1-T4 80k 32-QAM",
+            Vx1Tier::T3HiFi60k => "VX1-T3 60k 32-QAM",
+            Vx1Tier::T2Wide32k => "VX1-T2 32k 16-QAM",
+            Vx1Tier::T1Robust16k => "VX1-T1 16k QPSK",
+            Vx1Tier::VbPstn4800 => "VX1-VB 4.8k PSTN",
+        }
+    }
+
+    pub fn bitrate_bps(self) -> u32 {
+        match self {
+            Vx1Tier::T4Turbo80k => 80_000,
+            Vx1Tier::T3HiFi60k => 60_000,
+            Vx1Tier::T2Wide32k => 32_000,
+            Vx1Tier::T1Robust16k => 16_000,
+            Vx1Tier::VbPstn4800 => 4_800,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn baud_rate(self) -> u32 {
+        match self {
+            Vx1Tier::T4Turbo80k => 16_000,
+            Vx1Tier::T3HiFi60k => 12_000,
+            Vx1Tier::T2Wide32k | Vx1Tier::T1Robust16k => 8_000,
+            Vx1Tier::VbPstn4800 => 2_400,
+        }
+    }
+}
+
+/// Authentic historical PSTN dial-up standards plus the modern wideband `V.X1 HyperBand v1.0`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ModemPreset {
     /// Bell 103 (1962): 300 bps FDD BFSK (1070/1270 Hz & 2025/2225 Hz).
@@ -187,19 +264,22 @@ pub enum ModemPreset {
     /// ITU-T V.22bis (1984): 2400 bps FDD 16-QAM (600 Bd, 1200/2400 Hz, RRC alpha=0.75).
     #[value(name = "v22bis")]
     V22bis,
-    /// ITU-T V.32 (4800): 4800 bps QPSK (2400 Bd, 1800 Hz, RRC alpha=0.25).
+    /// ITU-T V.32 (4800): 4800 bps QPSK (2400 Bd, 1800 Hz, RRC alpha=0.15).
     #[value(name = "v32-4800")]
     V32_4800,
-    /// ITU-T V.29 (1976): 9600 bps 16-Star QAM (2400 Bd, 1700 Hz, RRC alpha=0.25).
+    /// ITU-T V.29 (1976): 9600 bps 16-Star QAM (2400 Bd, 1700 Hz, RRC alpha=0.15).
     #[value(name = "v29-9600")]
     V29_9600,
-    /// ITU-T V.32 (9600): 9600 bps 16-QAM (2400 Bd, 1800 Hz, RRC alpha=0.25).
+    /// ITU-T V.32 (9600): 9600 bps 16-QAM (2400 Bd, 1800 Hz, RRC alpha=0.15).
     #[value(name = "v32-9600")]
     V32_9600,
+    /// V.X1 HyperBand v1.0 (Modern 44.1 kHz PC Audio): up to 80,000 bps adaptive 32-Cross QAM (1.4-19.8 kHz).
+    #[value(name = "vx1")]
+    Vx1HyperBand,
 }
 
 impl ModemPreset {
-    pub const ALL: [ModemPreset; 8] = [
+    pub const ALL: [ModemPreset; 9] = [
         ModemPreset::Bell103,
         ModemPreset::V21,
         ModemPreset::Bell202,
@@ -208,6 +288,7 @@ impl ModemPreset {
         ModemPreset::V32_4800,
         ModemPreset::V29_9600,
         ModemPreset::V32_9600,
+        ModemPreset::Vx1HyperBand,
     ];
 
     pub fn label(self) -> &'static str {
@@ -220,6 +301,7 @@ impl ModemPreset {
             ModemPreset::V32_4800 => "V.32 (4800 bps QPSK)",
             ModemPreset::V29_9600 => "V.29 (9600 bps 16-Star)",
             ModemPreset::V32_9600 => "V.32 (9600 bps 16-QAM)",
+            ModemPreset::Vx1HyperBand => "V.X1 HyperBand (80k 32-QAM)",
         }
     }
 
@@ -230,15 +312,18 @@ impl ModemPreset {
             ModemPreset::V22bis => 2400,
             ModemPreset::V32_4800 => 4800,
             ModemPreset::V29_9600 | ModemPreset::V32_9600 => 9600,
+            ModemPreset::Vx1HyperBand => 80_000,
         }
     }
 
+    #[allow(dead_code)]
     pub fn baud_rate(self) -> u32 {
         match self {
             ModemPreset::Bell103 | ModemPreset::V21 => 300,
             ModemPreset::V22 | ModemPreset::V22bis => 600,
             ModemPreset::Bell202 => 1200,
             ModemPreset::V32_4800 | ModemPreset::V29_9600 | ModemPreset::V32_9600 => 2400,
+            ModemPreset::Vx1HyperBand => 16_000,
         }
     }
 
@@ -247,6 +332,10 @@ impl ModemPreset {
             self,
             ModemPreset::Bell103 | ModemPreset::V21 | ModemPreset::Bell202
         )
+    }
+
+    pub fn is_wideband(self) -> bool {
+        matches!(self, ModemPreset::Vx1HyperBand)
     }
 
     /// True for standards that natively divide Caller/Answerer into non-overlapping FDD bands.

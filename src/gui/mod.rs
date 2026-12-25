@@ -69,9 +69,13 @@ struct ModemGuiApp {
 
 impl ModemGuiApp {
     fn new(engine: ModemEngine) -> Self {
+        let mut dashboard = DashboardState::default();
+        if engine.config.preset.is_wideband() {
+            dashboard.fft_voiceband_zoom = false;
+        }
         Self {
             engine,
-            dashboard: DashboardState::default(),
+            dashboard,
             gpu: None,
         }
     }
@@ -568,6 +572,11 @@ mod ui_snapshot_tests {
         let engine = ModemEngine::new(cfg);
 
         engine.telemetry.set_link_state(LinkState::Online);
+        if preset == ModemPreset::Vx1HyperBand {
+            engine
+                .telemetry
+                .set_negotiated_vx1_tier(Some(crate::config::Vx1Tier::T4Turbo80k));
+        }
         engine
             .telemetry
             .set_active_backend("BlackHole 2ch (48kHz)");
@@ -575,6 +584,9 @@ mod ui_snapshot_tests {
             n.interface_name = "utun5".to_string();
             n.carrier_detect = true;
             n.measured_snr_db = Some(34.2);
+            if preset == ModemPreset::Vx1HyperBand {
+                n.measured_fmax_hz = Some(19_500.0);
+            }
             n.sync_locks = 42;
             n.tx_bps = 4820.0;
             n.rx_bps = 9120.0;
@@ -583,6 +595,9 @@ mod ui_snapshot_tests {
             n.interface_name = "utun6".to_string();
             n.carrier_detect = true;
             n.measured_snr_db = Some(33.8);
+            if preset == ModemPreset::Vx1HyperBand {
+                n.measured_fmax_hz = Some(19_500.0);
+            }
             n.sync_locks = 41;
             n.tx_bps = 9120.0;
             n.rx_bps = 4820.0;
@@ -671,6 +686,7 @@ mod ui_snapshot_tests {
             ("04_v21_24k_narrow_help.png", ModemPreset::V21, DuplexMode::FddMono, 1024, 680, false, true, None),
             ("05_v29_signal_focus.png", ModemPreset::V29_9600, DuplexMode::StereoSplit, 1420, 900, true, false, Some(LayoutPreset::SignalAnalyzerFocus)),
             ("06_v21_24k_fft_zoomout.png", ModemPreset::V21, DuplexMode::FddMono, 1420, 900, false, false, None),
+            ("07_vx1_80k_default.png", ModemPreset::Vx1HyperBand, DuplexMode::StereoSplit, 1420, 900, false, false, None),
         ];
 
         for &(fname, preset, duplex, w, h, fft_zoom, show_help, layout_override) in cases {

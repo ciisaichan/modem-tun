@@ -1,7 +1,7 @@
 //! Unified physical-layer modem interface abstracting narrowband FSK (Bell 103 / V.21 / Bell 202)
 //! and single-carrier passband QAM/DPSK (V.22 / V.22bis / V.29 / V.32).
 
-use crate::config::{ModemPreset, NodeRole};
+use crate::config::{ModemPreset, NodeRole, Vx1Tier};
 use crate::dsp::fsk::{FskDemodulator, FskModulator, FskProfile};
 use crate::dsp::qam::{QamDemodulator, QamModulator, QamProfile};
 use crate::telemetry::ConstellationPoint;
@@ -51,6 +51,15 @@ pub fn build_tx_rx_modems(
     preset: ModemPreset,
     role: NodeRole,
 ) -> (Box<dyn ModemModulator>, Box<dyn ModemDemodulator>) {
+    build_tx_rx_modems_for_tier(preset, role, None)
+}
+
+/// Build TX and RX modulator/demodulator instances, honoring an optional negotiated `V.X1` tier.
+pub fn build_tx_rx_modems_for_tier(
+    preset: ModemPreset,
+    role: NodeRole,
+    vx1_tier: Option<Vx1Tier>,
+) -> (Box<dyn ModemModulator>, Box<dyn ModemDemodulator>) {
     let tx_high = matches!(role, NodeRole::Answerer);
     let rx_high = matches!(role, NodeRole::Caller);
 
@@ -60,6 +69,14 @@ pub fn build_tx_rx_modems(
         (
             Box::new(FskModulator::new(tx_prof)),
             Box::new(FskDemodulator::new(rx_prof)),
+        )
+    } else if preset == ModemPreset::Vx1HyperBand {
+        let tier = vx1_tier.unwrap_or(Vx1Tier::T4Turbo80k);
+        let tx_prof = QamProfile::for_vx1_tier(tier);
+        let rx_prof = QamProfile::for_vx1_tier(tier);
+        (
+            Box::new(QamModulator::new(tx_prof)),
+            Box::new(QamDemodulator::new(rx_prof)),
         )
     } else {
         let tx_prof = QamProfile::for_standard(preset, tx_high);
@@ -72,7 +89,17 @@ pub fn build_tx_rx_modems(
 }
 
 /// Build the visual specification for rendering FFT markers and Constellation targets.
+#[allow(dead_code)]
 pub fn visual_spec(preset: ModemPreset, use_high_band: bool) -> ModemVisualSpec {
+    visual_spec_for_tier(preset, use_high_band, None)
+}
+
+/// Build the visual specification, honoring an optional negotiated `V.X1` tier.
+pub fn visual_spec_for_tier(
+    preset: ModemPreset,
+    use_high_band: bool,
+    vx1_tier: Option<Vx1Tier>,
+) -> ModemVisualSpec {
     if preset.is_fsk() {
         let prof = FskProfile::for_standard(preset, use_high_band);
         ModemVisualSpec {
@@ -82,7 +109,11 @@ pub fn visual_spec(preset: ModemPreset, use_high_band: bool) -> ModemVisualSpec 
             axis_y_label: "Jitter",
         }
     } else {
-        let prof = QamProfile::for_standard(preset, use_high_band);
+        let prof = if preset == ModemPreset::Vx1HyperBand {
+            QamProfile::for_vx1_tier(vx1_tier.unwrap_or(Vx1Tier::T4Turbo80k))
+        } else {
+            QamProfile::for_standard(preset, use_high_band)
+        };
         ModemVisualSpec {
             marker_freqs_hz: vec![prof.carrier_hz],
             constellation_targets: prof.ideal_constellation_targets(),

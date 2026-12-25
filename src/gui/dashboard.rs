@@ -632,9 +632,18 @@ fn render_main_menu_bar(
         };
         ui.text_colored(state_col, pill);
         ui.same_line();
+        let rate_str = if engine.config.preset.is_wideband() {
+            if let Some(tier) = snap.negotiated_vx1_tier {
+                format!(" {} bps [{}]", tier.bitrate_bps(), tier.code())
+            } else {
+                format!(" {} bps [VX1]", engine.config.preset.bitrate_bps())
+            }
+        } else {
+            format!(" {} bps", engine.config.preset.bitrate_bps())
+        };
         ui.text_colored(
             EL_MUTED,
-            format!(" {} bps | {}", engine.config.preset.bitrate_bps(), snap.active_backend),
+            format!("{} | {}", rate_str, snap.active_backend),
         );
     });
 }
@@ -706,6 +715,9 @@ fn render_controls_content(
                 if !preset.supports_fdd_mono() {
                     engine.config.duplex = DuplexMode::StereoSplit;
                 }
+                // Auto-switch FFT span so V.X1 HyperBand's 1.4-19.8 kHz spectrum is immediately visible.
+                state.fft_voiceband_zoom = !preset.is_wideband();
+                engine.telemetry.set_negotiated_vx1_tier(None);
                 engine.telemetry.clear_constellations();
                 engine
                     .telemetry
@@ -1062,7 +1074,16 @@ fn render_fft_content(
         state.fft_voiceband_zoom = !state.fft_voiceband_zoom;
     }
     ui.same_line();
-    ui.text_colored(EL_MUTED, format!("{} bps", engine.config.preset.bitrate_bps()));
+    let fft_rate_str = if engine.config.preset.is_wideband() {
+        if let Some(tier) = snap.negotiated_vx1_tier {
+            format!("{} bps ({})", tier.bitrate_bps(), tier.code())
+        } else {
+            format!("{} bps", engine.config.preset.bitrate_bps())
+        }
+    } else {
+        format!("{} bps", engine.config.preset.bitrate_bps())
+    };
+    ui.text_colored(EL_MUTED, fft_rate_str);
 
     let avail = ui.content_region_avail();
     let spec_low = engine.visual_spec(false);
@@ -1377,13 +1398,26 @@ fn draw_fft_plot(
     let visible_bins = (((max_freq_hz / nyquist) * fft_ch0.len() as f32).round() as usize)
         .clamp(8, fft_ch0.len());
 
-    // Subtle PSTN 300-3400 Hz voiceband boundary ticks when zoomed in.
+    // Subtle band-boundary ticks: PSTN 300-3400 Hz when zoomed in, or 44.1 kHz passband ceiling (20 / 22.05 kHz) in wideband view.
     if max_freq_hz <= 6000.0 {
         for &edge in &[300.0f32, 3400.0f32] {
             let x = (origin[0] + (edge / max_freq_hz) * w).floor();
             draw.add_line([x, origin[1]], [x, end[1]], [0.42, 0.28, 0.05, 0.45])
                 .thickness(1.0)
                 .build();
+        }
+    } else {
+        for &(edge, tag) in &[(20_000.0f32, "20k"), (22_050.0f32, "44.1k/2")] {
+            if edge <= max_freq_hz {
+                let x = (origin[0] + (edge / max_freq_hz) * w).floor();
+                draw.add_line([x, origin[1]], [x, end[1]], [0.42, 0.28, 0.05, 0.45])
+                    .thickness(1.0)
+                    .build();
+                if edge == 20_000.0 {
+                    let tw = ui.calc_text_size(tag)[0];
+                    draw.add_text([(x - tw - 2.0).max(origin[0] + 40.0), end[1] - 14.0], EL_MUTED, tag);
+                }
+            }
         }
     }
 
@@ -1634,14 +1668,38 @@ fn draw_constellation_plot(
     );
     draw.add_text([cx + 4.0, origin[1] + 3.0], EL_MUTED, spec.axis_y_label);
 
-    // Ideal constellation target reticles (compact for 16-point QAM/Star grids, larger for 2/4-point).
+    // Ideal constellation target reticles (ultra-compact for 32-Cross QAM, compact for 16-QAM, larger for 2/4-point).
+    let ultra_dense = spec.constellation_targets.len() >= 32;
     let dense = spec.constellation_targets.len() >= 16;
-    let arm = if dense { 4.0 } else { 7.0 };
-    let box_r = if dense { 2.0 } else { 4.0 };
+    let arm = if ultra_dense {
+        3.0
+    } else if dense {
+        4.0
+    } else {
+        7.0
+    };
+    let box_r = if ultra_dense {
+        1.0
+    } else if dense {
+        2.0
+    } else {
+        4.0
+    };
     for &(tx, ty, bits_label) in &spec.constellation_targets {
         let px = (cx + tx * radius).floor();
         let py = (cy - ty * radius).floor();
-        let target_col = [1.0, 0.90, 0.45, if dense { 0.72 } else { 0.90 }];
+        let target_col = [
+            1.0,
+            0.90,
+            0.45,
+            if ultra_dense {
+                0.62
+            } else if dense {
+                0.72
+            } else {
+                0.90
+            },
+        ];
         draw.add_line([px - arm, py], [px + arm, py], target_col)
             .thickness(1.0)
             .build();
@@ -1720,15 +1778,20 @@ fn render_node_content(ui: &Ui, node: &NodeTelemetry, accent: [f32; 4]) {
         Some(v) => format!(" Probe:{:.1}dB", v),
         None => String::new(),
     };
+    let bw_str = match node.measured_fmax_hz {
+        Some(f) if f > 4_000.0 => format!(" BW:{:.1}k", f / 1000.0),
+        _ => String::new(),
+    };
     let _mid_col = ui.push_style_color(imgui::StyleColor::Text, EL_MID);
     ui.text_wrapped(format!(
-        "Q:{} Sync:{} Drop:{} CRC:{} Hdr:{}{}",
+        "Q:{} Sync:{} Drop:{} CRC:{} Hdr:{}{}{}",
         node.tx_queue_depth,
         node.sync_locks,
         node.tx_drops,
         node.crc_errors,
         node.header_errors,
-        snr_str
+        snr_str,
+        bw_str
     ));
 }
 

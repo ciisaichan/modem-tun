@@ -12,7 +12,7 @@
 
 use std::f64::consts::TAU;
 
-use crate::config::ModemPreset;
+use crate::config::{ModemPreset, Vx1Tier};
 use crate::dsp::framing::{decode_body, encode_frame, parse_header, FrameHeader, CRC32_LEN, HEADER_LEN};
 use crate::dsp::modem::{DecodedFrame, DemodOutput, ModemDemodulator, ModemModulator};
 use crate::dsp::rrc::design_rrc;
@@ -39,6 +39,8 @@ pub enum QamScheme {
     Square16,
     /// ITU-T V.29-9600: 16-point 3-ring star QAM (8 phases x 4 amplitude levels).
     V29Star16,
+    /// V.X1 HyperBand v1.0: 32-point cross QAM (`{±1, ±3, ±5}^2 \ {(±5, ±5)}`, 5 bits/sym, quadrant diff-phase).
+    Cross32,
 }
 
 /// Complete physical-layer specification for one passband QAM/DPSK direction.
@@ -102,6 +104,7 @@ impl QamProfile {
                 rrc_alpha: 0.15,
                 rrc_half_span: 8,
             },
+            ModemPreset::Vx1HyperBand => Self::for_vx1_tier(Vx1Tier::T4Turbo80k),
             _ => Self {
                 preset: ModemPreset::V32_9600,
                 scheme: QamScheme::Square16,
@@ -110,6 +113,72 @@ impl QamProfile {
                 samples_per_symbol: (SAMPLE_RATE / 2400) as usize, // 20
                 bits_per_symbol: 4,
                 carrier_hz: 1800.0,
+                rrc_alpha: 0.15,
+                rrc_half_span: 8,
+            },
+        }
+    }
+
+    /// Build the exact `V.X1 HyperBand v1.0` physical-layer profile for a negotiated gear tier.
+    pub fn for_vx1_tier(tier: Vx1Tier) -> Self {
+        match tier {
+            // 16,000 Bd x 5 b/sym = 80,000 bps; RF band 1,400..19,800 Hz (fits 44.1 kHz audio passband).
+            Vx1Tier::T4Turbo80k => Self {
+                preset: ModemPreset::Vx1HyperBand,
+                scheme: QamScheme::Cross32,
+                scrambler: ScramblerKind::ItuV29V32,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 16_000) as usize, // 3
+                bits_per_symbol: 5,
+                carrier_hz: 10_600.0,
+                rrc_alpha: 0.15,
+                rrc_half_span: 12,
+            },
+            // 12,000 Bd x 5 b/sym = 60,000 bps; RF band 2,700..16,500 Hz.
+            Vx1Tier::T3HiFi60k => Self {
+                preset: ModemPreset::Vx1HyperBand,
+                scheme: QamScheme::Cross32,
+                scrambler: ScramblerKind::ItuV29V32,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 12_000) as usize, // 4
+                bits_per_symbol: 5,
+                carrier_hz: 9_600.0,
+                rrc_alpha: 0.15,
+                rrc_half_span: 10,
+            },
+            // 8,000 Bd x 4 b/sym = 32,000 bps; RF band 1,800..11,000 Hz.
+            Vx1Tier::T2Wide32k => Self {
+                preset: ModemPreset::Vx1HyperBand,
+                scheme: QamScheme::Square16,
+                scrambler: ScramblerKind::ItuV29V32,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 8_000) as usize, // 6
+                bits_per_symbol: 4,
+                carrier_hz: 6_400.0,
+                rrc_alpha: 0.15,
+                rrc_half_span: 9,
+            },
+            // 8,000 Bd x 2 b/sym = 16,000 bps; RF band 1,800..11,000 Hz.
+            Vx1Tier::T1Robust16k => Self {
+                preset: ModemPreset::Vx1HyperBand,
+                scheme: QamScheme::Dpsk4,
+                scrambler: ScramblerKind::ItuV29V32,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 8_000) as usize, // 6
+                bits_per_symbol: 2,
+                carrier_hz: 6_400.0,
+                rrc_alpha: 0.15,
+                rrc_half_span: 9,
+            },
+            // 2,400 Bd x 2 b/sym = 4,800 bps; PSTN voiceband fallback 420..3,180 Hz.
+            Vx1Tier::VbPstn4800 => Self {
+                preset: ModemPreset::Vx1HyperBand,
+                scheme: QamScheme::Dpsk4,
+                scrambler: ScramblerKind::ItuV29V32,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 2_400) as usize, // 20
+                bits_per_symbol: 2,
+                carrier_hz: 1_800.0,
                 rrc_alpha: 0.15,
                 rrc_half_span: 8,
             },
@@ -158,6 +227,26 @@ impl QamProfile {
                             (4, 1) => "180",
                             (6, 1) => "270",
                             _ => "",
+                        };
+                        pts.push((i * UI_SCALE, qv * UI_SCALE, lbl));
+                    }
+                }
+                pts
+            }
+            QamScheme::Cross32 => {
+                let mut pts = Vec::with_capacity(32);
+                for q in 0..4u8 {
+                    for sub in 0..8u8 {
+                        let (i, qv) = cross32_point(q, sub);
+                        let lbl = if sub == 0b101 {
+                            match q {
+                                0 => "Q1",
+                                1 => "Q2",
+                                2 => "Q3",
+                                _ => "Q4",
+                            }
+                        } else {
+                            ""
                         };
                         pts.push((i * UI_SCALE, qv * UI_SCALE, lbl));
                     }
@@ -285,6 +374,24 @@ fn v29_point(phase_idx: u8, q1_amp_bit: u8) -> (f32, f32) {
     (x * inv_max, y * inv_max)
 }
 
+/// Normalized 32-point Cross QAM (`{±1, ±3, ±5}^2 \ {(±5, ±5)}`, 8 points per quadrant, max radius = `1.0`).
+#[inline]
+fn cross32_point(q: u8, sub_bits: u8) -> (f32, f32) {
+    let inv_max = 1.0 / 34.0f32.sqrt();
+    let (bx, by) = match sub_bits & 0b111 {
+        0b000 => (1.0, 1.0),
+        0b001 => (3.0, 1.0),
+        0b010 => (1.0, 3.0),
+        0b011 => (3.0, 3.0),
+        0b100 => (5.0, 1.0),
+        0b101 => (5.0, 3.0),
+        0b110 => (1.0, 5.0),
+        _ => (3.0, 5.0),
+    };
+    let (rx, ry) = rotate_quadrant(bx, by, q);
+    (rx * inv_max, ry * inv_max)
+}
+
 /// Passband RRC-shaped QAM/DPSK burst modulator.
 pub struct QamModulator {
     profile: QamProfile,
@@ -311,7 +418,7 @@ impl ModemModulator for QamModulator {
     fn modulate_frame(&mut self, flags: u8, payload: &[u8]) -> Vec<f32> {
         let frame_bytes = encode_frame(flags, payload, self.profile.scrambler);
         let bps = self.profile.bits_per_symbol;
-        let data_syms = (frame_bytes.len() * 8) / bps;
+        let data_syms = (frame_bytes.len() * 8).div_ceil(bps);
 
         // Use at least `rrc_half_span + 2` zero guard symbols on both ends so 100% of every
         // symbol's RRC impulse response (especially the trailing CRC-32 bytes) stays intact.
@@ -338,34 +445,51 @@ impl ModemModulator for QamModulator {
         // 32 broadband pseudo-random QPSK symbols for adaptive LMS channel equalizer training.
         syms.extend_from_slice(&EQ_TRAIN_SYMS);
 
-        // Differentially encoded data symbols using official ITU-T tables.
-        let mut state_phase: u8 = 0; // Quadrant (0..3) for V.22/V.22bis/V.32, or Octant (0..7) for V.29.
-        for &byte in &frame_bytes {
-            for bit_idx in (0..8).step_by(bps) {
-                let shift = 8 - bps - bit_idx;
-                let mask = (1u8 << bps) - 1;
-                let val = (byte >> shift) & mask;
+        // Encode arbitrary-width symbols (`bps = 2, 4, 5`) from the MSB-first frame bitstream.
+        let mut state_phase: u8 = 0;
+        let mask = ((1u32 << bps) - 1) as u8;
+        let mut bit_buf: u32 = 0;
+        let mut bit_cnt: usize = 0;
+        let emit_sym = |val: u8, state_phase: &mut u8, syms: &mut Vec<(f32, f32)>| {
+            let pt = match self.profile.scheme {
+                QamScheme::Dpsk4 => {
+                    *state_phase = (*state_phase + v22_dibit_to_delta_q(val)) & 0b11;
+                    dpsk4_point(*state_phase)
+                }
+                QamScheme::Square16 => {
+                    let q_bits = (val >> 2) & 0b11;
+                    let sub_bits = val & 0b11;
+                    *state_phase = (*state_phase + v22_dibit_to_delta_q(q_bits)) & 0b11;
+                    square16_point(*state_phase, sub_bits)
+                }
+                QamScheme::V29Star16 => {
+                    let q1_amp = (val >> 3) & 1;
+                    let tribit = val & 0b111;
+                    *state_phase = (*state_phase + v29_tribit_to_delta_p(tribit)) & 0b111;
+                    v29_point(*state_phase, q1_amp)
+                }
+                QamScheme::Cross32 => {
+                    let q_bits = (val >> 3) & 0b11;
+                    let sub_bits = val & 0b111;
+                    *state_phase = (*state_phase + v22_dibit_to_delta_q(q_bits)) & 0b11;
+                    cross32_point(*state_phase, sub_bits)
+                }
+            };
+            syms.push(pt);
+        };
 
-                let pt = match self.profile.scheme {
-                    QamScheme::Dpsk4 => {
-                        state_phase = (state_phase + v22_dibit_to_delta_q(val)) & 0b11;
-                        dpsk4_point(state_phase)
-                    }
-                    QamScheme::Square16 => {
-                        let q_bits = (val >> 2) & 0b11;
-                        let sub_bits = val & 0b11;
-                        state_phase = (state_phase + v22_dibit_to_delta_q(q_bits)) & 0b11;
-                        square16_point(state_phase, sub_bits)
-                    }
-                    QamScheme::V29Star16 => {
-                        let q1_amp = (val >> 3) & 1;
-                        let tribit = val & 0b111;
-                        state_phase = (state_phase + v29_tribit_to_delta_p(tribit)) & 0b111;
-                        v29_point(state_phase, q1_amp)
-                    }
-                };
-                syms.push(pt);
+        for &byte in &frame_bytes {
+            bit_buf = (bit_buf << 8) | byte as u32;
+            bit_cnt += 8;
+            while bit_cnt >= bps {
+                bit_cnt -= bps;
+                let val = ((bit_buf >> bit_cnt) as u8) & mask;
+                emit_sym(val, &mut state_phase, &mut syms);
             }
+        }
+        if bit_cnt > 0 {
+            let val = ((bit_buf << (bps - bit_cnt)) as u8) & mask;
+            emit_sym(val, &mut state_phase, &mut syms);
         }
 
         // Trailing zero guard symbols so RRC filter tails decay cleanly to silence.
@@ -586,16 +710,75 @@ impl QamDemodulator {
         }
     }
 
-    /// Linearly interpolate the complex baseband sample at fractional index `pos`.
+    /// 4-point Catmull-Rom cubic interpolation of complex baseband at fractional index `pos`.
+    ///
+    /// Crucial for wideband `sps = 3` (`16,000 Bd` at `48 kHz`) where 2-point linear interpolation
+    /// would introduce ~7% amplitude droop near the 9.2 kHz baseband edge.
     #[inline]
     fn sample_bb(&self, pos: f64) -> (f32, f32) {
-        let idx = pos.floor() as usize;
-        let frac = (pos - idx as f64) as f32;
-        let i0 = idx.min(self.bb_re.len() - 1);
-        let i1 = (idx + 1).min(self.bb_re.len() - 1);
-        let re = self.bb_re[i0] + (self.bb_re[i1] - self.bb_re[i0]) * frac;
-        let im = self.bb_im[i0] + (self.bb_im[i1] - self.bb_im[i0]) * frac;
+        #[inline]
+        fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+            let t2 = t * t;
+            let t3 = t2 * t;
+            0.5 * ((2.0 * y1)
+                + (-y0 + y2) * t
+                + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+                + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+        }
+
+        let last = self.bb_re.len() - 1;
+        let idx = pos.floor().max(0.0) as usize;
+        let t = (pos - idx as f64).clamp(0.0, 1.0) as f32;
+        let i0 = idx.saturating_sub(1).min(last);
+        let i1 = idx.min(last);
+        let i2 = (idx + 1).min(last);
+        let i3 = (idx + 2).min(last);
+        let re = catmull_rom(
+            self.bb_re[i0],
+            self.bb_re[i1],
+            self.bb_re[i2],
+            self.bb_re[i3],
+            t,
+        );
+        let im = catmull_rom(
+            self.bb_im[i0],
+            self.bb_im[i1],
+            self.bb_im[i2],
+            self.bb_im[i3],
+            t,
+        );
         (re, im)
+    }
+
+    /// Evaluate normalized complex cross-correlation of the 16 sync symbols at fractional `end_pos`.
+    #[inline]
+    fn sync_correlate_frac(&self, end_pos: f64) -> (f32, f64, f32, f32) {
+        let sps = self.profile.samples_per_symbol as f64;
+        let mut c_re = 0.0f64;
+        let mut c_im = 0.0f64;
+        let mut sig_energy = 0.0f64;
+
+        for (k, &sgn) in SYNC_SIGNS.iter().enumerate() {
+            let pos = end_pos - (SYNC_SIGNS.len() - 1 - k) as f64 * sps;
+            let (zrf, zif) = self.sample_bb(pos);
+            let zr = zrf as f64;
+            let zi = zif as f64;
+            sig_energy += zr * zr + zi * zi;
+
+            let sr = (sgn * INV_SQRT2) as f64;
+            let si = sr;
+            c_re += zr * sr + zi * si;
+            c_im += zi * sr - zr * si;
+        }
+
+        let corr_mag = c_re.hypot(c_im);
+        let ref_energy = SYNC_SIGNS.len() as f64;
+        let denom = (sig_energy * ref_energy).sqrt().max(1e-12);
+        let norm_corr = (corr_mag / denom) as f32;
+        let phase_rad = c_im.atan2(c_re);
+        let gain = (corr_mag / ref_energy) as f32;
+        let avg_power = (sig_energy / ref_energy) as f32;
+        (norm_corr, phase_rad, gain, avg_power)
     }
 
     /// Evaluate normalized complex cross-correlation of the 16 sync symbols ending at `end_idx`.
@@ -713,12 +896,39 @@ impl QamDemodulator {
                 };
                 (quadbit, best_p, best_c, pt)
             }
+            QamScheme::Cross32 => {
+                let q = quadrant_of(yi, yq);
+                let mut best_sub = 0u8;
+                let mut best_dist = f32::MAX;
+                let mut best_c = (0.0f32, 0.0f32);
+                for sub in 0..8u8 {
+                    let (ci, cq) = cross32_point(q, sub);
+                    let d = (yi - ci) * (yi - ci) + (yq - cq) * (yq - cq);
+                    if d < best_dist {
+                        best_dist = d;
+                        best_sub = sub;
+                        best_c = (ci, cq);
+                    }
+                }
+                let dq = (q + 4 - prev_phase_state) & 0b11;
+                let q_bits = v22_delta_q_to_dibit(dq);
+                let sym5 = (q_bits << 3) | best_sub;
+                // Normalize EVM against 32-Cross QAM minimum spacing (`2 / sqrt(34) = 0.3430`).
+                let evm = best_dist.sqrt() / 0.3430;
+                let pt = ConstellationPoint {
+                    x: (yi * UI_SCALE).clamp(-1.12, 1.12),
+                    y: (yq * UI_SCALE).clamp(-1.12, 1.12),
+                    symbol: q,
+                    evm,
+                };
+                (sym5, q, best_c, pt)
+            }
         }
     }
 
     /// Estimate initial carrier frequency offset (`rad/symbol`) across the 48 known training symbols
     /// (16 sync + 32 broadband QPSK) so the Costas PLL starts frequency-locked from symbol 0.
-    fn estimate_initial_freq_offset(&self, sync_end_pos: usize) -> f64 {
+    fn estimate_initial_freq_offset(&self, sync_end_pos: f64) -> f64 {
         let sps = self.profile.samples_per_symbol as f64;
         let sync_len = SYNC_SIGNS.len() as isize;
         let mut train_targets: Vec<(f32, f32)> =
@@ -736,8 +946,8 @@ impl QamDemodulator {
 
         for (k, &(di, dq)) in train_targets.iter().enumerate() {
             let offset_syms = k as isize - (sync_len - 1);
-            let pos = sync_end_pos as f64 + (offset_syms as f64) * sps;
-            if pos < 0.0 || (pos.ceil() as usize) >= self.bb_re.len() {
+            let pos = sync_end_pos + (offset_syms as f64) * sps;
+            if pos < 1.0 || (pos.ceil() as usize) + 2 >= self.bb_re.len() {
                 continue;
             }
             let (zr, zi) = self.sample_bb(pos);
@@ -764,10 +974,10 @@ impl QamDemodulator {
     }
 
     /// Train the 9-tap complex NLMS equalizer over the 16 sync + 32 broadband QPSK training symbols
-    /// (48 total known symbols) to cancel analog PSTN telephone-line group delay distortion (ISI).
+    /// (48 total known symbols) to cancel analog PSTN / audio-interface group delay distortion (ISI).
     fn train_lms_equalizer(
         &self,
-        sync_end_pos: usize,
+        sync_end_pos: f64,
         phase_hat: f64,
         freq_hat: f64,
         gain_hat: f32,
@@ -792,8 +1002,8 @@ impl QamDemodulator {
         for _pass in 0..40 {
             for (k, &(di, dq)) in train_targets.iter().enumerate() {
                 let offset_syms = k as isize - (sync_len - 1);
-                let sym_pos = sync_end_pos as f64 + (offset_syms as f64) * sps;
-                if sym_pos < (EQ_HALF as f64) * sps {
+                let sym_pos = sync_end_pos + (offset_syms as f64) * sps;
+                if sym_pos < (EQ_HALF as f64) * sps + 1.0 {
                     continue;
                 }
                 let local_phase = phase_hat + (offset_syms as f64) * freq_hat;
@@ -805,7 +1015,7 @@ impl QamDemodulator {
                 let mut x_pow = 0.0f32;
                 for m in 0..EQ_TAPS {
                     let tap_pos = sym_pos + (m as isize - EQ_HALF as isize) as f64 * sps;
-                    if tap_pos >= 0.0 && (tap_pos.ceil() as usize) < self.bb_re.len() {
+                    if tap_pos >= 1.0 && (tap_pos.ceil() as usize) + 2 < self.bb_re.len() {
                         let (zi, zq) = self.sample_bb(tap_pos);
                         let ri = (zi * cos_p - zq * sin_p) * inv_g;
                         let rq = (zi * sin_p + zq * cos_p) * inv_g;
@@ -876,11 +1086,14 @@ impl QamDemodulator {
             self.decide_symbol(yi, yq, *prev_phase_state);
         *prev_phase_state = next_phase_state;
 
-        // Gentle decision-directed side-tap adaptation (`mu = 0.004`), keeping center tap
-        // imaginary component untouched so Costas PLL solely owns global phase tracking.
+        // Gentle decision-directed side-tap adaptation (slightly softer for denser 32-Cross QAM).
+        let (eq_mu, pll_kp, pll_ki, ted_kp, ted_ki) = match self.profile.scheme {
+            QamScheme::Cross32 => (0.0025f32, 0.032f64, 0.0008f64, 0.018f64, 0.00035f64),
+            _ => (0.004f32, 0.045f64, 0.0012f64, 0.025f64, 0.0005f64),
+        };
         let ei = ci - yi;
         let eq = cq - yq;
-        let step = 0.004 / (x_pow + 0.5);
+        let step = eq_mu / (x_pow + 0.5);
         for m in 0..EQ_TAPS {
             eq_re[m] = (eq_re[m] + step * (ei * x_re[m] + eq * x_im[m])).clamp(-2.5, 2.5);
             if m != EQ_HALF {
@@ -891,10 +1104,10 @@ impl QamDemodulator {
         // 2nd-order decision-directed Costas carrier phase & frequency loop.
         let c_pow = (ci * ci + cq * cq).max(0.15);
         let phase_err = (((yq * ci - yi * cq) / c_pow) as f64).clamp(-0.5, 0.5);
-        *freq_hat = (*freq_hat + 0.0012 * phase_err).clamp(-0.05, 0.05);
-        *phase_hat += 0.045 * phase_err + *freq_hat;
+        *freq_hat = (*freq_hat + pll_ki * phase_err).clamp(-0.05, 0.05);
+        *phase_hat += pll_kp * phase_err + *freq_hat;
 
-        // Decision-Directed Mueller-Müller Timing Error Detector (zero pattern self-noise on 16-QAM!):
+        // Decision-Directed Mueller-Müller Timing Error Detector (zero pattern self-noise on 16/32-QAM!).
         // `e_mm = Re(prev_c* * y - c* * prev_y)` is negative when sampling late, positive when early.
         let mm_raw =
             ((prev_c.0 * yi + prev_c.1 * yq) - (ci * prev_y.0 + cq * prev_y.1)) as f64;
@@ -903,8 +1116,8 @@ impl QamDemodulator {
         let e_mm = (mm_raw / mm_norm).clamp(-0.8, 0.8);
 
         let max_drift = sps * 0.002;
-        *sps_est = (*sps_est + 0.0005 * sps * e_mm).clamp(sps - max_drift, sps + max_drift);
-        let prop_corr = (0.025 * sps * e_mm).clamp(-0.15, 0.15);
+        *sps_est = (*sps_est + ted_ki * sps * e_mm).clamp(sps - max_drift, sps + max_drift);
+        let prop_corr = (ted_kp * sps * e_mm).clamp(-0.15, 0.15);
 
         *prev_y = (yi, yq);
         *prev_c = (ci, cq);
@@ -932,10 +1145,10 @@ impl ModemDemodulator for QamDemodulator {
             match cur_state {
                 QamRxState::Searching { mut pending_lock } => {
                     if let Some((best_pos, _score, _ph, _g)) = pending_lock {
-                        // Wait until both the N/2 peak-pick window AND the 32 equalizer training symbols
-                        // (plus EQ_HALF lookahead) are buffered before training the equalizer!
-                        let needed_end = best_pos + (EQ_TRAIN_SYMS.len() + EQ_HALF + 2) * sps;
-                        if self.read_pos >= best_pos + sps / 2 {
+                        // Wait until both the peak-pick window AND the 32 equalizer training symbols
+                        // (plus EQ_HALF + cubic interpolator lookahead) are buffered before training!
+                        let needed_end = best_pos + (EQ_TRAIN_SYMS.len() + EQ_HALF + 2) * sps + 4;
+                        if self.read_pos >= best_pos + (sps / 2).max(2) {
                             if self.bb_re.len() <= needed_end {
                                 self.state = QamRxState::Searching { pending_lock };
                                 break;
@@ -957,14 +1170,34 @@ impl ModemDemodulator for QamDemodulator {
                                 }
                             }
 
+                            // 3-point parabolic sub-sample peak refinement (critical at `sps = 3`!).
+                            let mut ref_pos_f = ref_pos as f64;
+                            if ref_pos > sync_span + 1 && ref_pos + 2 < self.bb_re.len() {
+                                let y_m = self.sync_correlate(ref_pos - 1).0 as f64;
+                                let y_0 = ref_score as f64;
+                                let y_p = self.sync_correlate(ref_pos + 1).0 as f64;
+                                let denom = y_m - 2.0 * y_0 + y_p;
+                                if denom < -1e-6 {
+                                    let delta = (0.5 * (y_m - y_p) / denom).clamp(-0.5, 0.5);
+                                    ref_pos_f += delta;
+                                    let (_, ph_f, g_f, _) = self.sync_correlate_frac(ref_pos_f);
+                                    ref_phase = ph_f;
+                                    ref_gain = g_f;
+                                }
+                            }
+
                             // Estimate carrier frequency offset and train 9-tap complex NLMS equalizer.
                             let gain_clean = ref_gain.max(1e-4);
-                            let init_freq = self.estimate_initial_freq_offset(ref_pos);
-                            let (eq_re, eq_im) =
-                                self.train_lms_equalizer(ref_pos, ref_phase, init_freq, gain_clean);
+                            let init_freq = self.estimate_initial_freq_offset(ref_pos_f);
+                            let (eq_re, eq_im) = self.train_lms_equalizer(
+                                ref_pos_f,
+                                ref_phase,
+                                init_freq,
+                                gain_clean,
+                            );
 
                             let advance_syms = EQ_TRAIN_SYMS.len() + 1;
-                            let first_header_pos = (ref_pos + advance_syms * sps) as f64;
+                            let first_header_pos = ref_pos_f + (advance_syms * sps) as f64;
                             let first_header_phase = ref_phase + (advance_syms as f64) * init_freq;
                             let last_y = EQ_TRAIN_SYMS[EQ_TRAIN_SYMS.len() - 1];
                             self.state = QamRxState::ReceivingHeader {
@@ -1038,7 +1271,7 @@ impl ModemDemodulator for QamDemodulator {
                     mut prev_c,
                     mut bits,
                 } => {
-                    let lookahead = (EQ_HALF + 1) * sps;
+                    let lookahead = (EQ_HALF + 1) * sps + 3;
                     if (sample_pos.ceil() as usize) + lookahead >= self.bb_re.len() {
                         self.state = QamRxState::ReceivingHeader {
                             sample_pos,
@@ -1075,10 +1308,13 @@ impl ModemDemodulator for QamDemodulator {
                     }
 
                     if bits.len() >= HEADER_LEN * 8 {
+                        let leftover_bits = bits.split_off(HEADER_LEN * 8);
                         let hdr_bytes = bits_to_bytes(&bits);
                         let hdr_arr: [u8; HEADER_LEN] = hdr_bytes[..HEADER_LEN].try_into().unwrap();
                         if let Some(header) = parse_header(&hdr_arr) {
                             let total_bytes = header.payload_len + CRC32_LEN;
+                            let mut payload_bits = Vec::with_capacity(total_bytes * 8 + bps);
+                            payload_bits.extend_from_slice(&leftover_bits);
                             self.state = QamRxState::ReceivingPayload {
                                 header,
                                 total_bytes,
@@ -1092,7 +1328,7 @@ impl ModemDemodulator for QamDemodulator {
                                 prev_phase_state,
                                 prev_y,
                                 prev_c,
-                                bits: Vec::with_capacity(total_bytes * 8),
+                                bits: payload_bits,
                             };
                         } else {
                             new_header_errors += 1;
@@ -1131,7 +1367,7 @@ impl ModemDemodulator for QamDemodulator {
                     mut prev_c,
                     mut bits,
                 } => {
-                    let lookahead = (EQ_HALF + 1) * sps;
+                    let lookahead = (EQ_HALF + 1) * sps + 3;
                     if (sample_pos.ceil() as usize) + lookahead >= self.bb_re.len() {
                         self.state = QamRxState::ReceivingPayload {
                             header,
@@ -1170,13 +1406,13 @@ impl ModemDemodulator for QamDemodulator {
                     }
 
                     if bits.len() >= total_bytes * 8 {
-                        let body = bits_to_bytes(&bits);
+                        let body = bits_to_bytes(&bits[..total_bytes * 8]);
                         let (payload, crc_ok) =
                             decode_body(header, &body, self.profile.scrambler);
                         let total_syms = CLOCK_WAKE_SYMS
                             + SYNC_SIGNS.len()
                             + EQ_TRAIN_SYMS.len()
-                            + ((HEADER_LEN + header.payload_len + CRC32_LEN) * 8) / bps;
+                            + ((HEADER_LEN + header.payload_len + CRC32_LEN) * 8).div_ceil(bps);
                         let airtime_ms = (total_syms as f32
                             / self.profile.preset.baud_rate() as f32)
                             * 1000.0;
@@ -1495,5 +1731,180 @@ mod tests {
         );
         assert_eq!(received.len(), expected.len(), "missed frames");
         assert_eq!(crc_bad, 0, "CRC errors on clean back-to-back V32 9600 frames");
+    }
+
+    #[test]
+    fn vx1_cross32_all_tiers_and_100x576b_burst() {
+        let payload = b"V.X1 HyperBand v1.0 wideband 32-Cross QAM payload verification!".to_vec();
+        for tier in Vx1Tier::ALL {
+            let prof = QamProfile::for_vx1_tier(tier);
+            let mut tx = QamModulator::new(prof.clone());
+            let mut rx = QamDemodulator::new(prof);
+            tx.carrier_phase = 1.73;
+
+            let raw = tx.modulate_frame(FLAG_IPV4, &payload);
+            // Apply 100 ppm clock drift + fractional timing offset.
+            let ratio = 1.0 + 100e-6;
+            let drifted_len = ((raw.len() - 1) as f64 / ratio) as usize;
+            let mut sig = vec![0.0f32; 37];
+            for i in 0..drifted_len {
+                let src = i as f64 * ratio;
+                let idx = src as usize;
+                let frac = (src - idx as f64) as f32;
+                let s0 = raw[idx.min(raw.len() - 1)];
+                let s1 = raw[(idx + 1).min(raw.len() - 1)];
+                sig.push(s0 + (s1 - s0) * frac);
+            }
+            sig.extend(std::iter::repeat_n(0.0f32, 320));
+            add_awgn(&mut sig, 28.0, 0x7100 + tier.bitrate_bps() as u64);
+
+            let out = rx.process_samples(&sig);
+            let avg_evm = out.constellation_points.iter().map(|p| p.evm).sum::<f32>()
+                / out.constellation_points.len().max(1) as f32;
+            println!(
+                "VX1 {} ({} bps): frames={} crc_ok={} avg_evm={:.4}",
+                tier.code(),
+                tier.bitrate_bps(),
+                out.frames.len(),
+                out.frames.first().map(|f| f.crc_ok).unwrap_or(false),
+                avg_evm
+            );
+            assert_eq!(out.frames.len(), 1, "{:?} failed to lock", tier);
+            assert!(out.frames[0].crc_ok, "{:?} CRC failed", tier);
+            assert_eq!(out.frames[0].payload, payload);
+        }
+
+        // Back-to-back 100 x 576 B stress burst at full 80,000 bps (VX1-T4 16 kBd 32-Cross QAM).
+        let prof = QamProfile::for_vx1_tier(Vx1Tier::T4Turbo80k);
+        let mut tx = QamModulator::new(prof.clone());
+        let mut rx = QamDemodulator::new(prof);
+        let mut rng = StdRng::seed_from_u64(0xBEEF_3280);
+
+        let mut stream = vec![0.0f32; 96];
+        let mut expected = Vec::new();
+        for idx in 0..100 {
+            let mut pkt = vec![0u8; 576];
+            match idx % 4 {
+                0 => pkt.fill(0x00),
+                1 => pkt.fill(0xFF),
+                2 => {
+                    for (j, b) in pkt.iter_mut().enumerate() {
+                        *b = if j % 2 == 0 { 0x55 } else { 0xAA };
+                    }
+                }
+                _ => rng.fill(&mut pkt[..]),
+            }
+            let pcm = tx.modulate_frame(FLAG_IPV4, &pkt);
+            stream.extend_from_slice(&pcm);
+            stream.extend(std::iter::repeat_n(0.0f32, 240));
+            expected.push(pkt);
+        }
+        stream.extend(std::iter::repeat_n(0.0f32, 600));
+
+        let mut received = 0usize;
+        let mut crc_bad = 0usize;
+        let mut evm_sum = 0.0f32;
+        let mut evm_cnt = 0usize;
+        for chunk in stream.chunks(256) {
+            let out = rx.process_samples(chunk);
+            for p in &out.constellation_points {
+                evm_sum += p.evm;
+                evm_cnt += 1;
+            }
+            for f in out.frames {
+                if !f.crc_ok || f.payload != expected[received] {
+                    crc_bad += 1;
+                }
+                received += 1;
+            }
+        }
+        let avg_evm = evm_sum / evm_cnt.max(1) as f32;
+        println!(
+            "VX1-T4 80kbps 100x576B burst: received={}/100 crc_bad={} avg_evm={:.4}",
+            received, crc_bad, avg_evm
+        );
+        assert_eq!(received, 100, "missed VX1-T4 frames");
+        assert_eq!(crc_bad, 0, "CRC errors on 80kbps 32-Cross QAM burst");
+        assert!(avg_evm < 0.06, "clean 32-QAM EVM too high: {:.4}", avg_evm);
+    }
+
+    #[test]
+    fn vx1_80k_survives_44100hz_resampling_and_20khz_brickwall() {
+        use crate::dsp::rrc::design_lowpass_fir;
+
+        let prof = QamProfile::for_vx1_tier(Vx1Tier::T4Turbo80k);
+        let mut tx = QamModulator::new(prof.clone());
+        let mut rx = QamDemodulator::new(prof);
+
+        let mut rng = StdRng::seed_from_u64(0x44100);
+        let mut payload = vec![0u8; 576];
+        rng.fill(&mut payload[..]);
+
+        let mut tx_48k = vec![0.0f32; 128];
+        tx_48k.extend_from_slice(&tx.modulate_frame(FLAG_IPV4, &payload));
+        tx_48k.extend(std::iter::repeat_n(0.0f32, 480));
+
+        // Model a real 44,100 Hz PC audio interface: 20.1 kHz anti-aliasing LPF -> 44.1 kHz -> 48 kHz.
+        let aa_lpf = design_lowpass_fir(20_100.0, 48_000.0, 129);
+        let mut filtered = vec![0.0f32; tx_48k.len()];
+        let half = aa_lpf.len() / 2;
+        for i in 0..tx_48k.len() {
+            let mut acc = 0.0f32;
+            for (k, &h) in aa_lpf.iter().enumerate() {
+                let idx = i as isize + k as isize - half as isize;
+                if idx >= 0 && (idx as usize) < tx_48k.len() {
+                    acc += tx_48k[idx as usize] * h;
+                }
+            }
+            filtered[i] = acc;
+        }
+
+        // Windowed-sinc (16-tap Lanczos) resample 48,000 Hz -> 44,100 Hz -> 48,000 Hz.
+        fn lanczos_resample(input: &[f32], src_sr: f64, dst_sr: f64) -> Vec<f32> {
+            let out_len = ((input.len() as f64) * dst_sr / src_sr).floor() as usize;
+            let mut out = Vec::with_capacity(out_len);
+            let a = 8isize;
+            for i in 0..out_len {
+                let pos = (i as f64) * src_sr / dst_sr;
+                let center = pos.floor() as isize;
+                let mut sum = 0.0f64;
+                let mut wsum = 0.0f64;
+                for k in (center - a + 1)..=(center + a) {
+                    if k < 0 || (k as usize) >= input.len() {
+                        continue;
+                    }
+                    let d = pos - k as f64;
+                    let w = if d.abs() < 1e-9 {
+                        1.0
+                    } else if d.abs() < a as f64 {
+                        let px = std::f64::consts::PI * d;
+                        (px.sin() / px) * ((px / a as f64).sin() / (px / a as f64))
+                    } else {
+                        0.0
+                    };
+                    sum += input[k as usize] as f64 * w;
+                    wsum += w;
+                }
+                out.push((sum / wsum.max(1e-12)) as f32);
+            }
+            out
+        }
+
+        let pcm_44100 = lanczos_resample(&filtered, 48_000.0, 44_100.0);
+        let mut back_48k = lanczos_resample(&pcm_44100, 44_100.0, 48_000.0);
+        back_48k.extend(std::iter::repeat_n(0.0f32, 320));
+
+        let out = rx.process_samples(&back_48k);
+        let avg_evm = out.constellation_points.iter().map(|p| p.evm).sum::<f32>()
+            / out.constellation_points.len().max(1) as f32;
+        println!(
+            "VX1-T4 80kbps via 44.1kHz resampling + 20.1kHz LPF: frames={} crc_ok={} avg_evm={:.4}",
+            out.frames.len(),
+            out.frames.first().map(|f| f.crc_ok).unwrap_or(false),
+            avg_evm
+        );
+        assert_eq!(out.frames.len(), 1, "failed to lock after 44.1kHz roundtrip");
+        assert!(out.frames[0].crc_ok, "CRC failed after 44.1kHz roundtrip");
+        assert_eq!(out.frames[0].payload, payload);
     }
 }

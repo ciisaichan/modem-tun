@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::config::Vx1Tier;
 use crate::dsp::spectrum::{SpectrumAnalyzer, FFT_BINS};
 
 pub const WAVEFORM_CAPACITY: usize = 2048;
@@ -79,8 +80,10 @@ pub struct NodeTelemetry {
     pub rx_led_until: Option<Instant>,
     pub err_led_until: Option<Instant>,
     pub evm_rms_percent: f32,
-    /// Real acoustic line SNR (dB) measured during V.34 L1/L2 comb probing (when available).
+    /// Real acoustic line SNR (dB) measured during V.34 / V.X1 comb probing (when available).
     pub measured_snr_db: Option<f32>,
+    /// Usable upper cutoff frequency (Hz) measured by the `V.X1-HS` wideband probe.
+    pub measured_fmax_hz: Option<f32>,
     pub constellation: VecDeque<ConstellationPoint>,
     // Internal sliding-window bitrate estimator fields.
     last_rate_tick: Instant,
@@ -112,6 +115,7 @@ impl NodeTelemetry {
             err_led_until: None,
             evm_rms_percent: 0.0,
             measured_snr_db: None,
+            measured_fmax_hz: None,
             constellation: VecDeque::with_capacity(CONSTELLATION_CAPACITY),
             last_rate_tick: Instant::now(),
             bytes_tx_window: 0,
@@ -202,6 +206,7 @@ pub struct TelemetrySnapshot {
     pub link_state: LinkState,
     pub handshake_stage: String,
     pub active_backend: String,
+    pub negotiated_vx1_tier: Option<Vx1Tier>,
     pub node_a: NodeTelemetry,
     pub node_b: Option<NodeTelemetry>,
     pub wave_ch0: Vec<f32>,
@@ -217,6 +222,7 @@ struct TelemetryInner {
     link_state: LinkState,
     handshake_stage: String,
     active_backend: String,
+    negotiated_vx1_tier: Option<Vx1Tier>,
     node_a: NodeTelemetry,
     node_b: Option<NodeTelemetry>,
     wave_ch0: VecDeque<f32>,
@@ -243,6 +249,7 @@ impl SharedTelemetry {
             link_state: LinkState::Idle,
             handshake_stage: String::new(),
             active_backend: "Disconnected".to_string(),
+            negotiated_vx1_tier: None,
             node_a,
             node_b,
             wave_ch0: VecDeque::from(vec![0.0; WAVEFORM_CAPACITY]),
@@ -279,6 +286,16 @@ impl SharedTelemetry {
         if let Ok(mut g) = self.inner.lock() {
             g.active_backend = label.into();
         }
+    }
+
+    pub fn set_negotiated_vx1_tier(&self, tier: Option<Vx1Tier>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.negotiated_vx1_tier = tier;
+        }
+    }
+
+    pub fn negotiated_vx1_tier(&self) -> Option<Vx1Tier> {
+        self.inner.lock().ok().and_then(|g| g.negotiated_vx1_tier)
     }
 
     pub fn reset_nodes(&self, node_a: NodeTelemetry, node_b: Option<NodeTelemetry>) {
@@ -402,6 +419,7 @@ impl SharedTelemetry {
             link_state: g.link_state,
             handshake_stage: g.handshake_stage.clone(),
             active_backend: g.active_backend.clone(),
+            negotiated_vx1_tier: g.negotiated_vx1_tier,
             node_a: g.node_a.clone(),
             node_b: g.node_b.clone(),
             wave_ch0: g.wave_ch0.iter().copied().collect(),

@@ -13,11 +13,12 @@ use ringbuf::traits::{Consumer, Producer};
 use crate::audio::coreaudio::{list_audio_devices, start_coreaudio, AudioDeviceInventory};
 use crate::audio::virtual_wire::start_virtual_wire;
 use crate::audio::{ActiveAudioHandle, LiveAudioParams};
-use crate::config::{AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole};
+use crate::config::{AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole, Vx1Tier};
 use crate::dsp::framing::{summarize_packet, FLAG_IPV4, FLAG_TEST};
 use crate::dsp::handshake::{run_answerer_handshake, run_caller_handshake};
 use crate::dsp::modem::{
-    build_tx_rx_modems, visual_spec, ModemDemodulator, ModemModulator, ModemVisualSpec,
+    build_tx_rx_modems_for_tier, visual_spec_for_tier, ModemDemodulator, ModemModulator,
+    ModemVisualSpec,
 };
 use crate::net::nat::LoopbackNatRule;
 use crate::net::utun::UtunDevice;
@@ -203,6 +204,15 @@ impl ModemEngine {
         };
 
         self.telemetry.reset_nodes(node_a_tel, node_b_tel);
+        self.telemetry.set_negotiated_vx1_tier(
+            if self.config.preset == ModemPreset::Vx1HyperBand
+                && self.config.handshake_style == HandshakeStyle::Off
+            {
+                Some(Vx1Tier::T4Turbo80k)
+            } else {
+                None
+            },
+        );
 
         // 2. Start audio backend (CoreAudio or Virtual Wire simulator).
         let (audio_handle, endpoints) = if self.config.virtual_wire {
@@ -382,6 +392,7 @@ impl ModemEngine {
             sess.shutdown();
             self.telemetry.set_link_state(LinkState::Idle);
             self.telemetry.set_active_backend("Disconnected");
+            self.telemetry.set_negotiated_vx1_tier(None);
             self.telemetry.push_log("Link disconnected (IDLE)");
         }
     }
@@ -407,11 +418,19 @@ impl ModemEngine {
             return;
         }
         self.test_seq += 1;
+        let active_bps = if self.config.preset == ModemPreset::Vx1HyperBand {
+            self.telemetry
+                .negotiated_vx1_tier()
+                .map(|t| t.bitrate_bps())
+                .unwrap_or_else(|| self.config.preset.bitrate_bps())
+        } else {
+            self.config.preset.bitrate_bps()
+        };
         let payload = format!(
             "ATDT-PING #{} [{}] {:.0}bps",
             self.test_seq,
             if from_node_b { "B->A" } else { "A->B" },
-            self.config.preset.bitrate_bps()
+            active_bps
         )
         .into_bytes();
 
@@ -437,7 +456,8 @@ impl ModemEngine {
 
     /// Return visual specification for rendering FFT markers and Constellation targets.
     pub fn visual_spec(&self, use_high_band: bool) -> ModemVisualSpec {
-        visual_spec(self.config.preset, use_high_band)
+        let tier = self.telemetry.negotiated_vx1_tier();
+        visual_spec_for_tier(self.config.preset, use_high_band, tier)
     }
 }
 
@@ -491,6 +511,11 @@ fn spawn_node_lifecycle(
         .name(thread_name.to_string())
         .spawn(move || {
             // 1. Live Two-Way Acoustic Handshake Phase.
+            let mut negotiated_vx1_tier: Option<Vx1Tier> = if preset == ModemPreset::Vx1HyperBand {
+                Some(Vx1Tier::T4Turbo80k)
+            } else {
+                None
+            };
             if handshake_style != HandshakeStyle::Off {
                 let wait_timeout = if is_loopback {
                     Duration::from_secs(5)
@@ -522,16 +547,15 @@ fn spawn_node_lifecycle(
                 };
 
                 match hs_res {
-                    Ok(_outcome) => {
-                        let done = ready_count.fetch_add(1, Ordering::SeqCst) + 1;
-                        if done >= expected_ready && !failed_flag.load(Ordering::Relaxed) {
-                            telemetry.clear_constellations();
-                            telemetry.set_link_state(LinkState::Online);
-                            telemetry.push_log(format!(
-                                "CARRIER LOCKED - Link ONLINE ({})",
-                                preset.label()
-                            ));
+                    Ok(outcome) => {
+                        if let Some(tier) = outcome.negotiated_vx1_tier {
+                            negotiated_vx1_tier = Some(tier);
+                            telemetry.set_negotiated_vx1_tier(Some(tier));
                         }
+                        // Flush any packets queued before Online, BEFORE signaling readiness.
+                        while rx_packets.try_recv().is_ok() {}
+                        while audio_rx.try_pop().is_some() {}
+                        ready_count.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(reason) => {
                         if !stop.load(Ordering::Relaxed) {
@@ -546,7 +570,7 @@ fn spawn_node_lifecycle(
                     }
                 }
 
-                // Wait briefly for peer node in loopback mode so both enter data mode together.
+                // Wait for peer node in loopback mode so both finish handshake before spawning RX.
                 let sync_deadline = Instant::now() + Duration::from_secs(3);
                 while ready_count.load(Ordering::SeqCst) < expected_ready {
                     if stop.load(Ordering::Relaxed) || failed_flag.load(Ordering::Relaxed) {
@@ -556,16 +580,17 @@ fn spawn_node_lifecycle(
                         break;
                     }
                     while audio_rx.try_pop().is_some() {}
-                    thread::sleep(Duration::from_millis(10));
+                    thread::sleep(Duration::from_millis(5));
                 }
+                while audio_rx.try_pop().is_some() {}
+            } else {
+                while rx_packets.try_recv().is_ok() {}
+                while audio_rx.try_pop().is_some() {}
             }
 
-            // Flush any stale packets queued during handshaking.
-            while rx_packets.try_recv().is_ok() {}
-            while audio_rx.try_pop().is_some() {}
-
             // 2. Online Data Phase: hand audio_rx to a dedicated RX thread, run TX loop on this thread.
-            let (modulator, demodulator) = build_tx_rx_modems(preset, role);
+            let (modulator, demodulator) =
+                build_tx_rx_modems_for_tier(preset, role, negotiated_vx1_tier);
             let rx_handle = spawn_rx_data_worker(
                 &format!("{}-rx", thread_name),
                 is_node_b,
@@ -578,6 +603,20 @@ fn spawn_node_lifecycle(
                 telemetry.clone(),
                 stop.clone(),
             );
+
+            // Only publish `LinkState::Online` once every node's RX worker is live and stale buffers are flushed.
+            if handshake_style != HandshakeStyle::Off {
+                let live = ready_count.fetch_add(1, Ordering::SeqCst) + 1;
+                if live >= expected_ready * 2 && !failed_flag.load(Ordering::Relaxed) {
+                    telemetry.clear_constellations();
+                    telemetry.set_link_state(LinkState::Online);
+                    let mode_desc = match negotiated_vx1_tier {
+                        Some(t) => format!("V.X1 HyperBand [{}]", t.label()),
+                        None => preset.label().to_string(),
+                    };
+                    telemetry.push_log(format!("CARRIER LOCKED - Link ONLINE ({})", mode_desc));
+                }
+            }
 
             run_tx_data_loop(
                 is_node_b,
@@ -1062,5 +1101,139 @@ mod tests {
         let _ = ha.join();
         let _ = hb.join();
         drop(vw);
+    }
+
+    #[test]
+    fn live_vx1_handshake_negotiates_80k_clean_and_falls_back_on_pstn() {
+        let scenarios: &[(&str, f32, bool, Vx1Tier)] = &[
+            ("clean-wideband", 55.0, false, Vx1Tier::T4Turbo80k),
+            ("noisy-16dB", 16.5, false, Vx1Tier::T1Robust16k),
+            ("pstn-filtered", 55.0, true, Vx1Tier::VbPstn4800),
+        ];
+
+        for &(name, snr_db, pstn_on, expected_tier) in scenarios {
+            let params = LiveAudioParams::new(false, 0.0, snr_db, pstn_on);
+            let (vw, eps) = start_virtual_wire(DuplexMode::StereoSplit, params, false);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicUsize::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let tel = SharedTelemetry::new(
+                NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+                Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+            );
+            tel.set_link_state(LinkState::Handshaking);
+
+            let (tx_a_s, tx_a_r) = bounded(8);
+            let (tx_b_s, tx_b_r) = bounded(8);
+
+            let ha = spawn_node_lifecycle(
+                "vx1-a",
+                false,
+                NodeRole::Caller,
+                1,
+                "B->A",
+                ModemPreset::Vx1HyperBand,
+                HandshakeStyle::Auto,
+                true,
+                eps.tx_ch0,
+                eps.rx_ch1,
+                tx_a_r,
+                None,
+                None,
+                ready.clone(),
+                2,
+                failed.clone(),
+                tel.clone(),
+                stop.clone(),
+            );
+            let hb = spawn_node_lifecycle(
+                "vx1-b",
+                true,
+                NodeRole::Answerer,
+                0,
+                "A->B",
+                ModemPreset::Vx1HyperBand,
+                HandshakeStyle::Auto,
+                true,
+                eps.tx_ch1,
+                eps.rx_ch0,
+                tx_b_r,
+                None,
+                None,
+                ready,
+                2,
+                failed,
+                tel.clone(),
+                stop.clone(),
+            );
+
+            let start = Instant::now();
+            loop {
+                let snap = tel.snapshot();
+                if snap.link_state == LinkState::Online {
+                    break;
+                }
+                if snap.link_state == LinkState::NoCarrier {
+                    panic!("V.X1 [{}] handshake failed: {:?}", name, snap.logs);
+                }
+                if start.elapsed() > Duration::from_secs(12) {
+                    panic!("V.X1 [{}] handshake timed out: {:?}", name, snap.logs);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+
+            let snap_online = tel.snapshot();
+            assert_eq!(
+                snap_online.negotiated_vx1_tier,
+                Some(expected_tier),
+                "V.X1 [{}] expected tier {:?}, got {:?}; logs: {:?}",
+                name,
+                expected_tier,
+                snap_online.negotiated_vx1_tier,
+                snap_online.logs
+            );
+
+            // Send live bidirectional frames over the negotiated tier and verify CRC-OK delivery.
+            let msg_a = vec![0x5Au8; 256];
+            let msg_b = vec![0xA5u8; 256];
+            tx_a_s
+                .send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: msg_a,
+                })
+                .unwrap();
+            tx_b_s
+                .send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: msg_b,
+                })
+                .unwrap();
+
+            let data_start = Instant::now();
+            loop {
+                let snap = tel.snapshot();
+                let ok_tests = snap
+                    .packets
+                    .iter()
+                    .filter(|p| p.protocol == "TEST" && p.crc_ok)
+                    .count();
+                if ok_tests >= 2 {
+                    break;
+                }
+                if data_start.elapsed() > Duration::from_secs(4) {
+                    panic!(
+                        "V.X1 [{}] data delivery failed (tier {:?}): pkts={:?}",
+                        name, snap.negotiated_vx1_tier, snap.packets
+                    );
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            let _ = ha.join();
+            let _ = hb.join();
+            drop(vw);
+        }
     }
 }

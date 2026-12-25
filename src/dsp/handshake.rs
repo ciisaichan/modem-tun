@@ -19,10 +19,12 @@ use std::time::{Duration, Instant};
 
 use ringbuf::traits::{Consumer, Producer};
 
-use crate::config::{HandshakeStyle, ModemPreset, NodeRole};
+use crate::config::{HandshakeStyle, ModemPreset, NodeRole, Vx1Tier};
 use crate::dsp::framing::FLAG_CTRL;
 use crate::dsp::fsk::{FskDemodulator, FskModulator, FskProfile};
-use crate::dsp::modem::{build_tx_rx_modems, ModemDemodulator, ModemModulator};
+use crate::dsp::modem::{
+    build_tx_rx_modems, build_tx_rx_modems_for_tier, ModemDemodulator, ModemModulator,
+};
 use crate::dsp::SAMPLE_RATE;
 use crate::telemetry::SharedTelemetry;
 
@@ -36,6 +38,19 @@ const V34_ACTIVE_HARMONICS: [usize; 21] = [
 ];
 const V34_NOTCH_HARMONICS: [usize; 4] = [6, 8, 12, 16];
 
+/// `V.X1 HyperBand v1.0` wideband comb probe harmonics (`k * 500 Hz` across `0.5..19.5 kHz`):
+/// 31 active tones + 8 silent notches split across 4 subbands (exact integer bins in 960-sample DFT).
+const VX1_LOW_ACTIVE: [usize; 6] = [1, 2, 3, 5, 6, 7]; // 0.5..3.5 kHz
+const VX1_LOW_NOTCH: [usize; 1] = [4]; // 2.0 kHz
+const VX1_MID_ACTIVE: [usize; 11] = [9, 10, 11, 13, 14, 15, 17, 18, 19, 20, 21]; // 4.5..10.5 kHz
+const VX1_MID_NOTCH: [usize; 4] = [8, 12, 16, 22]; // 4, 6, 8, 11 kHz
+const VX1_UPPER_ACTIVE: [usize; 10] = [23, 24, 25, 26, 27, 29, 30, 31, 32, 33]; // 11.5..16.5 kHz
+const VX1_UPPER_NOTCH: [usize; 1] = [28]; // 14.0 kHz
+const VX1_ULTRA_ACTIVE: [usize; 4] = [35, 36, 37, 39]; // 17.5..19.5 kHz
+const VX1_ULTRA_NOTCH: [usize; 2] = [34, 38]; // 17.0, 19.0 kHz
+
+const VX1_ALL_ACTIVE_COUNT: usize = 31;
+
 /// Resolved handshake variant determined by `(HandshakeStyle, ModemPreset)`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum HandshakeMode {
@@ -47,6 +62,8 @@ enum HandshakeMode {
     V32,
     /// Iconic ITU-T V.8 + V.34: ANSam -> V.21 CM/JM -> Tone A/B + L1/L2 21-tone comb -> TRN.
     ClassicV8V34,
+    /// Original `V.X1-HS v1.0`: X-WAKE -> X-ANS -> X-CHIRP (0.3-20 kHz) -> 31-tone comb -> QPSK X-NEG -> X-TRN.
+    Vx1HyperBand,
 }
 
 fn resolve_handshake_mode(style: HandshakeStyle, preset: ModemPreset) -> HandshakeMode {
@@ -59,7 +76,40 @@ fn resolve_handshake_mode(style: HandshakeStyle, preset: ModemPreset) -> Handsha
             ModemPreset::V22 | ModemPreset::V22bis => HandshakeMode::V22bis,
             ModemPreset::V32_4800 | ModemPreset::V32_9600 => HandshakeMode::V32,
             ModemPreset::V29_9600 => HandshakeMode::ClassicV8V34,
+            ModemPreset::Vx1HyperBand => HandshakeMode::Vx1HyperBand,
         },
+    }
+}
+
+/// Multi-subband line quality report produced by the `V.X1-HS v1.0` 31-tone wideband comb probe.
+#[derive(Clone, Debug)]
+pub struct Vx1LineProbeResult {
+    pub snr_low_db: f32,
+    pub snr_mid_db: f32,
+    pub snr_upper_db: f32,
+    pub snr_ultra_db: f32,
+    pub overall_snr_db: f32,
+    /// Highest usable frequency in Hz before rolloff (> 16 dB drop vs low band) or noise floor.
+    pub fmax_hz: f32,
+}
+
+impl Vx1LineProbeResult {
+    /// Recommend the highest sustainable `V.X1 HyperBand` tier calibrated to uncoded QAM BER margins.
+    pub fn recommended_tier(&self) -> Vx1Tier {
+        if self.fmax_hz >= 19_000.0 && self.snr_ultra_db >= 22.0 && self.overall_snr_db >= 25.0 {
+            Vx1Tier::T4Turbo80k
+        } else if self.fmax_hz >= 16_000.0
+            && self.snr_upper_db >= 19.5
+            && self.overall_snr_db >= 21.5
+        {
+            Vx1Tier::T3HiFi60k
+        } else if self.fmax_hz >= 10_500.0 && self.snr_mid_db >= 17.5 {
+            Vx1Tier::T2Wide32k
+        } else if self.fmax_hz >= 10_500.0 && self.snr_mid_db >= 8.0 {
+            Vx1Tier::T1Robust16k
+        } else {
+            Vx1Tier::VbPstn4800
+        }
     }
 }
 
@@ -68,6 +118,9 @@ fn resolve_handshake_mode(style: HandshakeStyle, preset: ModemPreset) -> Handsha
 pub struct HandshakeOutcome {
     #[allow(dead_code)]
     pub measured_snr_db: Option<f32>,
+    #[allow(dead_code)]
+    pub measured_fmax_hz: Option<f32>,
+    pub negotiated_vx1_tier: Option<Vx1Tier>,
 }
 
 // ============================================================================
@@ -235,16 +288,116 @@ pub fn gen_v34_l1_l2_comb(l1_secs: f32, l2_secs: f32) -> Vec<f32> {
     raw
 }
 
-/// Generate a short broadband equalizer training burst (`TRN` / `SB1` / `B1`) using the actual
-/// negotiated standard's modulator (RRC QAM or CPFSK) so the FFT & spectrum show authentic training.
+/// `V.X1-HS v1.0` ascending 3-tone wideband wakeup triad (`1150 -> 2650 -> 5150 Hz`).
+pub fn gen_vx1_wake() -> Vec<f32> {
+    let mut out = Vec::new();
+    for &f in &[1150.0f32, 2650.0, 5150.0] {
+        out.extend_from_slice(&gen_single_tone(f, 0.048, 0.42));
+    }
+    append_silence(&mut out, 0.03, SAMPLE_RATE as f32);
+    out
+}
+
+/// `V.X1-HS v1.0` dual-harmonic Answer Beacon (`2100 + 6300 Hz` with 25 Hz shimmer).
+pub fn gen_vx1_answer_beacon(secs: f32) -> Vec<f32> {
+    let sr = SAMPLE_RATE as f32;
+    let count = (secs * sr) as usize;
+    let ramp = (0.005 * sr) as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = i as f32 / sr;
+        let am = 1.0 + 0.15 * (TAU * 25.0 * t).sin();
+        let s = ((TAU * 2100.0 * t).sin() + (TAU * 6300.0 * t).sin()) * 0.24 * am;
+        out.push(s * edge_envelope(i, count, ramp));
+    }
+    out
+}
+
+/// `V.X1-HS v1.0` linear wideband sonar chirp sweep (`300 Hz -> 20,000 Hz`).
+pub fn gen_vx1_chirp(secs: f32) -> Vec<f32> {
+    let sr = SAMPLE_RATE as f32;
+    let count = (secs * sr) as usize;
+    let ramp = (0.006 * sr) as usize;
+    let f0 = 300.0f64;
+    let f1 = 20_000.0f64;
+    let dur = secs as f64;
+    let k = (f1 - f0) / dur.max(1e-3);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = i as f64 / SAMPLE_RATE as f64;
+        let phase = TAU64 * (f0 * t + 0.5 * k * t * t);
+        let env = edge_envelope(i, count, ramp);
+        out.push((phase.sin() as f32) * 0.44 * env);
+    }
+    out
+}
+
+/// `V.X1-HS v1.0` 31-tone + 8-notch Schroeder-phase wideband comb (`500..19,500 Hz`, 500 Hz grid).
+pub fn gen_vx1_wideband_comb(secs: f32) -> Vec<f32> {
+    let sr = SAMPLE_RATE as f32;
+    let total = (secs * sr) as usize;
+    let ramp = (0.005 * sr) as usize;
+
+    let mut active = Vec::with_capacity(VX1_ALL_ACTIVE_COUNT);
+    active.extend_from_slice(&VX1_LOW_ACTIVE);
+    active.extend_from_slice(&VX1_MID_ACTIVE);
+    active.extend_from_slice(&VX1_UPPER_ACTIVE);
+    active.extend_from_slice(&VX1_ULTRA_ACTIVE);
+
+    let phases: Vec<f32> = (0..active.len())
+        .map(|idx| std::f32::consts::PI * (idx as f32) * (idx as f32) / active.len() as f32)
+        .collect();
+
+    let mut raw = Vec::with_capacity(total);
+    let mut peak = 1e-6f32;
+    for i in 0..total {
+        let t = i as f32 / sr;
+        let mut acc = 0.0f32;
+        for (&h, &ph) in active.iter().zip(phases.iter()) {
+            let f = (h as f32) * 500.0;
+            acc += (TAU * f * t + ph).cos();
+        }
+        peak = peak.max(acc.abs());
+        raw.push(acc);
+    }
+
+    // Target RMS ~0.42 (matching nominal data signal level so SNR readings align directly).
+    let rms = (raw.iter().map(|s| s * s).sum::<f32>() / raw.len().max(1) as f32)
+        .sqrt()
+        .max(1e-6);
+    let gain = (0.42 / rms).min(0.88 / peak);
+    for (i, sample) in raw.iter_mut().enumerate() {
+        let env = edge_envelope(i, total, ramp);
+        *sample = (*sample * gain) * env;
+    }
+    raw
+}
+
+/// Generate a short broadband equalizer training burst (`TRN` / `SB1` / `B1` / `X-TRN`) using the
+/// actual negotiated standard's modulator so the FFT & spectrum show authentic training.
 pub fn gen_broadband_trn(preset: ModemPreset, role: NodeRole) -> Vec<f32> {
-    let (mut tx, _rx) = build_tx_rx_modems(preset, role);
-    let len = match preset.bitrate_bps() {
-        300 => 10,
-        1200 => 36,
-        2400 => 72,
-        4800 => 140,
-        _ => 260,
+    gen_broadband_trn_for_tier(preset, role, None)
+}
+
+pub fn gen_broadband_trn_for_tier(
+    preset: ModemPreset,
+    role: NodeRole,
+    vx1_tier: Option<Vx1Tier>,
+) -> Vec<f32> {
+    let (mut tx, _rx) = build_tx_rx_modems_for_tier(preset, role, vx1_tier);
+    let bps = if preset == ModemPreset::Vx1HyperBand {
+        vx1_tier.unwrap_or(Vx1Tier::T4Turbo80k).bitrate_bps()
+    } else {
+        preset.bitrate_bps()
+    };
+    let len = match bps {
+        0..=300 => 10,
+        301..=1200 => 36,
+        1201..=2400 => 72,
+        2401..=4800 => 140,
+        4801..=16_000 => 280,
+        16_001..=32_000 => 640,
+        _ => 1200,
     };
     let training_ones = vec![0xFFu8; len];
     tx.modulate_frame(FLAG_CTRL, &training_ones)
@@ -358,6 +511,157 @@ pub fn analyze_v34_comb_block(samples: &[f32]) -> Option<f32> {
     let noise_e = (960.0 * mean_notch).max(1e-9);
     let snr_db = (10.0 * (sig_e / noise_e).log10()).clamp(0.0, 50.0);
     Some(snr_db)
+}
+
+/// Raw per-subband active/notch power measurement from one `960`-sample (`20 ms`) `X-PROBE` block.
+#[derive(Clone, Copy, Debug)]
+struct Vx1RawBlockStats {
+    low_act: f32,
+    low_not: f32,
+    mid_act: f32,
+    mid_not: f32,
+    upper_act: f32,
+    upper_not: f32,
+    ultra_act: f32,
+    ultra_not: f32,
+    all_act_sum: f32,
+    all_not_mean: f32,
+}
+
+fn measure_vx1_comb_raw(samples: &[f32]) -> Option<Vx1RawBlockStats> {
+    if samples.len() < 960 {
+        return None;
+    }
+    let block = &samples[..960];
+    let (total_e, rms) = block_energy_and_rms(block);
+    if rms < 0.030 {
+        return None;
+    }
+
+    let sr = SAMPLE_RATE as f64;
+    let mean_h = |hs: &[usize]| -> (f32, f32) {
+        let mut sum = 0.0f32;
+        for &h in hs {
+            sum += dft_power(block, (h as f64) * 500.0, sr);
+        }
+        (sum, sum / hs.len() as f32)
+    };
+
+    let (low_s, low_act) = mean_h(&VX1_LOW_ACTIVE);
+    let (low_ns, low_not) = mean_h(&VX1_LOW_NOTCH);
+    let (mid_s, mid_act) = mean_h(&VX1_MID_ACTIVE);
+    let (mid_ns, mid_not) = mean_h(&VX1_MID_NOTCH);
+    let (upper_s, upper_act) = mean_h(&VX1_UPPER_ACTIVE);
+    let (upper_ns, upper_not) = mean_h(&VX1_UPPER_NOTCH);
+    let (ultra_s, ultra_act) = mean_h(&VX1_ULTRA_ACTIVE);
+    let (ultra_ns, ultra_not) = mean_h(&VX1_ULTRA_NOTCH);
+
+    // Reject single tones (X-WAKE), dual tones (DTMF/X-ANS), and chirps: a true wideband comb
+    // excites at least 4 of the 6 low-band reference tones simultaneously (even under PSTN filtering!).
+    let low_tones: [f32; 6] = VX1_LOW_ACTIVE.map(|h| dft_power(block, (h as f64) * 500.0, sr));
+    let low_peak = low_tones.iter().copied().fold(0.0f32, f32::max);
+    let active_low_count = low_tones
+        .iter()
+        .filter(|&&p| p >= low_peak * 0.22 && p > low_not * 2.0)
+        .count();
+    if active_low_count < 4 {
+        return None;
+    }
+
+    let all_act_sum = low_s + mid_s + upper_s + ultra_s;
+    let all_act_mean = all_act_sum / VX1_ALL_ACTIVE_COUNT as f32;
+    let all_not_mean = (low_ns + mid_ns + upper_ns + ultra_ns) / 8.0;
+
+    // Require clear comb concentration and active-to-notch contrast (also works if PSTN filtered!).
+    let energy_ratio = all_act_sum / (total_e + 1e-9);
+    let has_contrast = all_act_mean > all_not_mean * 3.0 || low_act > low_not * 3.0;
+    if energy_ratio < 0.22 || !has_contrast {
+        return None;
+    }
+
+    Some(Vx1RawBlockStats {
+        low_act,
+        low_not,
+        mid_act,
+        mid_not,
+        upper_act,
+        upper_not,
+        ultra_act,
+        ultra_not,
+        all_act_sum,
+        all_not_mean,
+    })
+}
+
+fn finalize_vx1_probe(blocks: &[Vx1RawBlockStats]) -> Vx1LineProbeResult {
+    let n = blocks.len().max(1) as f32;
+    let low_act = blocks.iter().map(|b| b.low_act).sum::<f32>() / n;
+    let low_not = blocks.iter().map(|b| b.low_not).sum::<f32>() / n;
+    let mid_act = blocks.iter().map(|b| b.mid_act).sum::<f32>() / n;
+    let mid_not = blocks.iter().map(|b| b.mid_not).sum::<f32>() / n;
+    let upper_act = blocks.iter().map(|b| b.upper_act).sum::<f32>() / n;
+    let upper_not = blocks.iter().map(|b| b.upper_not).sum::<f32>() / n;
+    let ultra_act = blocks.iter().map(|b| b.ultra_act).sum::<f32>() / n;
+    let ultra_not = blocks.iter().map(|b| b.ultra_not).sum::<f32>() / n;
+    let all_act_sum = blocks.iter().map(|b| b.all_act_sum).sum::<f32>() / n;
+    let all_not_mean = blocks.iter().map(|b| b.all_not_mean).sum::<f32>() / n;
+
+    // 960 samples => 480 positive DFT bins; full-band noise = 480 * mean_notch_power.
+    let sub_snr = |act: f32, not: f32| -> f32 {
+        let sig = (VX1_ALL_ACTIVE_COUNT as f32 * (act - not)).max(1e-9);
+        let noise = (480.0 * not).max(1e-9);
+        (10.0 * (sig / noise).log10()).clamp(0.0, 50.0)
+    };
+
+    let snr_low_db = sub_snr(low_act, low_not);
+    let snr_mid_db = sub_snr(mid_act, mid_not);
+    let snr_upper_db = sub_snr(upper_act, upper_not);
+    let snr_ultra_db = sub_snr(ultra_act, ultra_not);
+
+    let overall_sig = (all_act_sum - VX1_ALL_ACTIVE_COUNT as f32 * all_not_mean).max(1e-9);
+    let overall_noise = (480.0 * all_not_mean).max(1e-9);
+    let overall_snr_db = (10.0 * (overall_sig / overall_noise).log10()).clamp(0.0, 50.0);
+
+    // Measure high-band attenuation relative to the reference low band (`0.5..3.5 kHz`) to find `fmax`.
+    let ref_pow = low_act.max(1e-9);
+    let mid_drop_db = 10.0 * (mid_act.max(1e-9) / ref_pow).log10();
+    let upper_drop_db = 10.0 * (upper_act.max(1e-9) / ref_pow).log10();
+    let ultra_drop_db = 10.0 * (ultra_act.max(1e-9) / ref_pow).log10();
+
+    let fmax_hz = if mid_drop_db < -16.0 {
+        3_500.0
+    } else if upper_drop_db < -16.0 {
+        11_000.0
+    } else if ultra_drop_db < -16.0 {
+        16_500.0
+    } else {
+        19_500.0
+    };
+
+    Vx1LineProbeResult {
+        snr_low_db,
+        snr_mid_db,
+        snr_upper_db,
+        snr_ultra_db,
+        overall_snr_db,
+        fmax_hz,
+    }
+}
+
+/// Analyze a slice of `X-PROBE` wideband comb samples (averaging all valid `960`-sample blocks).
+#[allow(dead_code)]
+pub fn analyze_vx1_comb_samples(samples: &[f32]) -> Option<Vx1LineProbeResult> {
+    let mut stats = Vec::new();
+    for chunk in samples.chunks_exact(960) {
+        if let Some(st) = measure_vx1_comb_raw(chunk) {
+            stats.push(st);
+        }
+    }
+    if stats.is_empty() {
+        None
+    } else {
+        Some(finalize_vx1_probe(&stats))
+    }
 }
 
 // ============================================================================
@@ -524,6 +828,41 @@ impl<'a> HandshakeIo<'a> {
             }
         }
         Err("Timed out waiting for V.34 L1/L2 comb probe".to_string())
+    }
+
+    /// Wait for the `V.X1-HS v1.0` 31-tone wideband comb and average up to 8 clean `960`-sample blocks.
+    fn wait_for_vx1_comb(&mut self, timeout: Duration) -> Result<Vx1LineProbeResult, String> {
+        let deadline = Instant::now() + timeout;
+        let mut accum = Vec::with_capacity(4096);
+        let mut chunk = [0.0f32; 256];
+        let mut stats = Vec::new();
+
+        while Instant::now() < deadline {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err("Aborted by hang-up".to_string());
+            }
+            let n = self.read_rx_chunk(&mut chunk);
+            if n == 0 {
+                thread::sleep(Duration::from_millis(3));
+                continue;
+            }
+            accum.extend_from_slice(&chunk[..n]);
+            while accum.len() >= 960 {
+                if let Some(st) = measure_vx1_comb_raw(&accum[..960]) {
+                    stats.push(st);
+                    if stats.len() >= 8 {
+                        return Ok(finalize_vx1_probe(&stats));
+                    }
+                } else if stats.len() >= 3 {
+                    return Ok(finalize_vx1_probe(&stats));
+                }
+                accum.drain(0..960);
+            }
+        }
+        if stats.len() >= 2 {
+            return Ok(finalize_vx1_probe(&stats));
+        }
+        Err("Timed out waiting for V.X1 wideband comb probe".to_string())
     }
 
     /// Receive a valid `FLAG_CTRL` handshake frame using the provided live demodulator.
@@ -817,6 +1156,101 @@ pub fn run_caller_handshake(
 
             Ok(HandshakeOutcome {
                 measured_snr_db: Some(snr_db),
+                measured_fmax_hz: Some(3_400.0),
+                negotiated_vx1_tier: None,
+            })
+        }
+
+        HandshakeMode::Vx1HyperBand => {
+            // Phase 0: Send futuristic X-WAKE triad and wait for X-ANS (2.1 + 6.3 kHz, or 2.1 kHz on PSTN).
+            telemetry.set_handshake_stage("V.X1 X-WAKE -> Wait X-ANS");
+            let wake = gen_vx1_wake();
+            if !io.tx_and_drain(&wake) {
+                return Err("Aborted".to_string());
+            }
+            io.wait_for_blocks(960, 3, wait_answer_timeout, |b| {
+                block_matches_dual_tone(b, 2100.0, 6300.0, 0.14)
+                    || block_matches_single_tone(b, 2100.0, 0.34)
+            })
+            .map_err(|_| "No V.X1 X-ANS answer beacon detected".to_string())?;
+            telemetry.push_log("Caller: Detected V.X1 X-ANS beacon (2.1+6.3 kHz)");
+            if !io.sleep_and_drain(420) {
+                return Err("Aborted".to_string());
+            }
+
+            // Phase 1 & 2: Transmit 300 Hz -> 20 kHz sonar chirp + 31-tone Schroeder comb probe.
+            telemetry.set_handshake_stage("V.X1 X-CHIRP + 31-Tone Probe");
+            let mut probe_tx = gen_vx1_chirp(0.32);
+            append_silence(&mut probe_tx, 0.04, SAMPLE_RATE as f32);
+            probe_tx.extend_from_slice(&gen_vx1_wideband_comb(0.38));
+            if !io.tx_and_drain(&probe_tx) {
+                return Err("Aborted".to_string());
+            }
+
+            // Receive Answerer's reverse-path 31-tone comb probe and analyze 4-subband quality.
+            let ba = io.wait_for_vx1_comb(Duration::from_millis(4500))?;
+            let ba_tier = ba.recommended_tier();
+            telemetry.push_log(format!(
+                "Caller: V.X1 Probe (B->A) SNR={:.1}dB [L:{:.0} M:{:.0} U:{:.0} X:{:.0}] fmax={:.1}kHz -> {}",
+                ba.overall_snr_db,
+                ba.snr_low_db,
+                ba.snr_mid_db,
+                ba.snr_upper_db,
+                ba.snr_ultra_db,
+                ba.fmax_hz / 1000.0,
+                ba_tier.code()
+            ));
+            telemetry.update_node(false, |n| {
+                n.measured_snr_db = Some(ba.overall_snr_db);
+                n.measured_fmax_hz = Some(ba.fmax_hz);
+            });
+            if !io.sleep_and_drain(240) {
+                return Err("Aborted".to_string());
+            }
+
+            // Phase 3: Fast 4800 bps QPSK rate lock (`X-NEG`) so even PSTN-filtered lines negotiate cleanly.
+            telemetry.set_handshake_stage("V.X1 X-NEG Rate Lock");
+            let (mut neg_tx, mut neg_rx) = build_tx_rx_modems(ModemPreset::V32_4800, NodeRole::Caller);
+            let req = format!(
+                "VX1/1.0 P {:.1} {:.0} {}",
+                ba.overall_snr_db,
+                ba.fmax_hz,
+                ba_tier.code()
+            );
+
+            let mut locked_tier: Option<Vx1Tier> = None;
+            for attempt in 0..2 {
+                if !io.send_ctrl_frame(neg_tx.as_mut(), &req) {
+                    return Err("Aborted".to_string());
+                }
+                if let Ok(reply) =
+                    io.recv_ctrl_frame(neg_rx.as_mut(), "B -> A", Duration::from_millis(2200))
+                {
+                    telemetry.push_log(format!("Caller: RX {}", reply));
+                    locked_tier = reply
+                        .split_whitespace()
+                        .last()
+                        .and_then(Vx1Tier::from_code);
+                    if locked_tier.is_some() {
+                        break;
+                    }
+                }
+                if attempt == 0 {
+                    telemetry.push_log("Caller: Retrying V.X1 X-NEG lock frame...");
+                }
+            }
+            let tier = locked_tier.ok_or_else(|| "V.X1 X-NEG rate lock timed out".to_string())?;
+
+            // Phase 4: Wideband RRC equalizer training burst at the negotiated gear tier.
+            telemetry.set_handshake_stage(format!("V.X1 X-TRN ({})", tier.label()));
+            let trn = gen_broadband_trn_for_tier(preset, NodeRole::Caller, Some(tier));
+            let _ = io.tx_and_drain(&trn);
+            let _ = io.sleep_and_drain(140);
+
+            Ok(HandshakeOutcome {
+                measured_snr_db: Some(ba.overall_snr_db),
+                measured_fmax_hz: Some(ba.fmax_hz),
+                negotiated_vx1_tier: Some(tier),
             })
         }
     }
@@ -997,6 +1431,82 @@ pub fn run_answerer_handshake(
 
             Ok(HandshakeOutcome {
                 measured_snr_db: Some(snr_db),
+                measured_fmax_hz: Some(3_400.0),
+                negotiated_vx1_tier: None,
+            })
+        }
+
+        HandshakeMode::Vx1HyperBand => {
+            // Phase 0: Send V.X1 dual-harmonic X-ANS beacon (2100 + 6300 Hz shimmer).
+            telemetry.push_log("Answerer: TX V.X1 X-ANS beacon (2.1 + 6.3 kHz)");
+            let beacon = gen_vx1_answer_beacon(0.62);
+            if !io.tx_and_drain(&beacon) {
+                return Err("Aborted".to_string());
+            }
+
+            // Phase 1 & 2: Receive Caller's X-CHIRP + 31-tone Schroeder comb and measure A->B quality.
+            let ab = io.wait_for_vx1_comb(Duration::from_millis(4500))?;
+            let ab_tier = ab.recommended_tier();
+            telemetry.push_log(format!(
+                "Answerer: V.X1 Probe (A->B) SNR={:.1}dB [L:{:.0} M:{:.0} U:{:.0} X:{:.0}] fmax={:.1}kHz -> {}",
+                ab.overall_snr_db,
+                ab.snr_low_db,
+                ab.snr_mid_db,
+                ab.snr_upper_db,
+                ab.snr_ultra_db,
+                ab.fmax_hz / 1000.0,
+                ab_tier.code()
+            ));
+            telemetry.update_node(is_node_b, |n| {
+                n.measured_snr_db = Some(ab.overall_snr_db);
+                n.measured_fmax_hz = Some(ab.fmax_hz);
+            });
+            if !io.sleep_and_drain(180) {
+                return Err("Aborted".to_string());
+            }
+
+            // Transmit Answerer's reverse-path 31-tone comb probe (B->A).
+            let mut probe_tx = gen_vx1_chirp(0.18);
+            append_silence(&mut probe_tx, 0.03, SAMPLE_RATE as f32);
+            probe_tx.extend_from_slice(&gen_vx1_wideband_comb(0.38));
+            if !io.tx_and_drain(&probe_tx) {
+                return Err("Aborted".to_string());
+            }
+
+            // Phase 3: Receive Caller's X-NEG probe summary over 4800 bps QPSK and lock mutual tier.
+            let (mut neg_tx, mut neg_rx) =
+                build_tx_rx_modems(ModemPreset::V32_4800, NodeRole::Answerer);
+            let req = io
+                .recv_ctrl_frame(neg_rx.as_mut(), "A -> B", Duration::from_secs(4))
+                .map_err(|_| "Timed out waiting for Caller V.X1 X-NEG frame".to_string())?;
+            telemetry.push_log(format!("Answerer: RX {}", req));
+
+            let peer_tier = req
+                .split_whitespace()
+                .last()
+                .and_then(Vx1Tier::from_code)
+                .unwrap_or(ab_tier);
+            let final_tier = ab_tier.min(peer_tier);
+
+            let lock_msg = format!("VX1/1.0 L {}", final_tier.code());
+            if !io.send_ctrl_frame(neg_tx.as_mut(), &lock_msg) {
+                return Err("Aborted".to_string());
+            }
+            telemetry.push_log(format!(
+                "Answerer: V.X1 Rate Locked -> {} ({} bps)",
+                final_tier.label(),
+                final_tier.bitrate_bps()
+            ));
+
+            // Phase 4: Wideband RRC equalizer training burst at the negotiated gear tier.
+            let trn = gen_broadband_trn_for_tier(preset, NodeRole::Answerer, Some(final_tier));
+            let _ = io.tx_and_drain(&trn);
+            let _ = io.sleep_and_drain(140);
+
+            Ok(HandshakeOutcome {
+                measured_snr_db: Some(ab.overall_snr_db),
+                measured_fmax_hz: Some(ab.fmax_hz),
+                negotiated_vx1_tier: Some(final_tier),
             })
         }
     }
@@ -1095,5 +1605,64 @@ mod tests {
         add_awgn(&mut noise, -20.0, 999);
         assert!(!block_matches_single_tone(&noise[..960], 2100.0, 0.30));
         assert!(!block_matches_dtmf(&noise[..960]));
+    }
+
+    #[test]
+    fn vx1_comb_probe_detects_snr_and_band_cutoff() {
+        use crate::dsp::rrc::PstnLineFilter;
+
+        let clean = gen_vx1_wideband_comb(0.36);
+        let clean_res = analyze_vx1_comb_samples(&clean[960..clean.len() - 960])
+            .expect("clean V.X1 comb should be detected");
+        assert!(
+            clean_res.overall_snr_db > 40.0,
+            "clean comb SNR too low: {:.1}",
+            clean_res.overall_snr_db
+        );
+        assert!(clean_res.fmax_hz >= 19_000.0);
+        assert_eq!(clean_res.recommended_tier(), Vx1Tier::T4Turbo80k);
+
+        // 28 dB AWGN -> still locks T4Turbo80k.
+        let mut snr28 = clean.clone();
+        add_awgn(&mut snr28, 28.0, 1028);
+        let res28 = analyze_vx1_comb_samples(&snr28[960..snr28.len() - 960])
+            .expect("28 dB comb should be detected");
+        assert!(
+            (res28.overall_snr_db - 28.0).abs() < 3.0,
+            "expected ~28 dB, got {:.1}",
+            res28.overall_snr_db
+        );
+        assert_eq!(res28.recommended_tier(), Vx1Tier::T4Turbo80k);
+
+        // 19 dB AWGN -> steps down to T2Wide32k (16-QAM).
+        let mut snr19 = clean.clone();
+        add_awgn(&mut snr19, 19.0, 1019);
+        let res19 = analyze_vx1_comb_samples(&snr19[960..snr19.len() - 960])
+            .expect("19 dB comb should be detected");
+        assert!(
+            (res19.overall_snr_db - 19.0).abs() < 3.0,
+            "expected ~19 dB, got {:.1}",
+            res19.overall_snr_db
+        );
+        assert_eq!(res19.recommended_tier(), Vx1Tier::T2Wide32k);
+
+        // 13 dB AWGN -> steps down to T1Robust16k (QPSK).
+        let mut snr13 = clean.clone();
+        add_awgn(&mut snr13, 13.0, 1013);
+        let res13 = analyze_vx1_comb_samples(&snr13[960..snr13.len() - 960])
+            .expect("13 dB comb should be detected");
+        assert_eq!(res13.recommended_tier(), Vx1Tier::T1Robust16k);
+
+        // PSTN 300-3400 Hz voiceband filter -> detects steep cutoff and selects VbPstn4800.
+        let mut pstn = PstnLineFilter::new(SAMPLE_RATE);
+        let filtered: Vec<f32> = clean.iter().map(|&s| pstn.process(s)).collect();
+        let res_pstn = analyze_vx1_comb_samples(&filtered[1920..filtered.len() - 960])
+            .expect("PSTN-filtered comb should still be detected via low band");
+        assert!(
+            res_pstn.fmax_hz <= 4_000.0,
+            "PSTN fmax should be <=4kHz, got {:.0}",
+            res_pstn.fmax_hz
+        );
+        assert_eq!(res_pstn.recommended_tier(), Vx1Tier::VbPstn4800);
     }
 }
