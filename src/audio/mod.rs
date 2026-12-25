@@ -37,6 +37,10 @@ pub struct LiveAudioParams {
     pub echo_blank_ms: Arc<AtomicU32>,
     pub rx_rms_ch0_bits: Arc<AtomicU32>,
     pub rx_rms_ch1_bits: Arc<AtomicU32>,
+    /// Enable simulated realistic multi-tap room echo + bulk delay in Virtual Wire mono mode.
+    pub room_echo_enabled: Arc<AtomicBool>,
+    /// Simulated room bulk echo delay in milliseconds (`0..=80 ms`, default `22 ms`).
+    pub room_echo_delay_ms: Arc<AtomicU32>,
 }
 
 impl LiveAudioParams {
@@ -56,6 +60,8 @@ impl LiveAudioParams {
             echo_blank_ms: Arc::new(AtomicU32::new(260)),
             rx_rms_ch0_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             rx_rms_ch1_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
+            room_echo_enabled: Arc::new(AtomicBool::new(false)),
+            room_echo_delay_ms: Arc::new(AtomicU32::new(22)),
         }
     }
 
@@ -134,6 +140,25 @@ impl LiveAudioParams {
         } else {
             self.rx_rms_ch1_bits.store(bits, Ordering::Relaxed);
         }
+    }
+
+    pub fn get_room_echo_enabled(&self) -> bool {
+        self.room_echo_enabled.load(Ordering::Relaxed)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_room_echo_enabled(&self, v: bool) {
+        self.room_echo_enabled.store(v, Ordering::Relaxed);
+    }
+
+    pub fn get_room_echo_delay_ms(&self) -> u32 {
+        self.room_echo_delay_ms.load(Ordering::Relaxed).clamp(0, 80)
+    }
+
+    #[allow(dead_code)]
+    pub fn set_room_echo_delay_ms(&self, ms: u32) {
+        self.room_echo_delay_ms
+            .store(ms.clamp(0, 80), Ordering::Relaxed);
     }
 }
 

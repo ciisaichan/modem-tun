@@ -19,6 +19,7 @@ use crate::audio::{
     allocate_ring_pairs, AudioEndpoints, LiveAudioParams, SoftAgc, AUDIO_RING_CAPACITY,
 };
 use crate::config::DuplexMode;
+use crate::dsp::aec::RoomEchoChannel;
 use crate::dsp::rrc::PstnLineFilter;
 use crate::dsp::SAMPLE_RATE;
 
@@ -69,6 +70,8 @@ pub fn start_virtual_wire(
             let mut pstn_ch1 = PstnLineFilter::new(SAMPLE_RATE);
             let mut agc0 = SoftAgc::default();
             let mut agc1 = SoftAgc::default();
+            let mut active_room_delay_ms = params.get_room_echo_delay_ms();
+            let mut room_echo = RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.85, false);
             // Process in 5 ms blocks (240 frames at 48 kHz) for smooth low-latency pacing.
             const BLOCK: usize = 240;
             let block_dur = Duration::from_micros(5_000);
@@ -98,6 +101,12 @@ pub fn start_virtual_wire(
                 let mon_vol = params.get_monitor_volume();
                 let rx_gain = params.get_rx_gain();
                 let rx_agc = params.get_rx_agc();
+                let room_echo_on = params.get_room_echo_enabled();
+                let desired_delay_ms = params.get_room_echo_delay_ms();
+                if desired_delay_ms != active_room_delay_ms {
+                    active_room_delay_ms = desired_delay_ms;
+                    room_echo = RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.85, false);
+                }
                 let mut last_rms0 = 0.0f32;
                 let mut last_rms1 = 0.0f32;
 
@@ -116,7 +125,13 @@ pub fn start_virtual_wire(
                     };
 
                     let (mut out0, mut out1) = if is_mono {
-                        let mono = ((s0 + s1) * 0.5 + n0).clamp(-1.0, 1.0);
+                        let mixed = (s0 + s1) * 0.5;
+                        let acoustic = if room_echo_on {
+                            room_echo.process(mixed)
+                        } else {
+                            mixed
+                        };
+                        let mono = (acoustic + n0).clamp(-1.0, 1.0);
                         (mono, mono)
                     } else {
                         ((s0 + n0).clamp(-1.0, 1.0), (s1 + n1).clamp(-1.0, 1.0))

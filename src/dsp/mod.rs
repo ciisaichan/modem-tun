@@ -2,6 +2,7 @@
 //! narrowband FSK (Bell 103 / V.21 / Bell 202), passband QAM/DPSK (V.22 / V.22bis / V.29 / V.32),
 //! retro dial-up handshake synthesis, and FFT spectrum analysis.
 
+pub mod aec;
 pub mod framing;
 pub mod fsk;
 pub mod handshake;
