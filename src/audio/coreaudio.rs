@@ -172,8 +172,7 @@ pub fn start_coreaudio(
         buffer_size: cpal::BufferSize::Default,
     };
 
-    let (endpoints, mut tx0_c, mut tx1_c, mut mon_extra_c, mut rx0_p, mut rx1_p) =
-        allocate_ring_pairs();
+    let (endpoints, mut tx0_c, mut tx1_c, mut rx0_p, mut rx1_p) = allocate_ring_pairs();
 
     // Optional separate ring buffer feeding the audible monitor speaker stream (stereo interleaved).
     let (mut mon_mix_p, mut mon_mix_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY * 2).split();
@@ -192,15 +191,12 @@ pub fn start_coreaudio(
                 for frame in data.chunks_exact_mut(chs) {
                     let s0 = tx0_c.try_pop().unwrap_or(0.0);
                     let s1 = tx1_c.try_pop().unwrap_or(0.0);
-                    let extra = mon_extra_c.try_pop().unwrap_or(0.0);
 
-                    // Route dial-up handshake / auxiliary audio into the virtual audio device
-                    // so recordings of BlackHole 2ch capture the full dial-up sequence too.
-                    let line0 = (s0 + extra).clamp(-1.0, 1.0);
-                    let line1 = (s1 + extra).clamp(-1.0, 1.0);
+                    let line0 = s0.clamp(-1.0, 1.0);
+                    let line1 = s1.clamp(-1.0, 1.0);
 
                     if is_fdd || chs == 1 {
-                        let mono = ((s0 + s1) * 0.5 + extra).clamp(-1.0, 1.0);
+                        let mono = ((s0 + s1) * 0.5).clamp(-1.0, 1.0);
                         for sample in frame.iter_mut() {
                             *sample = mono;
                         }
@@ -213,7 +209,7 @@ pub fn start_coreaudio(
                     }
 
                     if mon_on {
-                        // Subtle stereo panning so Node A chirps slightly left and Node B slightly right.
+                        // Subtle stereo panning so Caller (Ch 0) leans left and Answerer (Ch 1) leans right.
                         let ml = ((line0 * 0.72 + line1 * 0.28) * mon_vol).clamp(-0.95, 0.95);
                         let mr = ((line0 * 0.28 + line1 * 0.72) * mon_vol).clamp(-0.95, 0.95);
                         let _ = mon_mix_p.try_push(ml);

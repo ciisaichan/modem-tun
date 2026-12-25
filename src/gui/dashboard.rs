@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use imgui::{sys, TableColumnFlags, TableFlags, Ui};
 
-use crate::config::{DuplexMode, ModemPreset};
-use crate::dsp::fsk::FskProfile;
+use crate::config::{DuplexMode, HandshakeStyle, ModemPreset};
+use crate::dsp::modem::ModemVisualSpec;
 use crate::dsp::SAMPLE_RATE;
 use crate::engine::ModemEngine;
 use crate::telemetry::{ConstellationPoint, LinkState, NodeTelemetry, TelemetrySnapshot};
@@ -54,10 +54,20 @@ pub enum LayoutPreset {
     SignalAnalyzerFocus,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TriggerSlope {
+    Rising,
+    Falling,
+}
+
 /// Persistent interactive UI state across frames, including window open flags and dock triggers.
 pub struct DashboardState {
     pub constellation_source: ConstellationSource,
     pub constellation_color_by_symbol: bool,
+    pub fft_voiceband_zoom: bool,
+    pub osc_auto_trigger: bool,
+    pub osc_trigger_slope: TriggerSlope,
+    pub osc_trigger_level: f32,
     pub auto_scroll_logs: bool,
     pub auto_scroll_packets: bool,
     pub last_error_banner: Option<String>,
@@ -82,6 +92,10 @@ impl Default for DashboardState {
         Self {
             constellation_source: ConstellationSource::Both,
             constellation_color_by_symbol: false,
+            fft_voiceband_zoom: true,
+            osc_auto_trigger: true,
+            osc_trigger_slope: TriggerSlope::Rising,
+            osc_trigger_level: 0.0,
             auto_scroll_logs: true,
             auto_scroll_packets: true,
             last_error_banner: None,
@@ -154,8 +168,8 @@ pub fn apply_el_amber_theme(style: &mut imgui::Style) {
     style[ScrollbarGrabActive] = EL_BRIGHT;
 
     style[CheckMark] = EL_HOT;
-    style[SliderGrab] = EL_BRIGHT;
-    style[SliderGrabActive] = EL_HOT;
+    style[SliderGrab] = [0.42, 0.27, 0.04, 1.0];
+    style[SliderGrabActive] = [0.58, 0.38, 0.06, 1.0];
 
     style[Button] = [0.15, 0.098, 0.018, 1.0];
     style[ButtonHovered] = [0.27, 0.18, 0.030, 1.0];
@@ -250,7 +264,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
     if state.show_osc {
         let mut open = state.show_osc;
         ui.window(WIN_OSC).opened(&mut open).build(|| {
-            render_oscilloscope_content(ui, &snap);
+            render_oscilloscope_content(ui, &snap, state);
         });
         state.show_osc = open;
     }
@@ -258,7 +272,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
     if state.show_fft {
         let mut open = state.show_fft;
         ui.window(WIN_FFT).opened(&mut open).build(|| {
-            render_fft_content(ui, engine, &snap);
+            render_fft_content(ui, engine, &snap, state);
         });
         state.show_fft = open;
     }
@@ -308,7 +322,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
     if state.show_help {
         let mut open = state.show_help;
         ui.window(WIN_HELP)
-            .size([620.0, 460.0], imgui::Condition::FirstUseEver)
+            .size([620.0, 496.0], imgui::Condition::FirstUseEver)
             .opened(&mut open)
             .build(|| {
                 render_help_content(ui, engine, state);
@@ -538,8 +552,10 @@ fn render_main_menu_bar(
                 state.last_error_banner = None;
             }
             ui.separator();
-            if ui.menu_item("Replay Handshake SFX") {
-                engine.replay_handshake();
+            if ui.menu_item("Redial (Live Handshake)") {
+                if let Err(e) = engine.redial() {
+                    state.last_error_banner = Some(e);
+                }
             }
             if ui.menu_item("Send Single Test Frame") {
                 engine.send_test_frame(false);
@@ -601,10 +617,20 @@ fn render_main_menu_bar(
 
         let state_col = match snap.link_state {
             LinkState::Idle => EL_MUTED,
-            LinkState::Handshaking => EL_ORANGE,
+            LinkState::WaitingForCall | LinkState::Handshaking => EL_ORANGE,
             LinkState::Online => EL_HOT,
+            LinkState::NoCarrier => EL_CRIT,
         };
-        ui.text_colored(state_col, format!("[{}]", snap.link_state.label()));
+        let pill = if !snap.handshake_stage.is_empty()
+            && matches!(
+                snap.link_state,
+                LinkState::Handshaking | LinkState::WaitingForCall
+            ) {
+            format!("[{}: {}]", snap.link_state.label(), snap.handshake_stage)
+        } else {
+            format!("[{}]", snap.link_state.label())
+        };
+        ui.text_colored(state_col, pill);
         ui.same_line();
         ui.text_colored(
             EL_MUTED,
@@ -660,8 +686,10 @@ fn render_controls_content(
         engine.send_constellation_burst();
     }
     ui.same_line();
-    if ui.button_with_size("Dial SFX", [avail_w - third_w * 2.0 - 12.0, 0.0]) {
-        engine.replay_handshake();
+    if ui.button_with_size("Redial", [avail_w - third_w * 2.0 - 12.0, 0.0]) {
+        if let Err(e) = engine.redial() {
+            state.last_error_banner = Some(e);
+        }
     }
 
     ui.separator();
@@ -786,6 +814,12 @@ fn render_controls_content(
             engine.config.snr_db = snr;
             engine.audio_params.set_snr_db(snr);
         }
+
+        let mut pstn = engine.audio_params.get_pstn_filter();
+        if ui.checkbox("PSTN 300-3400 Hz Filter", &mut pstn) {
+            engine.config.pstn_filter = pstn;
+            engine.audio_params.set_pstn_filter(pstn);
+        }
     }
 
     ui.separator();
@@ -808,7 +842,20 @@ fn render_controls_content(
         engine.audio_params.set_monitor_volume(mon_vol / 100.0);
     }
 
-    ui.checkbox("Handshake SFX", &mut engine.config.handshake_enabled);
+    // Handshake Protocol Style selector.
+    ui.text_colored(EL_MUTED, "Handshake");
+    ui.set_next_item_width(-1.0);
+    if let Some(_cb) = ui.begin_combo("##hs_style", engine.config.handshake_style.label()) {
+        for style in HandshakeStyle::ALL {
+            let selected = style == engine.config.handshake_style;
+            if ui.selectable_config(style.label()).selected(selected).build() && !selected {
+                engine.config.handshake_style = style;
+                engine
+                    .telemetry
+                    .push_log(format!("Handshake style: {}", style.label()));
+            }
+        }
+    }
 
     let mut filt = engine
         .filter_multicast
@@ -837,7 +884,7 @@ fn render_controls_content(
 fn render_led_strip_content(ui: &Ui, snap: &TelemetrySnapshot) {
     let now = Instant::now();
     let online = snap.link_state == LinkState::Online;
-    let off_hook = snap.link_state != LinkState::Idle;
+    let off_hook = !matches!(snap.link_state, LinkState::Idle | LinkState::NoCarrier);
 
     let draw = ui.get_window_draw_list();
     let origin = ui.cursor_screen_pos();
@@ -939,31 +986,97 @@ fn draw_led_group(
     x
 }
 
-fn render_oscilloscope_content(ui: &Ui, snap: &TelemetrySnapshot) {
+fn render_oscilloscope_content(ui: &Ui, snap: &TelemetrySnapshot, state: &mut DashboardState) {
+    let trig_lbl = if state.osc_auto_trigger {
+        "Trig: Auto##osct"
+    } else {
+        "Trig: Off##osct"
+    };
+    if ui.small_button(trig_lbl) {
+        state.osc_auto_trigger = !state.osc_auto_trigger;
+    }
+
+    if state.osc_auto_trigger {
+        ui.same_line();
+        let edge_lbl = match state.osc_trigger_slope {
+            TriggerSlope::Rising => "Rise##osce",
+            TriggerSlope::Falling => "Fall##osce",
+        };
+        if ui.small_button(edge_lbl) {
+            state.osc_trigger_slope = match state.osc_trigger_slope {
+                TriggerSlope::Rising => TriggerSlope::Falling,
+                TriggerSlope::Falling => TriggerSlope::Rising,
+            };
+        }
+        ui.same_line();
+        ui.set_next_item_width(84.0);
+        ui.slider_config("##osc_lvl", -0.75, 0.75)
+            .display_format("Lvl:%+.2f")
+            .build(&mut state.osc_trigger_level);
+    }
+
     let avail = ui.content_region_avail();
     let h_each = ((avail[1] - 6.0) * 0.5).max(52.0);
-    draw_waveform_plot(ui, &snap.wave_ch0, avail[0].max(80.0), h_each, EL_BRIGHT, "CH0: A -> B");
+    draw_waveform_plot(
+        ui,
+        &snap.wave_ch0,
+        avail[0].max(80.0),
+        h_each,
+        EL_BRIGHT,
+        "CH0: A -> B",
+        state.osc_auto_trigger,
+        state.osc_trigger_slope,
+        state.osc_trigger_level,
+    );
     ui.dummy([0.0, 4.0]);
-    draw_waveform_plot(ui, &snap.wave_ch1, avail[0].max(80.0), h_each, EL_ORANGE, "CH1: B -> A");
+    draw_waveform_plot(
+        ui,
+        &snap.wave_ch1,
+        avail[0].max(80.0),
+        h_each,
+        EL_ORANGE,
+        "CH1: B -> A",
+        state.osc_auto_trigger,
+        state.osc_trigger_slope,
+        state.osc_trigger_level,
+    );
 }
 
-fn render_fft_content(ui: &Ui, engine: &ModemEngine, snap: &TelemetrySnapshot) {
-    ui.text_colored(
-        EL_MUTED,
-        format!("0-24 kHz | {} bps", engine.config.preset.bitrate_bps()),
-    );
+fn render_fft_content(
+    ui: &Ui,
+    engine: &ModemEngine,
+    snap: &TelemetrySnapshot,
+    state: &mut DashboardState,
+) {
+    let max_hz = if state.fft_voiceband_zoom {
+        4_800.0
+    } else {
+        SAMPLE_RATE as f32 * 0.5
+    };
+    let zoom_lbl = if state.fft_voiceband_zoom {
+        "Band: 0-4.8k##fftz"
+    } else {
+        "Band: 0-24k##fftz"
+    };
+    if ui.small_button(zoom_lbl) {
+        state.fft_voiceband_zoom = !state.fft_voiceband_zoom;
+    }
+    ui.same_line();
+    ui.text_colored(EL_MUTED, format!("{} bps", engine.config.preset.bitrate_bps()));
+
     let avail = ui.content_region_avail();
-    let prof_ch0 = engine.active_tx_profile(false);
-    let prof_ch1 = engine.active_tx_profile(true);
+    let spec_low = engine.visual_spec(false);
+    let spec_high = engine.visual_spec(true);
     draw_fft_plot(
         ui,
         &snap.fft_ch0,
         &snap.fft_ch1,
         avail[0].max(80.0),
         avail[1].max(90.0),
-        &prof_ch0,
-        &prof_ch1,
-        engine.config.duplex == DuplexMode::FddMono,
+        max_hz,
+        &spec_low,
+        &spec_high,
+        engine.config.preset.supports_fdd_mono(),
     );
 }
 
@@ -1025,13 +1138,13 @@ fn render_constellation_content(
         }
     };
 
-    let profile = engine.active_rx_profile(false);
+    let spec = engine.visual_spec(false);
     let avail = ui.content_region_avail();
     let plot_h = (avail[1] - 20.0).max(90.0);
     draw_constellation_plot(
         ui,
         &pts,
-        &profile,
+        &spec,
         avail[0].max(90.0),
         plot_h,
         state.constellation_color_by_symbol,
@@ -1050,15 +1163,67 @@ fn render_constellation_content(
     };
     ui.text_colored(
         qual_col,
-        format!(
-            "RMS EVM: {:4.1}%  [{}]  ({} syms)",
-            evm_pct,
-            qual_txt,
-            pts.len()
-        ),
+        format!("EVM: {:4.1}% [{}] ({} syms)", evm_pct, qual_txt, pts.len()),
     );
 }
 
+/// Find the most recent clean trigger crossing (with Schmitt hysteresis and sub-sample
+/// fractional offset) inside `samples` so waveforms lock stably without horizontal drift.
+fn find_trigger_start(
+    samples: &[f32],
+    view_len: usize,
+    pre_trigger: usize,
+    slope: TriggerSlope,
+    level: f32,
+) -> Option<f32> {
+    if samples.len() <= view_len + 4 {
+        return None;
+    }
+    let post = view_len - pre_trigger;
+    let max_trig = samples.len() - post - 1;
+    let min_trig = max_trig.saturating_sub(640).max(pre_trigger + 8);
+    if min_trig >= max_trig {
+        return None;
+    }
+
+    // Small Schmitt hysteresis prevents noise ripples near the trigger threshold from jittering.
+    let hyst = 0.035f32;
+
+    for i in (min_trig..=max_trig).rev() {
+        let s_prev = samples[i - 1];
+        let s_cur = samples[i];
+        let crossed = match slope {
+            TriggerSlope::Rising => s_prev < level && s_cur >= level,
+            TriggerSlope::Falling => s_prev > level && s_cur <= level,
+        };
+        if !crossed {
+            continue;
+        }
+        // Verify signal was genuinely past hysteresis within the preceding 24 samples.
+        let lookback_start = i.saturating_sub(24);
+        let armed = match slope {
+            TriggerSlope::Rising => samples[lookback_start..i]
+                .iter()
+                .any(|&v| v <= level - hyst),
+            TriggerSlope::Falling => samples[lookback_start..i]
+                .iter()
+                .any(|&v| v >= level + hyst),
+        };
+        if !armed {
+            continue;
+        }
+        let denom = (s_cur - s_prev).abs().max(1e-6);
+        let frac = ((level - s_prev).abs() / denom).clamp(0.0, 1.0);
+        let trig_pos = (i - 1) as f32 + frac;
+        let start = trig_pos - pre_trigger as f32;
+        if start >= 0.0 && (start as usize) + view_len + 1 < samples.len() {
+            return Some(start);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_waveform_plot(
     ui: &Ui,
     samples: &[f32],
@@ -1066,6 +1231,9 @@ fn draw_waveform_plot(
     height: f32,
     color: [f32; 4],
     tag: &str,
+    auto_trigger: bool,
+    trigger_slope: TriggerSlope,
+    trigger_level: f32,
 ) {
     let raw_origin = ui.cursor_screen_pos();
     let origin = [raw_origin[0].floor(), raw_origin[1].floor()];
@@ -1099,27 +1267,87 @@ fn draw_waveform_plot(
     }
 
     let view_len = 512.min(samples.len());
+    let pre_trigger = view_len / 8; // Trigger alignment at 12.5% from left edge.
+    let scale_y = h * 0.44;
+
+    let trig_start = if auto_trigger {
+        find_trigger_start(samples, view_len, pre_trigger, trigger_slope, trigger_level)
+    } else {
+        None
+    };
+
+    // Draw subtle pixel trigger reference lines (vertical pre-trigger mark + horizontal level tick).
+    if auto_trigger {
+        let tx = (origin[0] + w * (pre_trigger as f32 / (view_len - 1).max(1) as f32)).floor();
+        let ty = (mid_y - trigger_level.clamp(-1.0, 1.0) * scale_y).floor();
+        let tcol = if trig_start.is_some() {
+            [1.0, 0.90, 0.45, 0.45]
+        } else {
+            [0.45, 0.30, 0.05, 0.35]
+        };
+        draw.add_line([tx, origin[1]], [tx, end[1]], tcol)
+            .thickness(1.0)
+            .build();
+        draw.add_line([origin[0], ty], [origin[0] + 8.0, ty], EL_HOT)
+            .thickness(1.0)
+            .build();
+    }
+
     if view_len >= 2 {
-        let slice = &samples[samples.len() - view_len..];
         let step_x = w / (view_len - 1) as f32;
-        let scale_y = h * 0.44;
+        let sample_at = |offset: usize| -> f32 {
+            if let Some(start_f) = trig_start {
+                let pos = start_f + offset as f32;
+                let i0 = pos.floor() as usize;
+                let frac = pos - i0 as f32;
+                let a = samples[i0];
+                let b = samples[(i0 + 1).min(samples.len() - 1)];
+                a + (b - a) * frac
+            } else {
+                samples[samples.len() - view_len + offset]
+            }
+        };
 
         let mut prev = [
             origin[0],
-            (mid_y - slice[0].clamp(-1.0, 1.0) * scale_y).floor(),
+            (mid_y - sample_at(0).clamp(-1.0, 1.0) * scale_y).floor(),
         ];
-        for (i, &s) in slice.iter().enumerate().skip(1) {
+        for i in 1..view_len {
             let cur = [
                 (origin[0] + i as f32 * step_x).floor(),
-                (mid_y - s.clamp(-1.0, 1.0) * scale_y).floor(),
+                (mid_y - sample_at(i).clamp(-1.0, 1.0) * scale_y).floor(),
             ];
-            // Single razor-sharp 1px pixel-snapped EL beam (no soft glow or AA blur).
             draw.add_line(prev, cur, color).thickness(1.0).build();
             prev = cur;
         }
     }
 
-    draw.add_text([origin[0] + 5.0, origin[1] + 3.0], EL_MUTED, tag);
+    let tag_w = ui.calc_text_size(tag)[0];
+    draw.add_rect(
+        [origin[0] + 3.0, origin[1] + 2.0],
+        [(origin[0] + 7.0 + tag_w).min(end[0] - 2.0), origin[1] + 15.0],
+        EL_BG_GLASS,
+    )
+    .filled(true)
+    .build();
+    draw.add_text([origin[0] + 5.0, origin[1] + 2.0], EL_MUTED, tag);
+    if auto_trigger {
+        let (badge, bcol) = if trig_start.is_some() {
+            ("TRIG", EL_HOT)
+        } else {
+            ("AUTO", EL_MUTED)
+        };
+        let badge_w = ui.calc_text_size(badge)[0];
+        let bx = (end[0] - badge_w - 5.0).floor();
+        draw.add_rect(
+            [bx - 2.0, origin[1] + 2.0],
+            [end[0] - 2.0, origin[1] + 15.0],
+            EL_BG_GLASS,
+        )
+        .filled(true)
+        .build();
+        draw.add_text([bx, origin[1] + 2.0], bcol, badge);
+    }
     ui.dummy([width, height]);
 }
 
@@ -1130,8 +1358,9 @@ fn draw_fft_plot(
     fft_ch1: &[f32],
     width: f32,
     height: f32,
-    prof_ch0: &FskProfile,
-    prof_ch1: &FskProfile,
+    max_freq_hz: f32,
+    spec_low: &ModemVisualSpec,
+    spec_high: &ModemVisualSpec,
     show_high_band_markers: bool,
 ) {
     let raw_origin = ui.cursor_screen_pos();
@@ -1145,6 +1374,18 @@ fn draw_fft_plot(
     draw.add_rect(origin, end, EL_GRID).build();
 
     let nyquist = SAMPLE_RATE as f32 * 0.5;
+    let visible_bins = (((max_freq_hz / nyquist) * fft_ch0.len() as f32).round() as usize)
+        .clamp(8, fft_ch0.len());
+
+    // Subtle PSTN 300-3400 Hz voiceband boundary ticks when zoomed in.
+    if max_freq_hz <= 6000.0 {
+        for &edge in &[300.0f32, 3400.0f32] {
+            let x = (origin[0] + (edge / max_freq_hz) * w).floor();
+            draw.add_line([x, origin[1]], [x, end[1]], [0.42, 0.28, 0.05, 0.45])
+                .thickness(1.0)
+                .build();
+        }
+    }
 
     for db in [-20.0f32, -40.0, -60.0, -80.0] {
         let norm = (db + 90.0) / 90.0;
@@ -1155,35 +1396,125 @@ fn draw_fft_plot(
         draw.add_text([origin[0] + 4.0, y - 12.0], EL_MUTED, format!("{:.0}dB", db));
     }
 
-    // Active FSK tone markers (crisp 1px vertical pixel rules).
-    for &freq in &prof_ch0.tones_hz {
-        let x = (origin[0] + (freq / nyquist).clamp(0.0, 1.0) * w).floor();
-        draw.add_line([x, origin[1]], [x, end[1]], [1.0, 0.78, 0.15, 0.35])
-            .thickness(1.0)
-            .build();
-        draw.add_text(
-            [x + 2.0, origin[1] + 3.0],
-            EL_HOT,
-            format!("{:.1}k", freq / 1000.0),
-        );
-    }
-    if show_high_band_markers {
-        for &freq in &prof_ch1.tones_hz {
-            let x = (origin[0] + (freq / nyquist).clamp(0.0, 1.0) * w).floor();
-            draw.add_line([x, origin[1]], [x, end[1]], [0.96, 0.47, 0.07, 0.40])
-                .thickness(1.0)
-                .build();
-            draw.add_text(
-                [x + 2.0, origin[1] + 16.0],
-                EL_ORANGE,
-                format!("{:.1}k", freq / 1000.0),
-            );
-        }
+    // Active carrier / tone markers with collision-free label placement across all presets & zoom levels.
+    struct FreqMarker {
+        freq: f32,
+        x: f32,
+        line_col: [f32; 4],
+        text_col: [f32; 4],
+        preferred_row: usize,
+        prefer_left: bool,
     }
 
-    // Pixel-column EL bar spectrum for Ch0 + crisp 1px stepped outline for Ch1.
-    draw_spectrum_bars(&draw, fft_ch0, origin, w, h, EL_BRIGHT);
-    draw_spectrum_step(&draw, fft_ch1, origin, w, h, EL_ORANGE);
+    let mut markers: Vec<FreqMarker> = Vec::new();
+    let mut push_band_markers =
+        |freqs: &[f32], line_col: [f32; 4], text_col: [f32; 4], preferred_row: usize| {
+            let mut sorted: Vec<f32> = freqs
+                .iter()
+                .copied()
+                .filter(|&f| f <= max_freq_hz)
+                .collect();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            for (idx, &freq) in sorted.iter().enumerate() {
+                let x = (origin[0] + (freq / max_freq_hz).clamp(0.0, 1.0) * w).floor();
+                // For a closely spaced tone pair (like V.21 980/1180 or Bell 103 1070/1270),
+                // place the lower tone label to the left of its line and the higher tone to the right.
+                let close_right = sorted
+                    .get(idx + 1)
+                    .map(|&nf| {
+                        let nx = (origin[0] + (nf / max_freq_hz).clamp(0.0, 1.0) * w).floor();
+                        (nx - x) < 38.0
+                    })
+                    .unwrap_or(false);
+                markers.push(FreqMarker {
+                    freq,
+                    x,
+                    line_col,
+                    text_col,
+                    preferred_row,
+                    prefer_left: close_right && idx == 0,
+                });
+            }
+        };
+
+    push_band_markers(
+        &spec_low.marker_freqs_hz,
+        [1.0, 0.78, 0.15, 0.42],
+        EL_HOT,
+        0,
+    );
+    if show_high_band_markers {
+        push_band_markers(
+            &spec_high.marker_freqs_hz,
+            [0.96, 0.47, 0.07, 0.48],
+            EL_ORANGE,
+            1,
+        );
+    }
+
+    // First draw all vertical marker guide lines.
+    for m in &markers {
+        draw.add_line([m.x, origin[1]], [m.x, end[1]], m.line_col)
+            .thickness(1.0)
+            .build();
+    }
+
+    draw_spectrum_bars(&draw, &fft_ch0[..visible_bins], origin, w, h, EL_BRIGHT);
+    draw_spectrum_step(&draw, &fft_ch1[..visible_bins], origin, w, h, EL_ORANGE);
+
+    // Draw frequency marker labels on top of spectrum bars with 2D collision avoidance.
+    const MAX_LABEL_ROWS: usize = 6;
+    let mut occupied: [Vec<(f32, f32)>; MAX_LABEL_ROWS] = Default::default();
+    let min_label_x = origin[0] + 40.0; // Stay clear of the left -20dB/-40dB scale text.
+    let max_label_x = end[0] - 2.0;
+
+    for m in &markers {
+        let text = format!("{:.0}", m.freq);
+        let tw = ui.calc_text_size(&text)[0];
+        let right_x = (m.x + 3.0).clamp(min_label_x, (max_label_x - tw).max(min_label_x));
+        let left_x = (m.x - tw - 3.0).clamp(min_label_x, (max_label_x - tw).max(min_label_x));
+        let candidates = if m.prefer_left {
+            [left_x, right_x]
+        } else {
+            [right_x, left_x]
+        };
+
+        let mut chosen: Option<(usize, f32)> = None;
+        'search: for row_offset in 0..MAX_LABEL_ROWS {
+            let row = (m.preferred_row + row_offset) % MAX_LABEL_ROWS;
+            for &cx in &candidates {
+                let x0 = cx - 2.0;
+                let x1 = cx + tw + 2.0;
+                let collides = occupied[row].iter().any(|&(ox0, ox1)| x0 < ox1 && x1 > ox0);
+                if !collides {
+                    chosen = Some((row, cx));
+                    break 'search;
+                }
+            }
+        }
+        let (row, lx) = chosen.unwrap_or((m.preferred_row, candidates[0]));
+        occupied[row].push((lx - 2.0, lx + tw + 2.0));
+
+        let lx = lx.floor();
+        let ly = (origin[1] + 3.0 + row as f32 * 13.0).floor();
+        if ly + 12.0 < end[1] {
+            // Subtle dark backdrop keeps digits sharp over high-amplitude spectrum peaks.
+            draw.add_rect([lx - 1.0, ly], [lx + tw + 1.0, ly + 12.0], EL_BG_GLASS)
+                .filled(true)
+                .build();
+            // Short horizontal leader tick if the label had to shift away from its line (e.g. 0-24k zoom).
+            if lx > m.x + 5.0 {
+                draw.add_line([m.x, ly + 6.0], [lx - 1.0, ly + 6.0], m.line_col)
+                    .thickness(1.0)
+                    .build();
+            } else if lx + tw < m.x - 5.0 {
+                draw.add_line([lx + tw + 1.0, ly + 6.0], [m.x, ly + 6.0], m.line_col)
+                    .thickness(1.0)
+                    .build();
+            }
+            draw.add_text([lx, ly], m.text_col, &text);
+        }
+    }
 
     ui.dummy([width, height]);
 }
@@ -1259,11 +1590,11 @@ fn draw_spectrum_step(
     }
 }
 
-/// Draw the 2D signal-space audio demodulation Constellation Diagram in crisp pixel-matrix EL style.
+/// Draw the 2D Constellation Diagram (real baseband I/Q for QAM/DPSK, or bipolar for FSK).
 fn draw_constellation_plot(
     ui: &Ui,
     points: &[ConstellationPoint],
-    profile: &FskProfile,
+    spec: &ModemVisualSpec,
     width: f32,
     height: f32,
     color_by_symbol: bool,
@@ -1280,7 +1611,7 @@ fn draw_constellation_plot(
 
     let cx = (origin[0] + w * 0.5).floor();
     let cy = (origin[1] + h * 0.5).floor();
-    let radius = (w.min(h) * 0.43).floor().max(20.0);
+    let radius = (w.min(h) * 0.44).floor().max(20.0);
     let half_r = (radius * 0.5).floor();
 
     // Pixel-crisp circular reference rings (aliased 1px lines matching ImGui bitmap style).
@@ -1295,28 +1626,33 @@ fn draw_constellation_plot(
         .thickness(1.0)
         .build();
 
-    let (x_lbl, y_lbl) = if profile.bits_per_symbol == 1 {
-        ("Tone Diff", "Orth Noise")
-    } else {
-        ("Bit 1 Axis", "Bit 0 Axis")
-    };
-    draw.add_text([end[0] - 68.0, cy + 3.0], EL_MUTED, x_lbl);
-    draw.add_text([cx + 4.0, origin[1] + 3.0], EL_MUTED, y_lbl);
+    let x_lbl_w = ui.calc_text_size(spec.axis_x_label)[0];
+    draw.add_text(
+        [(end[0] - x_lbl_w - 5.0).floor(), (end[1] - 15.0).floor()],
+        EL_MUTED,
+        spec.axis_x_label,
+    );
+    draw.add_text([cx + 4.0, origin[1] + 3.0], EL_MUTED, spec.axis_y_label);
 
-    // Pixel-snapped square target reticles & Gray-code bit labels.
-    for (tx, ty, bits_label) in profile.ideal_constellation_targets() {
+    // Ideal constellation target reticles (compact for 16-point QAM/Star grids, larger for 2/4-point).
+    let dense = spec.constellation_targets.len() >= 16;
+    let arm = if dense { 4.0 } else { 7.0 };
+    let box_r = if dense { 2.0 } else { 4.0 };
+    for &(tx, ty, bits_label) in &spec.constellation_targets {
         let px = (cx + tx * radius).floor();
         let py = (cy - ty * radius).floor();
-        let target_col = [1.0, 0.90, 0.45, 0.90];
-        draw.add_line([px - 7.0, py], [px + 7.0, py], target_col)
+        let target_col = [1.0, 0.90, 0.45, if dense { 0.72 } else { 0.90 }];
+        draw.add_line([px - arm, py], [px + arm, py], target_col)
             .thickness(1.0)
             .build();
-        draw.add_line([px, py - 7.0], [px, py + 7.0], target_col)
+        draw.add_line([px, py - arm], [px, py + arm], target_col)
             .thickness(1.0)
             .build();
-        draw.add_rect([px - 4.0, py - 4.0], [px + 5.0, py + 5.0], target_col)
+        draw.add_rect([px - box_r, py - box_r], [px + box_r + 1.0, py + box_r + 1.0], target_col)
             .build();
-        draw.add_text([px + 7.0, py - 12.0], EL_HOT, bits_label);
+        if !bits_label.is_empty() {
+            draw.add_text([px + 5.0, py - 12.0], EL_HOT, bits_label);
+        }
     }
 
     // Demodulated symbol dots rendered as crisp 2x2 / 3x3 integer-snapped pixel squares.
@@ -1380,13 +1716,20 @@ fn render_node_content(ui: &Ui, node: &NodeTelemetry, accent: [f32; 4]) {
         "RX: {:4} pkts  ({:7} B)  {:6.0} bps",
         node.rx_packets, node.rx_bytes, node.rx_bps
     ));
-    ui.text_colored(
-        EL_MID,
-        format!(
-            "Q:{:2}  Sync:{:3}  Drop:{}  CRC:{}  Hdr:{}",
-            node.tx_queue_depth, node.sync_locks, node.tx_drops, node.crc_errors, node.header_errors
-        ),
-    );
+    let snr_str = match node.measured_snr_db {
+        Some(v) => format!(" Probe:{:.1}dB", v),
+        None => String::new(),
+    };
+    let _mid_col = ui.push_style_color(imgui::StyleColor::Text, EL_MID);
+    ui.text_wrapped(format!(
+        "Q:{} Sync:{} Drop:{} CRC:{} Hdr:{}{}",
+        node.tx_queue_depth,
+        node.sync_locks,
+        node.tx_drops,
+        node.crc_errors,
+        node.header_errors,
+        snr_str
+    ));
 }
 
 /// Draw a pixel-snapped aliased circle using integer-quantized segments (no AA blur).
@@ -1439,7 +1782,7 @@ fn render_copyable_cmd(
 }
 
 fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState) {
-    ui.text_colored(EL_HOT, "MODEM-TUN — QUICK GUIDE");
+    ui.text_colored(EL_HOT, "MODEM-TUN - QUICK GUIDE");
     ui.text_colored(
         EL_MUTED,
         "Click [Copy] or select any command field and press Cmd+C.",
@@ -1472,14 +1815,14 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
         ui,
         "n_call",
         "Caller",
-        "sudo ./target/release/modem-tun node --role caller --duplex fdd-mono --preset classic1200 --monitor",
+        "sudo ./target/release/modem-tun node --role caller --duplex fdd-mono --preset v22bis --monitor",
         state,
     );
     render_copyable_cmd(
         ui,
         "n_ans",
         "Answer",
-        "sudo ./target/release/modem-tun node --role answerer --duplex fdd-mono --preset classic1200 --monitor",
+        "sudo ./target/release/modem-tun node --role answerer --duplex fdd-mono --preset v22bis --monitor",
         state,
     );
 
@@ -1536,16 +1879,17 @@ fn render_packets_content(
     let flags = TableFlags::BORDERS | TableFlags::ROW_BG | TableFlags::SCROLL_Y | TableFlags::RESIZABLE;
     let avail = ui.content_region_avail();
     if let Some(_t) = ui.begin_table_with_sizing("##pkt_table", 7, flags, avail, 0.0) {
+        ui.table_setup_scroll_freeze(0, 1);
         ui.table_setup_column_with(imgui::TableColumnSetup {
             name: "Time",
             flags: TableColumnFlags::WIDTH_FIXED,
-            init_width_or_weight: 62.0,
+            init_width_or_weight: 56.0,
             ..Default::default()
         });
         ui.table_setup_column_with(imgui::TableColumnSetup {
             name: "Dir",
             flags: TableColumnFlags::WIDTH_FIXED,
-            init_width_or_weight: 76.0,
+            init_width_or_weight: 54.0,
             ..Default::default()
         });
         ui.table_setup_column_with(imgui::TableColumnSetup {
@@ -1563,19 +1907,19 @@ fn render_packets_content(
         ui.table_setup_column_with(imgui::TableColumnSetup {
             name: "Size",
             flags: TableColumnFlags::WIDTH_FIXED,
-            init_width_or_weight: 52.0,
+            init_width_or_weight: 48.0,
             ..Default::default()
         });
         ui.table_setup_column_with(imgui::TableColumnSetup {
             name: "Air",
             flags: TableColumnFlags::WIDTH_FIXED,
-            init_width_or_weight: 62.0,
+            init_width_or_weight: 54.0,
             ..Default::default()
         });
         ui.table_setup_column_with(imgui::TableColumnSetup {
             name: "CRC",
             flags: TableColumnFlags::WIDTH_FIXED,
-            init_width_or_weight: 42.0,
+            init_width_or_weight: 38.0,
             ..Default::default()
         });
         ui.table_headers_row();
@@ -1624,7 +1968,7 @@ fn render_logs_content(
 
     ui.child_window("##log_scroll").border(true).build(|| {
         for line in &snap.logs {
-            ui.text(line);
+            ui.text_wrapped(line);
         }
         if state.auto_scroll_logs && ui.scroll_y() >= ui.scroll_max_y() - 20.0 {
             ui.set_scroll_here_y();

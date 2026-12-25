@@ -1,139 +1,116 @@
-//! Continuous-Phase FSK (CPFSK) modulator and non-coherent quadrature matched-filter
-//! demodulator with preamble timing recovery, early-late tracking, and 2D constellation
-//! signal-space projection.
+//! Authentic narrowband Continuous-Phase FSK (CPFSK) engine for Bell 103, ITU-T V.21,
+//! and Bell 202 (matching real telephone frequencies and `minimodem` FSK standards).
+//!
+//! RX architecture:
+//! 1. Complex baseband downconversion by `fc = (f_mark + f_space) / 2`
+//! 2. Linear-phase Blackman-windowed FIR low-pass filter (provides >55 dB FDD band isolation)
+//! 3. Quadrature conjugate phase discriminator (`atan2(Im(z[n] * z*[n-1]), Re(...))`)
+//! 4. Peak-eye preamble & 32-bit sync word timing lock + early-late drift tracker
 
 use std::f64::consts::TAU;
 
-use crate::config::{DuplexMode, ModemPreset, NodeRole};
+use crate::config::ModemPreset;
 use crate::dsp::framing::{decode_body, encode_frame, parse_header, FrameHeader, CRC32_LEN, HEADER_LEN};
+use crate::dsp::modem::{DecodedFrame, DemodOutput, ModemDemodulator, ModemModulator};
+use crate::dsp::rrc::design_lowpass_fir;
+use crate::dsp::scrambler::ScramblerKind;
 use crate::dsp::{SAMPLE_RATE, SYNC_WORD};
 use crate::telemetry::ConstellationPoint;
 
-/// Number of alternating symbols in the burst preamble used for carrier & timing lock.
-const PREAMBLE_SYMBOLS: usize = 32;
+const PREAMBLE_BITS: usize = 32;
+const GUARD_BITS: usize = 2;
 
-/// Number of ramp-in/ramp-out guard symbols bracketing each burst.
-const GUARD_SYMBOLS: usize = 2;
-
-/// Physical-layer frequency & timing profile for one TX or RX direction.
+/// Authentic narrowband FSK standard specification for one TX or RX direction.
 #[derive(Clone, Debug)]
 pub struct FskProfile {
     pub preset: ModemPreset,
     pub sample_rate: u32,
     pub samples_per_symbol: usize,
-    pub bits_per_symbol: usize,
-    /// Orthogonal tone frequencies in Hz (length 2 for BFSK, length 4 for 4-FSK).
-    pub tones_hz: Vec<f32>,
-    /// Unused orthogonal DFT frequency in Hz used as the quadrature noise axis for BFSK constellation.
-    pub noise_ref_hz: f32,
+    /// Binary `0` (Space) tone frequency in Hz.
+    pub space_hz: f32,
+    /// Binary `1` (Mark) tone frequency in Hz.
+    pub mark_hz: f32,
+    /// Baseband LPF cutoff in Hz for channel isolation.
+    pub lpf_cutoff_hz: f64,
+    /// Number of taps for the complex baseband LPF.
+    pub lpf_taps: usize,
 }
 
 impl FskProfile {
-    /// Build a profile for a given preset, duplex mode, and transmission band.
+    /// Build an authentic Bell 103 / V.21 / Bell 202 profile.
     ///
-    /// In `StereoSplit` mode both directions share the clean lower band because they live on
-    /// separate stereo channels (Ch 0 vs Ch 1). In `FddMono` mode the Answerer shifts to an
-    /// orthogonal higher frequency band so both directions coexist on one mono channel.
-    pub fn for_band(preset: ModemPreset, duplex: DuplexMode, use_high_band: bool) -> Self {
-        let samples_per_symbol = (SAMPLE_RATE / preset.baud_rate()) as usize;
-        let bits_per_symbol = preset.bits_per_symbol();
-        let high = duplex == DuplexMode::FddMono && use_high_band && preset.supports_fdd_mono();
-
-        let (tones_hz, noise_ref_hz) = match (preset, high) {
-            (ModemPreset::Retro300, false) => (vec![1200.0, 2100.0], 1500.0),
-            (ModemPreset::Retro300, true) => (vec![3300.0, 4200.0], 3600.0),
-
-            (ModemPreset::Classic1200, false) => (vec![1200.0, 2400.0], 6000.0),
-            (ModemPreset::Classic1200, true) => (vec![3600.0, 4800.0], 7200.0),
-
-            (ModemPreset::Fast2400, false) => (vec![2400.0, 4800.0], 12000.0),
-            (ModemPreset::Fast2400, true) => (vec![7200.0, 9600.0], 14400.0),
-
-            (ModemPreset::Turbo4800, false) => (vec![2400.0, 4800.0, 7200.0, 9600.0], 12000.0),
-            (ModemPreset::Turbo4800, true) => (vec![12000.0, 14400.0, 16800.0, 19200.0], 21600.0),
-
-            (ModemPreset::Hyper9600, _) => (vec![4800.0, 9600.0, 14400.0, 19200.0], 2400.0),
-        };
-
-        Self {
-            preset,
-            sample_rate: SAMPLE_RATE,
-            samples_per_symbol,
-            bits_per_symbol,
-            tones_hz,
-            noise_ref_hz,
+    /// - **Bell 103 (300 Bd)**: Originate `1070 (0) / 1270 (1) Hz`, Answer `2025 (0) / 2225 (1) Hz`
+    /// - **ITU-T V.21 (300 Bd)**: Originate `1180 (0) / 980 (1) Hz`, Answer `1850 (0) / 1650 (1) Hz`
+    /// - **Bell 202 (1200 Bd)**: `2200 (0) / 1200 (1) Hz`
+    pub fn for_standard(preset: ModemPreset, use_high_band: bool) -> Self {
+        match (preset, use_high_band) {
+            (ModemPreset::Bell103, false) => Self {
+                preset,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 300) as usize,
+                space_hz: 1070.0,
+                mark_hz: 1270.0,
+                lpf_cutoff_hz: 280.0,
+                lpf_taps: 161,
+            },
+            (ModemPreset::Bell103, true) => Self {
+                preset,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 300) as usize,
+                space_hz: 2025.0,
+                mark_hz: 2225.0,
+                lpf_cutoff_hz: 280.0,
+                lpf_taps: 161,
+            },
+            (ModemPreset::V21, false) => Self {
+                preset,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 300) as usize,
+                space_hz: 1180.0,
+                mark_hz: 980.0,
+                lpf_cutoff_hz: 260.0,
+                lpf_taps: 181,
+            },
+            (ModemPreset::V21, true) => Self {
+                preset,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 300) as usize,
+                space_hz: 1850.0,
+                mark_hz: 1650.0,
+                lpf_cutoff_hz: 260.0,
+                lpf_taps: 181,
+            },
+            // Bell 202 (1200 bps AFSK: 1200 Hz Mark / 2200 Hz Space)
+            _ => Self {
+                preset: ModemPreset::Bell202,
+                sample_rate: SAMPLE_RATE,
+                samples_per_symbol: (SAMPLE_RATE / 1200) as usize,
+                space_hz: 2200.0,
+                mark_hz: 1200.0,
+                lpf_cutoff_hz: 950.0,
+                lpf_taps: 65,
+            },
         }
     }
 
-    /// Return the TX and RX profiles for a node role.
-    pub fn tx_rx_for_role(preset: ModemPreset, duplex: DuplexMode, role: NodeRole) -> (Self, Self) {
-        match role {
-            NodeRole::Caller => (
-                Self::for_band(preset, duplex, false),
-                Self::for_band(preset, duplex, true),
-            ),
-            NodeRole::Answerer => (
-                Self::for_band(preset, duplex, true),
-                Self::for_band(preset, duplex, false),
-            ),
-        }
+    pub fn center_hz(&self) -> f64 {
+        (self.mark_hz as f64 + self.space_hz as f64) * 0.5
     }
 
-    /// Ideal constellation targets `[(x, y, label)]` for rendering crosshairs in Dear ImGui.
-    pub fn ideal_constellation_targets(&self) -> Vec<(f32, f32, &'static str)> {
-        if self.bits_per_symbol == 1 {
-            vec![(-0.75, 0.0, "0"), (0.75, 0.0, "1")]
-        } else {
-            vec![
-                (-0.70, -0.70, "00"),
-                (0.70, -0.70, "01"),
-                (0.70, 0.70, "11"),
-                (-0.70, 0.70, "10"),
-            ]
-        }
-    }
-}
-
-/// Map 2 raw bits (`0..=3`) to Gray-coded 4-FSK symbol index.
-#[inline]
-fn bits_to_symbol(bits: u8, bits_per_symbol: usize) -> usize {
-    if bits_per_symbol == 1 {
-        (bits & 1) as usize
-    } else {
-        match bits & 0b11 {
-            0b00 => 0,
-            0b01 => 1,
-            0b11 => 2,
-            0b10 => 3,
-            _ => unreachable!(),
-        }
+    /// Signed half-deviation `(mark - space) / 2` in Hz (positive for Bell 103, negative for V.21 / Bell 202).
+    pub fn signed_half_dev_hz(&self) -> f64 {
+        (self.mark_hz as f64 - self.space_hz as f64) * 0.5
     }
 }
 
-/// Map a Gray-coded symbol index back to raw bits.
-#[inline]
-fn symbol_to_bits(sym: usize, bits_per_symbol: usize) -> u8 {
-    if bits_per_symbol == 1 {
-        (sym & 1) as u8
-    } else {
-        match sym & 0b11 {
-            0 => 0b00,
-            1 => 0b01,
-            2 => 0b11,
-            3 => 0b10,
-            _ => 0,
-        }
-    }
-}
-
-/// Continuous-phase FSK burst modulator.
-pub struct CpfskModulator {
+/// Narrowband CPFSK burst modulator.
+pub struct FskModulator {
     profile: FskProfile,
     phase: f64,
     amplitude: f32,
 }
 
-impl CpfskModulator {
+impl FskModulator {
     pub fn new(profile: FskProfile) -> Self {
         Self {
             profile,
@@ -141,58 +118,47 @@ impl CpfskModulator {
             amplitude: 0.72,
         }
     }
+}
 
-    /// Modulate a complete framed packet into 48 kHz mono `f32` PCM samples.
-    pub fn modulate_frame(&mut self, flags: u8, payload: &[u8]) -> Vec<f32> {
-        let frame_bytes = encode_frame(flags, payload);
-        let bps = self.profile.bits_per_symbol;
-        let max_sym = self.profile.tones_hz.len() - 1;
+impl ModemModulator for FskModulator {
+    fn modulate_frame(&mut self, flags: u8, payload: &[u8]) -> Vec<f32> {
+        let frame_bytes = encode_frame(flags, payload, ScramblerKind::Lfsr9);
+        let total_bits = GUARD_BITS + PREAMBLE_BITS + 32 + frame_bytes.len() * 8 + GUARD_BITS;
+        let mut bits = Vec::with_capacity(total_bits);
 
-        let sync_symbols = 32 / bps;
-        let data_symbols = (frame_bytes.len() * 8) / bps;
-        let total_symbols = GUARD_SYMBOLS + PREAMBLE_SYMBOLS + sync_symbols + data_symbols + GUARD_SYMBOLS;
+        // Leading Mark carrier guard (raised-cosine ramp-in).
+        bits.extend(std::iter::repeat_n(1u8, GUARD_BITS));
 
-        let mut symbols = Vec::with_capacity(total_symbols);
-
-        // Leading guard symbols (ramped up smoothly before preamble starts).
-        for _ in 0..GUARD_SYMBOLS {
-            symbols.push(0);
-        }
-
-        // Alternating preamble symbols (`0, M-1, 0, M-1, ...`) for sharp timing lock.
-        for i in 0..PREAMBLE_SYMBOLS {
-            symbols.push(if i % 2 == 0 { 0 } else { max_sym });
+        // 32-bit alternating preamble (`1, 0, 1, 0, ...`).
+        for i in 0..PREAMBLE_BITS {
+            bits.push(if i.is_multiple_of(2) { 1 } else { 0 });
         }
 
         // 32-bit sync word (MSB-first).
-        for bit_idx in (0..32).step_by(bps) {
-            let shift = 32 - bps - bit_idx;
-            let mask = (1u32 << bps) - 1;
-            let bits = ((SYNC_WORD >> shift) & mask) as u8;
-            symbols.push(bits_to_symbol(bits, bps));
+        for shift in (0..32).rev() {
+            bits.push(((SYNC_WORD >> shift) & 1) as u8);
         }
 
-        // Framed bytes (MSB-first).
+        // Framed header + scrambled payload + CRC-32 (MSB-first).
         for &byte in &frame_bytes {
-            for bit_idx in (0..8).step_by(bps) {
-                let shift = 8 - bps - bit_idx;
-                let mask = (1u8 << bps) - 1;
-                let bits = (byte >> shift) & mask;
-                symbols.push(bits_to_symbol(bits, bps));
+            for shift in (0..8).rev() {
+                bits.push((byte >> shift) & 1);
             }
         }
 
-        // Trailing guard symbols (ramped down smoothly to silence).
-        for _ in 0..GUARD_SYMBOLS {
-            symbols.push(0);
-        }
+        // Trailing Mark guard (raised-cosine ramp-out).
+        bits.extend(std::iter::repeat_n(1u8, GUARD_BITS));
 
         let n = self.profile.samples_per_symbol;
-        let mut out = Vec::with_capacity(symbols.len() * n);
         let sr = self.profile.sample_rate as f64;
+        let mut out = Vec::with_capacity(bits.len() * n);
 
-        for &sym in &symbols {
-            let freq = self.profile.tones_hz[sym] as f64;
+        for &bit in &bits {
+            let freq = if bit == 1 {
+                self.profile.mark_hz as f64
+            } else {
+                self.profile.space_hz as f64
+            };
             let dphi = TAU * freq / sr;
             for _ in 0..n {
                 out.push((self.phase.sin() as f32) * self.amplitude);
@@ -203,243 +169,231 @@ impl CpfskModulator {
             }
         }
 
-        // Apply raised-cosine fade-in/fade-out strictly inside the guard symbols so the
-        // preamble and data symbols stay at full nominal amplitude.
-        let ramp = (GUARD_SYMBOLS * n).min(out.len() / 2);
+        // Smooth fade-in/fade-out strictly inside guard symbols.
+        let ramp = (GUARD_BITS * n).min(out.len() / 2);
         for i in 0..ramp {
             let w = 0.5 * (1.0 - (std::f32::consts::PI * i as f32 / ramp as f32).cos());
             out[i] *= w;
-            let tail_idx = out.len() - 1 - i;
-            out[tail_idx] *= w;
+            let tail = out.len() - 1 - i;
+            out[tail] *= w;
         }
-
         out
     }
-}
-
-/// Output emitted by [`CpfskDemodulator::process_samples`].
-#[derive(Debug)]
-pub struct DemodOutput {
-    pub frames: Vec<DecodedFrame>,
-    pub constellation_points: Vec<ConstellationPoint>,
-    pub carrier_detect: bool,
-    pub new_sync_locks: u64,
-    pub new_header_errors: u64,
-}
-
-/// One demodulated data-link frame.
-#[derive(Debug, Clone)]
-pub struct DecodedFrame {
-    pub flags: u8,
-    pub payload: Vec<u8>,
-    pub crc_ok: bool,
-    pub airtime_ms: f32,
 }
 
 #[derive(Clone, Default)]
 struct SyncSlot {
     shift_reg: u32,
-    /// Smoothed symbol decision margin used to choose the exact center of the eye diagram.
-    margin_ema: f32,
-    /// Number of symbols seen since squelch wake.
-    symbols_seen: u32,
+    eye_ema: f32,
+    bits_seen: u32,
 }
 
 enum RxState {
     Searching {
-        /// Pending best sync match waiting up to `N/2` samples to peak-pick eye center.
         pending_lock: Option<(usize, f32)>,
     },
     ReceivingHeader {
         bits: Vec<u8>,
-        symbols_received: usize,
         drift_cooldown: usize,
     },
     ReceivingPayload {
         header: FrameHeader,
         total_bytes: usize,
         bits: Vec<u8>,
-        symbols_received: usize,
         drift_cooldown: usize,
     },
 }
 
-/// Non-coherent quadrature matched-filter CPFSK demodulator.
-pub struct CpfskDemodulator {
+/// Complex baseband FM-discriminator FSK demodulator for Bell 103, ITU-T V.21, and Bell 202.
+pub struct FskDemodulator {
     profile: FskProfile,
-    /// Precomputed `cos` and `sin` correlation tables per tone (`[tone][sample_idx]`).
-    cos_tabs: Vec<Vec<f32>>,
-    sin_tabs: Vec<Vec<f32>>,
-    /// Precomputed orthogonal noise-axis reference tables for BFSK constellation Y-axis.
-    noise_cos: Vec<f32>,
-    noise_sin: Vec<f32>,
-    /// Sliding sample buffer and current read cursor.
-    buf: Vec<f32>,
+    lo_phase: f64,
+    lo_dphi: f64,
+    lpf: Vec<f32>,
+    /// Delay lines for real and imaginary baseband FIR filtering.
+    hist_re: Vec<f32>,
+    hist_im: Vec<f32>,
+    hist_pos: usize,
+    prev_z_re: f32,
+    prev_z_im: f32,
+    /// Normalized signed frequency discriminator output (`+1.0` = Mark, `-1.0` = Space).
+    disc_buf: Vec<f32>,
+    /// Baseband envelope amplitude `|z[n]|` for squelch / carrier detect.
+    env_buf: Vec<f32>,
     read_pos: usize,
-    /// Sample stride during search (`1` for `N <= 40`, `2` for `N = 160` for fast CPU).
     search_step: usize,
-    /// Per-phase sync shift registers indexed by `(pos / search_step) % num_slots`.
     slots: Vec<SyncSlot>,
     state: RxState,
     carrier_detect: bool,
-    /// Squelch energy threshold on matched-filter magnitude squared.
-    squelch_energy: f32,
+    squelch_env: f32,
 }
 
-impl CpfskDemodulator {
+impl FskDemodulator {
     pub fn new(profile: FskProfile) -> Self {
-        let n = profile.samples_per_symbol;
         let sr = profile.sample_rate as f64;
-        let scale = 2.0 / n as f32;
-
-        let mut cos_tabs = Vec::with_capacity(profile.tones_hz.len());
-        let mut sin_tabs = Vec::with_capacity(profile.tones_hz.len());
-
-        for &freq in &profile.tones_hz {
-            let mut ct = Vec::with_capacity(n);
-            let mut st = Vec::with_capacity(n);
-            for i in 0..n {
-                let ang = TAU * (freq as f64) * (i as f64) / sr;
-                ct.push(ang.cos() as f32 * scale);
-                st.push(ang.sin() as f32 * scale);
-            }
-            cos_tabs.push(ct);
-            sin_tabs.push(st);
-        }
-
-        let mut noise_cos = Vec::with_capacity(n);
-        let mut noise_sin = Vec::with_capacity(n);
-        for i in 0..n {
-            let ang = TAU * (profile.noise_ref_hz as f64) * (i as f64) / sr;
-            noise_cos.push(ang.cos() as f32 * scale);
-            noise_sin.push(ang.sin() as f32 * scale);
-        }
-
+        let lpf = design_lowpass_fir(profile.lpf_cutoff_hz, sr, profile.lpf_taps);
+        let taps = lpf.len();
+        let n = profile.samples_per_symbol;
         let search_step = if n >= 120 { 2 } else { 1 };
         let num_slots = n / search_step;
 
         Self {
+            lo_dphi: TAU * profile.center_hz() / sr,
             profile,
-            cos_tabs,
-            sin_tabs,
-            noise_cos,
-            noise_sin,
-            buf: Vec::with_capacity(8192),
+            lo_phase: 0.0,
+            lpf,
+            hist_re: vec![0.0; taps],
+            hist_im: vec![0.0; taps],
+            hist_pos: 0,
+            prev_z_re: 0.0,
+            prev_z_im: 0.0,
+            disc_buf: Vec::with_capacity(8192),
+            env_buf: Vec::with_capacity(8192),
             read_pos: 0,
             search_step,
             slots: vec![SyncSlot::default(); num_slots],
             state: RxState::Searching { pending_lock: None },
             carrier_detect: false,
-            squelch_energy: 0.0025, // Corresponds to ~0.05 peak amplitude (~-26 dBFS).
+            squelch_env: 0.045,
         }
     }
 
-    /// Evaluate the non-coherent matched filter bank over `window` (length `N`).
+    /// Downconvert incoming real audio into complex baseband, low-pass filter, and run FM discriminator.
+    fn push_and_discriminate(&mut self, samples: &[f32]) {
+        let taps = self.lpf.len();
+        let inv_half_dev = (self.profile.sample_rate as f64
+            / (TAU * self.profile.signed_half_dev_hz())) as f32;
+
+        for &x in samples {
+            let cos_lo = self.lo_phase.cos() as f32;
+            let sin_lo = self.lo_phase.sin() as f32;
+            self.lo_phase += self.lo_dphi;
+            if self.lo_phase >= TAU {
+                self.lo_phase -= TAU;
+            }
+
+            // Complex downconversion `2 * x * exp(-j * lo_phase)`.
+            self.hist_re[self.hist_pos] = 2.0 * x * cos_lo;
+            self.hist_im[self.hist_pos] = -2.0 * x * sin_lo;
+
+            // Linear-phase FIR low-pass filter.
+            let mut z_re = 0.0f32;
+            let mut z_im = 0.0f32;
+            let mut idx = self.hist_pos;
+            for &c in &self.lpf {
+                z_re += self.hist_re[idx] * c;
+                z_im += self.hist_im[idx] * c;
+                if idx == 0 {
+                    idx = taps - 1;
+                } else {
+                    idx -= 1;
+                }
+            }
+
+            self.hist_pos += 1;
+            if self.hist_pos >= taps {
+                self.hist_pos = 0;
+            }
+
+            let env = z_re.hypot(z_im);
+            let dot = z_re * self.prev_z_re + z_im * self.prev_z_im;
+            let cross = z_im * self.prev_z_re - z_re * self.prev_z_im;
+            let dphi = cross.atan2(dot);
+            let disc = (dphi * inv_half_dev).clamp(-2.5, 2.5);
+
+            self.prev_z_re = z_re;
+            self.prev_z_im = z_im;
+
+            self.disc_buf.push(disc);
+            self.env_buf.push(env);
+        }
+    }
+
+    /// Evaluate one symbol window `[pos .. pos + N]` using the settled center ~66% of the symbol.
     ///
-    /// Returns `(best_symbol, margin, total_energy, constellation_point)`.
+    /// Returns `(bit, eye_strength, mean_env, constellation_point)`.
     #[inline]
-    fn evaluate_symbol(&self, window: &[f32]) -> (usize, f32, f32, ConstellationPoint) {
-        let num_tones = self.cos_tabs.len();
-        let mut amps = [0.0f32; 4];
-        let mut total_energy = 0.0f32;
+    fn evaluate_symbol(&self, pos: usize) -> (u8, f32, f32, ConstellationPoint) {
+        let n = self.profile.samples_per_symbol;
+        let trim = n / 6;
+        let start = pos + trim;
+        let end = pos + n - trim;
+        let count = (end - start).max(1) as f32;
 
-        for t in 0..num_tones {
-            let ct = &self.cos_tabs[t];
-            let st = &self.sin_tabs[t];
-            let mut i_acc = 0.0f32;
-            let mut q_acc = 0.0f32;
-            for k in 0..window.len() {
-                let s = window[k];
-                i_acc += s * ct[k];
-                q_acc += s * st[k];
-            }
-            let e = i_acc * i_acc + q_acc * q_acc;
-            total_energy += e;
-            amps[t] = e.sqrt();
-        }
+        let mut sum_d = 0.0f32;
+        let mut sum_e = 0.0f32;
+        let mid = (start + end) / 2;
+        let mut first_half = 0.0f32;
+        let mut second_half = 0.0f32;
 
-        let mut best_idx = 0usize;
-        let mut best_amp = amps[0];
-        let mut second_amp = 0.0f32;
-        for (idx, &a) in amps.iter().enumerate().take(num_tones).skip(1) {
-            if a > best_amp {
-                second_amp = best_amp;
-                best_amp = a;
-                best_idx = idx;
-            } else if a > second_amp {
-                second_amp = a;
+        for i in start..end {
+            let d = self.disc_buf[i];
+            sum_d += d;
+            sum_e += self.env_buf[i];
+            if i < mid {
+                first_half += d;
+            } else {
+                second_half += d;
             }
         }
 
-        let margin = (best_amp - second_amp) / (best_amp + 1e-6);
-        let constellation = self.project_constellation(window, &amps[..num_tones], best_idx);
-        (best_idx, margin, total_energy, constellation)
+        let mean_d = sum_d / count;
+        let mean_e = sum_e / count;
+        let bit = if mean_d >= 0.0 { 1u8 } else { 0u8 };
+        let eye = mean_d.abs();
+
+        // Project onto bipolar constellation: X = normalized discriminator, Y = intra-symbol slope/jitter.
+        let half_cnt = (mid - start).max(1) as f32;
+        let slope_jitter = (second_half / half_cnt - first_half / half_cnt) * 0.45;
+        let x = (mean_d * 0.75).clamp(-1.10, 1.10);
+        let y = slope_jitter.clamp(-1.05, 1.05);
+        let tx = if bit == 1 { 0.75 } else { -0.75 };
+        let evm = (x - tx).hypot(y) / 0.75;
+
+        (
+            bit,
+            eye,
+            mean_e,
+            ConstellationPoint {
+                x,
+                y,
+                symbol: bit,
+                evm,
+            },
+        )
     }
 
-    /// Project matched-filter outputs onto a normalized 2D constellation diagram and compute EVM.
     #[inline]
-    fn project_constellation(&self, window: &[f32], amps: &[f32], best_idx: usize) -> ConstellationPoint {
-        if self.profile.bits_per_symbol == 1 {
-            // BFSK: X-axis is bipolar tone difference, Y-axis is signed orthogonal noise-bin projection.
-            let mut n_i = 0.0f32;
-            let mut n_q = 0.0f32;
-            for k in 0..window.len() {
-                let s = window[k];
-                n_i += s * self.noise_cos[k];
-                n_q += s * self.noise_sin[k];
-            }
-            let n_amp = (n_i * n_i + n_q * n_q).sqrt();
-            let norm = (amps[0] * amps[0] + amps[1] * amps[1] + n_amp * n_amp).sqrt().max(1e-6);
-            let x = 0.75 * (amps[1] - amps[0]) / norm;
-            let y = 0.75 * (n_i / norm);
-            let target_x = if best_idx == 0 { -0.75 } else { 0.75 };
-            let evm = ((x - target_x).hypot(y)) / 0.75;
-            ConstellationPoint {
-                x: x.clamp(-1.15, 1.15),
-                y: y.clamp(-1.15, 1.15),
-                symbol: best_idx as u8,
-                evm,
-            }
+    fn compute_timing_nudge(&self, center_eye: f32) -> isize {
+        let n = self.profile.samples_per_symbol;
+        if self.read_pos == 0 || self.read_pos + n + 1 >= self.disc_buf.len() {
+            return 0;
+        }
+        let early_eye = self.evaluate_symbol(self.read_pos - 1).1;
+        let late_eye = self.evaluate_symbol(self.read_pos + 1).1;
+        if late_eye > center_eye * 1.06 && late_eye > early_eye {
+            1
+        } else if early_eye > center_eye * 1.06 && early_eye > late_eye {
+            -1
         } else {
-            // 4-FSK: Project 4 orthogonal tone magnitudes onto the 4 QPSK-style quadrants matching Gray codes.
-            let norm = (amps[0] * amps[0]
-                + amps[1] * amps[1]
-                + amps[2] * amps[2]
-                + amps[3] * amps[3])
-                .sqrt()
-                .max(1e-6);
-            let x = 0.70 * ((amps[1] + amps[2]) - (amps[0] + amps[3])) / norm;
-            let y = 0.70 * ((amps[2] + amps[3]) - (amps[0] + amps[1])) / norm;
-            let (tx, ty) = match best_idx {
-                0 => (-0.70, -0.70),
-                1 => (0.70, -0.70),
-                2 => (0.70, 0.70),
-                _ => (-0.70, 0.70),
-            };
-            let evm = (x - tx).hypot(y - ty) / (0.70_f32.hypot(0.70));
-            ConstellationPoint {
-                x: x.clamp(-1.15, 1.15),
-                y: y.clamp(-1.15, 1.15),
-                symbol: best_idx as u8,
-                evm,
-            }
+            0
         }
     }
 
     fn reset_slots(&mut self) {
         for s in &mut self.slots {
             s.shift_reg = 0;
-            s.margin_ema = 0.0;
-            s.symbols_seen = 0;
+            s.eye_ema = 0.0;
+            s.bits_seen = 0;
         }
     }
+}
 
-    /// Feed a chunk of incoming 48 kHz mono audio samples into the demodulator.
-    pub fn process_samples(&mut self, samples: &[f32]) -> DemodOutput {
-        self.buf.extend_from_slice(samples);
+impl ModemDemodulator for FskDemodulator {
+    fn process_samples(&mut self, samples: &[f32]) -> DemodOutput {
+        self.push_and_discriminate(samples);
 
         let n = self.profile.samples_per_symbol;
-        let bps = self.profile.bits_per_symbol;
         let mut frames = Vec::new();
         let mut constellation_points = Vec::new();
         let mut new_sync_locks = 0u64;
@@ -448,15 +402,11 @@ impl CpfskDemodulator {
         loop {
             match self.state {
                 RxState::Searching { mut pending_lock } => {
-                    // Check if a pending sync lock has finished its N/2 peak-picking window.
-                    if let Some((best_pos, _best_score)) = pending_lock {
+                    if let Some((best_pos, _)) = pending_lock {
                         if self.read_pos >= best_pos + n / 2 {
-                            // Jump cleanly to the first symbol right after the best-aligned sync word.
-                            let next_sym_pos = best_pos + n;
-                            self.read_pos = next_sym_pos;
+                            self.read_pos = best_pos + n;
                             self.state = RxState::ReceivingHeader {
                                 bits: Vec::with_capacity(HEADER_LEN * 8),
-                                symbols_received: 0,
                                 drift_cooldown: 0,
                             };
                             self.reset_slots();
@@ -465,20 +415,15 @@ impl CpfskDemodulator {
                         }
                     }
 
-                    if self.read_pos + n > self.buf.len() {
+                    if self.read_pos + n > self.disc_buf.len() {
                         break;
                     }
 
-                    let (sym, margin, energy, _pt) = {
-                        let window = &self.buf[self.read_pos..self.read_pos + n];
-                        self.evaluate_symbol(window)
-                    };
-
-                    if energy < self.squelch_energy {
+                    let (bit, eye, env, _pt) = self.evaluate_symbol(self.read_pos);
+                    if env < self.squelch_env {
                         self.carrier_detect = false;
                         if pending_lock.is_none() {
                             self.reset_slots();
-                            // Fast-forward through silence without evaluating every sample.
                             let skip = ((n / 2) / self.search_step).max(1) * self.search_step;
                             self.read_pos += skip;
                         } else {
@@ -490,16 +435,13 @@ impl CpfskDemodulator {
                     self.carrier_detect = true;
                     let slot_idx = (self.read_pos / self.search_step) % self.slots.len();
                     let slot = &mut self.slots[slot_idx];
-                    let raw_bits = symbol_to_bits(sym, bps) as u32;
-                    slot.shift_reg = (slot.shift_reg << bps) | raw_bits;
-                    slot.margin_ema = slot.margin_ema * 0.75 + margin * 0.25;
-                    slot.symbols_seen = slot.symbols_seen.saturating_add(1);
+                    slot.shift_reg = (slot.shift_reg << 1) | (bit as u32);
+                    slot.eye_ema = slot.eye_ema * 0.75 + eye * 0.25;
+                    slot.bits_seen = slot.bits_seen.saturating_add(1);
 
-                    // Require exact or 1-bit-tolerant sync word match after observing some preamble.
                     let hamming = (slot.shift_reg ^ SYNC_WORD).count_ones();
-                    let min_syms = 32 / bps;
-                    if slot.symbols_seen >= min_syms as u32 && hamming <= 1 {
-                        let score = slot.margin_ema - (hamming as f32) * 0.25;
+                    if slot.bits_seen >= 32 && hamming <= 1 {
+                        let score = slot.eye_ema - (hamming as f32) * 0.35;
                         match pending_lock {
                             Some((ref mut best_pos, ref mut best_score)) => {
                                 if score > *best_score {
@@ -518,28 +460,20 @@ impl CpfskDemodulator {
                 }
 
                 RxState::ReceivingHeader { .. } => {
-                    // Need 1 extra trailing sample for early-late timing check.
-                    if self.read_pos + n + 1 > self.buf.len() {
+                    if self.read_pos + n + 1 > self.disc_buf.len() {
                         break;
                     }
-                    let window = &self.buf[self.read_pos..self.read_pos + n];
-                    let (sym, margin, energy, pt) = self.evaluate_symbol(window);
-                    self.carrier_detect = energy >= self.squelch_energy * 0.5;
+                    let (bit, eye, env, pt) = self.evaluate_symbol(self.read_pos);
+                    self.carrier_detect = env >= self.squelch_env * 0.5;
                     constellation_points.push(pt);
+                    let nudge = self.compute_timing_nudge(eye);
 
-                    let nudge = self.compute_timing_nudge(margin);
-
-                    let bits_val = symbol_to_bits(sym, bps);
-                    let done_header = if let RxState::ReceivingHeader {
+                    let done = if let RxState::ReceivingHeader {
                         bits,
-                        symbols_received,
                         drift_cooldown,
                     } = &mut self.state
                     {
-                        for b in (0..bps).rev() {
-                            bits.push((bits_val >> b) & 1);
-                        }
-                        *symbols_received += 1;
+                        bits.push(bit);
                         if *drift_cooldown == 0 && nudge != 0 {
                             self.read_pos = (self.read_pos as isize + nudge) as usize;
                             *drift_cooldown = 4;
@@ -553,7 +487,7 @@ impl CpfskDemodulator {
 
                     self.read_pos += n;
 
-                    if done_header {
+                    if done {
                         let hdr_bytes = if let RxState::ReceivingHeader { bits, .. } = &self.state {
                             bits_to_bytes(bits)
                         } else {
@@ -566,7 +500,6 @@ impl CpfskDemodulator {
                                 header,
                                 total_bytes,
                                 bits: Vec::with_capacity(total_bytes * 8),
-                                symbols_received: 0,
                                 drift_cooldown: 0,
                             };
                         } else {
@@ -578,29 +511,22 @@ impl CpfskDemodulator {
                 }
 
                 RxState::ReceivingPayload { .. } => {
-                    if self.read_pos + n + 1 > self.buf.len() {
+                    if self.read_pos + n + 1 > self.disc_buf.len() {
                         break;
                     }
-                    let window = &self.buf[self.read_pos..self.read_pos + n];
-                    let (sym, margin, energy, pt) = self.evaluate_symbol(window);
-                    self.carrier_detect = energy >= self.squelch_energy * 0.5;
+                    let (bit, eye, env, pt) = self.evaluate_symbol(self.read_pos);
+                    self.carrier_detect = env >= self.squelch_env * 0.5;
                     constellation_points.push(pt);
+                    let nudge = self.compute_timing_nudge(eye);
 
-                    let nudge = self.compute_timing_nudge(margin);
-                    let bits_val = symbol_to_bits(sym, bps);
-
-                    let finished = if let RxState::ReceivingPayload {
+                    let done = if let RxState::ReceivingPayload {
                         total_bytes,
                         bits,
-                        symbols_received,
                         drift_cooldown,
                         ..
                     } = &mut self.state
                     {
-                        for b in (0..bps).rev() {
-                            bits.push((bits_val >> b) & 1);
-                        }
-                        *symbols_received += 1;
+                        bits.push(bit);
                         if *drift_cooldown == 0 && nudge != 0 {
                             self.read_pos = (self.read_pos as isize + nudge) as usize;
                             *drift_cooldown = 4;
@@ -614,14 +540,14 @@ impl CpfskDemodulator {
 
                     self.read_pos += n;
 
-                    if finished {
+                    if done {
                         if let RxState::ReceivingPayload { header, bits, .. } =
                             std::mem::replace(&mut self.state, RxState::Searching { pending_lock: None })
                         {
-                            let body_bytes = bits_to_bytes(&bits);
-                            let (payload, crc_ok) = decode_body(header, &body_bytes);
+                            let body = bits_to_bytes(&bits);
+                            let (payload, crc_ok) = decode_body(header, &body, ScramblerKind::Lfsr9);
                             let total_bits =
-                                (PREAMBLE_SYMBOLS * bps) + 32 + (HEADER_LEN + header.payload_len + CRC32_LEN) * 8;
+                                PREAMBLE_BITS + 32 + (HEADER_LEN + header.payload_len + CRC32_LEN) * 8;
                             let airtime_ms =
                                 (total_bits as f32 / self.profile.preset.bitrate_bps() as f32) * 1000.0;
                             frames.push(DecodedFrame {
@@ -637,20 +563,19 @@ impl CpfskDemodulator {
             }
         }
 
-        // Periodically compact consumed samples from the front of the buffer.
+        // Compact consumed discriminator/envelope samples while keeping slot alignment intact.
         if self.read_pos > 4096 {
-            let drop_count = self.read_pos.saturating_sub(2);
-            // Keep read_pos aligned to search_step so slot indices remain continuous if searching.
-            let aligned_drop = (drop_count / (self.search_step * self.slots.len()))
-                * (self.search_step * self.slots.len());
-            if aligned_drop > 0 {
-                self.buf.drain(0..aligned_drop);
-                self.read_pos -= aligned_drop;
+            let align = self.search_step * self.slots.len();
+            let drop_count = (self.read_pos.saturating_sub(2) / align) * align;
+            if drop_count > 0 {
+                self.disc_buf.drain(0..drop_count);
+                self.env_buf.drain(0..drop_count);
+                self.read_pos -= drop_count;
                 if let RxState::Searching {
                     pending_lock: Some((ref mut best_pos, _)),
                 } = self.state
                 {
-                    *best_pos = best_pos.saturating_sub(aligned_drop);
+                    *best_pos = best_pos.saturating_sub(drop_count);
                 }
             }
         }
@@ -663,56 +588,11 @@ impl CpfskDemodulator {
             new_header_errors,
         }
     }
-
-    /// Lightweight early-late gate (±1 sample) to track minor soundcard clock drift.
-    #[inline]
-    fn compute_timing_nudge(&self, center_margin: f32) -> isize {
-        let n = self.profile.samples_per_symbol;
-        if self.read_pos == 0 || self.read_pos + n + 1 >= self.buf.len() {
-            return 0;
-        }
-        let early_margin = self.evaluate_margin_only(&self.buf[self.read_pos - 1..self.read_pos - 1 + n]);
-        let late_margin = self.evaluate_margin_only(&self.buf[self.read_pos + 1..self.read_pos + 1 + n]);
-
-        if late_margin > center_margin * 1.12 && late_margin > early_margin {
-            1
-        } else if early_margin > center_margin * 1.12 && early_margin > late_margin {
-            -1
-        } else {
-            0
-        }
-    }
-
-    #[inline]
-    fn evaluate_margin_only(&self, window: &[f32]) -> f32 {
-        let num_tones = self.cos_tabs.len();
-        let mut best_amp = 0.0f32;
-        let mut second_amp = 0.0f32;
-        for t in 0..num_tones {
-            let ct = &self.cos_tabs[t];
-            let st = &self.sin_tabs[t];
-            let mut i_acc = 0.0f32;
-            let mut q_acc = 0.0f32;
-            for k in 0..window.len() {
-                let s = window[k];
-                i_acc += s * ct[k];
-                q_acc += s * st[k];
-            }
-            let a = (i_acc * i_acc + q_acc * q_acc).sqrt();
-            if a > best_amp {
-                second_amp = best_amp;
-                best_amp = a;
-            } else if a > second_amp {
-                second_amp = a;
-            }
-        }
-        (best_amp - second_amp) / (best_amp + 1e-6)
-    }
 }
 
 fn bits_to_bytes(bits: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bits.len() / 8);
-    for chunk in bits.chunks_exact(8) {
+    for chunk in bits.as_chunks::<8>().0 {
         let mut b = 0u8;
         for &bit in chunk {
             b = (b << 1) | (bit & 1);
@@ -726,128 +606,99 @@ fn bits_to_bytes(bits: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::dsp::framing::FLAG_IPV4;
+    use crate::dsp::rrc::PstnLineFilter;
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
 
     fn add_awgn(samples: &mut [f32], snr_db: f32, seed: u64) {
         let sig_pow: f32 = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
-        let noise_pow = sig_pow / 10.0f32.powf(snr_db / 10.0);
-        let sigma = noise_pow.sqrt();
+        let sigma = (sig_pow / 10.0f32.powf(snr_db / 10.0)).sqrt();
         let mut rng = StdRng::seed_from_u64(seed);
         for s in samples.iter_mut() {
-            // Box-Muller Gaussian noise.
-            let u1: f32 = rng.gen::<f32>().clamp(1e-7, 1.0);
-            let u2: f32 = rng.gen::<f32>();
+            let u1 = rng.gen::<f32>().clamp(1e-7, 1.0);
+            let u2 = rng.gen::<f32>();
             let z = (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
             *s += z * sigma;
         }
     }
 
     #[test]
-    fn all_presets_roundtrip_with_arbitrary_offset() {
-        let payload: Vec<u8> = (0u8..84).collect();
-        for preset in ModemPreset::ALL {
-            let profile = FskProfile::for_band(preset, DuplexMode::StereoSplit, false);
-            let mut modulator = CpfskModulator::new(profile.clone());
-            let mut demod = CpfskDemodulator::new(profile.clone());
+    fn bell103_v21_bell202_roundtrip_and_pstn_filter() {
+        let payload: Vec<u8> = (0u8..64).collect();
+        for preset in [ModemPreset::Bell103, ModemPreset::V21, ModemPreset::Bell202] {
+            for high in [false, true] {
+                if preset == ModemPreset::Bell202 && high {
+                    continue;
+                }
+                let profile = FskProfile::for_standard(preset, high);
+                let mut tx = FskModulator::new(profile.clone());
+                let mut rx = FskDemodulator::new(profile);
+                let mut pstn = PstnLineFilter::new(SAMPLE_RATE);
 
-            // Prepend arbitrary non-aligned leading silence to verify symbol timing lock.
-            let mut audio = vec![0.0f32; 37];
-            audio.extend_from_slice(&modulator.modulate_frame(FLAG_IPV4, &payload));
-            audio.extend(std::iter::repeat(0.0f32).take(400));
+                let mut audio = vec![0.0f32; 53];
+                audio.extend_from_slice(&tx.modulate_frame(FLAG_IPV4, &payload));
+                audio.extend(std::iter::repeat_n(0.0f32, 600));
+                for s in &mut audio {
+                    *s = pstn.process(*s);
+                }
 
-            let mut decoded = Vec::new();
-            let mut pts = Vec::new();
-            for chunk in audio.chunks(256) {
-                let out = demod.process_samples(chunk);
-                decoded.extend(out.frames);
-                pts.extend(out.constellation_points);
+                let mut decoded = Vec::new();
+                for chunk in audio.chunks(256) {
+                    decoded.extend(rx.process_samples(chunk).frames);
+                }
+                assert_eq!(decoded.len(), 1, "{:?} high={} failed", preset, high);
+                assert!(decoded[0].crc_ok);
+                assert_eq!(decoded[0].payload, payload);
             }
-
-            assert_eq!(decoded.len(), 1, "preset {:?} failed to decode", preset);
-            assert!(decoded[0].crc_ok, "preset {:?} CRC failed", preset);
-            assert_eq!(decoded[0].payload, payload);
-            assert!(!pts.is_empty());
-            let avg_evm: f32 = pts.iter().map(|p| p.evm).sum::<f32>() / pts.len() as f32;
-            assert!(
-                avg_evm < 0.08,
-                "preset {:?} clean EVM too high: {:.4}",
-                preset,
-                avg_evm
-            );
         }
     }
 
     #[test]
-    fn noisy_channel_14db_snr_roundtrip() {
-        let payload = vec![0xAA; 128];
-        let profile = FskProfile::for_band(ModemPreset::Turbo4800, DuplexMode::StereoSplit, false);
-        let mut modulator = CpfskModulator::new(profile.clone());
-        let mut demod = CpfskDemodulator::new(profile);
+    fn bell103_and_v21_simultaneous_mono_fdd_separation() {
+        for preset in [ModemPreset::Bell103, ModemPreset::V21] {
+            let payload_a = b"Originate -> Answer simultaneous FDD!".to_vec();
+            let payload_b = b"Answer -> Originate simultaneous FDD!".to_vec();
 
-        let mut audio = vec![0.0f32; 73];
-        audio.extend_from_slice(&modulator.modulate_frame(FLAG_IPV4, &payload));
-        audio.extend(std::iter::repeat(0.0f32).take(300));
-        add_awgn(&mut audio, 14.0, 42);
+            let mut tx_a = FskModulator::new(FskProfile::for_standard(preset, false));
+            let mut rx_b = FskDemodulator::new(FskProfile::for_standard(preset, false));
+            let mut tx_b = FskModulator::new(FskProfile::for_standard(preset, true));
+            let mut rx_a = FskDemodulator::new(FskProfile::for_standard(preset, true));
 
-        let out = demod.process_samples(&audio);
-        assert_eq!(out.frames.len(), 1);
-        assert!(out.frames[0].crc_ok);
-        assert_eq!(out.frames[0].payload, payload);
+            let sig_a = tx_a.modulate_frame(FLAG_IPV4, &payload_a);
+            let sig_b = tx_b.modulate_frame(FLAG_IPV4, &payload_b);
+
+            let len = sig_a.len().max(sig_b.len()) + 800;
+            let mut mono = vec![0.0f32; len];
+            for i in 0..sig_a.len() {
+                mono[71 + i] += sig_a[i] * 0.5;
+            }
+            for i in 0..sig_b.len() {
+                mono[97 + i] += sig_b[i] * 0.5;
+            }
+            add_awgn(&mut mono, 18.0, 103);
+
+            let out_a = rx_a.process_samples(&mono);
+            let out_b = rx_b.process_samples(&mono);
+            assert_eq!(out_a.frames.len(), 1, "{:?} A rx failed", preset);
+            assert!(out_a.frames[0].crc_ok);
+            assert_eq!(out_a.frames[0].payload, payload_b);
+            assert_eq!(out_b.frames.len(), 1, "{:?} B rx failed", preset);
+            assert!(out_b.frames[0].crc_ok);
+            assert_eq!(out_b.frames[0].payload, payload_a);
+        }
     }
 
     #[test]
-    fn fdd_mono_simultaneous_bidirectional_separation() {
-        let payload_a = b"Caller -> Answerer simultaneous FDD payload!".to_vec();
-        let payload_b = b"Answerer -> Caller simultaneous FDD reply!!".to_vec();
+    fn bell202_14db_snr_and_100ppm_clock_drift() {
+        let payload: Vec<u8> = (0..256).map(|i| (i * 29) as u8).collect();
+        let profile = FskProfile::for_standard(ModemPreset::Bell202, false);
+        let mut tx = FskModulator::new(profile.clone());
+        let mut rx = FskDemodulator::new(profile);
 
-        let (tx_a_prof, rx_a_prof) =
-            FskProfile::tx_rx_for_role(ModemPreset::Turbo4800, DuplexMode::FddMono, NodeRole::Caller);
-        let (tx_b_prof, rx_b_prof) =
-            FskProfile::tx_rx_for_role(ModemPreset::Turbo4800, DuplexMode::FddMono, NodeRole::Answerer);
-
-        let mut mod_a = CpfskModulator::new(tx_a_prof);
-        let mut mod_b = CpfskModulator::new(tx_b_prof);
-        let mut demod_a = CpfskDemodulator::new(rx_a_prof);
-        let mut demod_b = CpfskDemodulator::new(rx_b_prof);
-
-        let sig_a = mod_a.modulate_frame(FLAG_IPV4, &payload_a);
-        let sig_b = mod_b.modulate_frame(FLAG_IPV4, &payload_b);
-
-        // Sum both transmissions onto a single shared mono channel at the exact same time!
-        let len = sig_a.len().max(sig_b.len()) + 400;
-        let mut mono = vec![0.0f32; len];
-        for i in 0..sig_a.len() {
-            mono[50 + i] += sig_a[i] * 0.5;
-        }
-        for i in 0..sig_b.len() {
-            mono[63 + i] += sig_b[i] * 0.5;
-        }
-
-        let out_a = demod_a.process_samples(&mono);
-        let out_b = demod_b.process_samples(&mono);
-
-        assert_eq!(out_a.frames.len(), 1);
-        assert!(out_a.frames[0].crc_ok);
-        assert_eq!(out_a.frames[0].payload, payload_b);
-
-        assert_eq!(out_b.frames.len(), 1);
-        assert!(out_b.frames[0].crc_ok);
-        assert_eq!(out_b.frames[0].payload, payload_a);
-    }
-
-    #[test]
-    fn clock_drift_100ppm_tracking_over_mtu_frame() {
-        let payload: Vec<u8> = (0..576).map(|i| (i * 37) as u8).collect();
-        let profile = FskProfile::for_band(ModemPreset::Turbo4800, DuplexMode::StereoSplit, false);
-        let mut modulator = CpfskModulator::new(profile.clone());
-        let mut demod = CpfskDemodulator::new(profile);
-
-        let raw = modulator.modulate_frame(FLAG_IPV4, &payload);
-        // Resample by +100 ppm (linear interpolation) to simulate two independent sound cards.
+        let raw = tx.modulate_frame(FLAG_IPV4, &payload);
         let ratio = 1.0001_f64;
         let drifted_len = ((raw.len() as f64) / ratio) as usize;
-        let mut drifted = vec![0.0f32; 25];
+        let mut drifted = vec![0.0f32; 33];
         for i in 0..drifted_len {
             let src = i as f64 * ratio;
             let idx = src as usize;
@@ -856,9 +707,10 @@ mod tests {
             let s1 = raw[(idx + 1).min(raw.len() - 1)];
             drifted.push(s0 + (s1 - s0) * frac);
         }
-        drifted.extend(std::iter::repeat(0.0f32).take(400));
+        drifted.extend(std::iter::repeat_n(0.0f32, 400));
+        add_awgn(&mut drifted, 14.0, 202);
 
-        let out = demod.process_samples(&drifted);
+        let out = rx.process_samples(&drifted);
         assert_eq!(out.frames.len(), 1);
         assert!(out.frames[0].crc_ok);
         assert_eq!(out.frames[0].payload, payload);

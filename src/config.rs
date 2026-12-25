@@ -8,15 +8,15 @@ use std::path::PathBuf;
 #[command(
     name = "modem-tun",
     version,
-    about = "IP-over-Audio dial-up modem demo for macOS (utun + CPFSK + BlackHole + Dear ImGui)"
+    about = "IP-over-Audio authentic historical dial-up modem demo for macOS (Bell 103 / V.21 / Bell 202 / V.22 / V.22bis / V.29 / V.32)"
 )]
 pub struct CliArgs {
     /// Operating topology (defaults to single-Mac loopback when omitted).
     #[command(subcommand)]
     pub command: Option<ModeCommand>,
 
-    /// Modulation and bitrate preset.
-    #[arg(long, value_enum, default_value_t = ModemPreset::Turbo4800, global = true)]
+    /// Authentic Bell / ITU-T modulation standard preset.
+    #[arg(long, value_enum, default_value_t = ModemPreset::V29_9600, global = true)]
     pub preset: ModemPreset,
 
     /// Full-duplex channel isolation strategy.
@@ -27,7 +27,7 @@ pub struct CliArgs {
     #[arg(long, global = true)]
     pub device: Option<String>,
 
-    /// Enable low-volume speaker monitoring so modulated chirps are audible live.
+    /// Enable low-volume speaker monitoring so modulated audio is audible live.
     #[arg(long, default_value_t = false, global = true)]
     pub monitor: bool,
 
@@ -35,7 +35,11 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 0.18, global = true)]
     pub monitor_volume: f32,
 
-    /// Disable the retro dial-up handshake sound when connecting.
+    /// Handshake protocol mode (`auto`, `classic-v8-v34`, or `off`).
+    #[arg(long, value_enum, default_value_t = HandshakeStyle::Auto, global = true)]
+    pub handshake_style: HandshakeStyle,
+
+    /// Disable the modem handshake and go online immediately (alias for `--handshake-style off`).
     #[arg(long, default_value_t = false, global = true)]
     pub no_handshake: bool,
 
@@ -46,6 +50,10 @@ pub struct CliArgs {
     /// Simulated channel SNR in dB when Virtual Wire mode is active (>50 dB disables noise).
     #[arg(long, default_value_t = 28.0, global = true)]
     pub snr_db: f32,
+
+    /// Apply a simulated 300–3400 Hz PSTN analog telephone voiceband filter in Virtual Wire mode.
+    #[arg(long, default_value_t = false, global = true)]
+    pub pstn_filter: bool,
 
     /// Dry-run without creating macOS utun interfaces (usable without sudo).
     #[arg(long, default_value_t = false, global = true)]
@@ -107,17 +115,17 @@ pub enum NodeRole {
 impl NodeRole {
     pub fn label(self) -> &'static str {
         match self {
-            NodeRole::Caller => "Caller (Originate)",
-            NodeRole::Answerer => "Answerer (Callee)",
+            NodeRole::Caller => "Caller",
+            NodeRole::Answerer => "Answerer",
         }
     }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum DuplexMode {
-    /// Stereo channel isolation: Caller TX=Ch0/RX=Ch1, Answerer TX=Ch1/RX=Ch0 (ideal for BlackHole 2ch).
+    /// Stereo channel isolation: Caller TX=Ch0/RX=Ch1, Answerer TX=Ch1/RX=Ch0 (4-wire / BlackHole 2ch).
     StereoSplit,
-    /// Frequency-Division Duplex on a single shared mono channel (Bell 103 style, works over air).
+    /// Frequency-Division Duplex on a single shared mono channel (Bell 103 / V.21 / V.22 / V.22bis).
     FddMono,
 }
 
@@ -126,74 +134,127 @@ impl DuplexMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            DuplexMode::StereoSplit => "Stereo Split (Ch0 / Ch1)",
-            DuplexMode::FddMono => "FDD Mono (Dual-Band)",
+            DuplexMode::StereoSplit => "Stereo Split (4-Wire)",
+            DuplexMode::FddMono => "FDD Mono (2-Wire)",
         }
     }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ModemPreset {
-    /// 300 bps BFSK (1960s Bell 103 acoustic coupler vibe).
-    Retro300,
-    /// 1200 bps BFSK (1980s Bell 202 / V.23 vibe).
-    Classic1200,
-    /// 2400 bps BFSK (fast binary FSK).
-    Fast2400,
-    /// 4800 bps 4-FSK (default balanced dial-up experience).
-    Turbo4800,
-    /// 9600 bps 4-FSK (high-speed digital virtual cable mode, Stereo Split only).
-    Hyper9600,
+pub enum HandshakeStyle {
+    /// Era-authentic handshake matching the selected standard (Bell 103, V.22bis, V.32, or V.8+V.34 for V.29).
+    #[value(name = "auto")]
+    Auto,
+    /// Force the full iconic ITU-T V.8 + V.34 handshake (ANSam, V.21 CM/JM, 21-tone L1/L2 comb, TRN).
+    #[value(name = "classic-v8-v34")]
+    ClassicV8V34,
+    /// Skip handshake and transition directly to ONLINE data mode.
+    #[value(name = "off")]
+    Off,
 }
 
-impl ModemPreset {
-    pub const ALL: [ModemPreset; 5] = [
-        ModemPreset::Retro300,
-        ModemPreset::Classic1200,
-        ModemPreset::Fast2400,
-        ModemPreset::Turbo4800,
-        ModemPreset::Hyper9600,
+impl HandshakeStyle {
+    pub const ALL: [HandshakeStyle; 3] = [
+        HandshakeStyle::Auto,
+        HandshakeStyle::ClassicV8V34,
+        HandshakeStyle::Off,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            ModemPreset::Retro300 => "retro-300 (300 bps BFSK)",
-            ModemPreset::Classic1200 => "classic-1200 (1200 bps BFSK)",
-            ModemPreset::Fast2400 => "fast-2400 (2400 bps BFSK)",
-            ModemPreset::Turbo4800 => "turbo-4800 (4800 bps 4-FSK)",
-            ModemPreset::Hyper9600 => "hyper-9600 (9600 bps 4-FSK)",
+            HandshakeStyle::Auto => "Auto (By Standard)",
+            HandshakeStyle::ClassicV8V34 => "Classic V.8 + V.34",
+            HandshakeStyle::Off => "Off (Instant)",
+        }
+    }
+}
+
+/// Authentic historical PSTN dial-up modem standards (all operating within 300–3400 Hz).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ModemPreset {
+    /// Bell 103 (1962): 300 bps FDD BFSK (1070/1270 Hz & 2025/2225 Hz).
+    #[value(name = "bell103")]
+    Bell103,
+    /// ITU-T V.21 (1964): 300 bps FDD BFSK (980/1180 Hz & 1650/1850 Hz).
+    #[value(name = "v21")]
+    V21,
+    /// Bell 202 (1976): 1200 bps BFSK (1200/2200 Hz, APRS / minimodem 1200).
+    #[value(name = "bell202")]
+    Bell202,
+    /// ITU-T V.22 (1980): 1200 bps FDD 4-DPSK (600 Bd, 1200/2400 Hz, RRC alpha=0.75).
+    #[value(name = "v22")]
+    V22,
+    /// ITU-T V.22bis (1984): 2400 bps FDD 16-QAM (600 Bd, 1200/2400 Hz, RRC alpha=0.75).
+    #[value(name = "v22bis")]
+    V22bis,
+    /// ITU-T V.32 (4800): 4800 bps QPSK (2400 Bd, 1800 Hz, RRC alpha=0.25).
+    #[value(name = "v32-4800")]
+    V32_4800,
+    /// ITU-T V.29 (1976): 9600 bps 16-Star QAM (2400 Bd, 1700 Hz, RRC alpha=0.25).
+    #[value(name = "v29-9600")]
+    V29_9600,
+    /// ITU-T V.32 (9600): 9600 bps 16-QAM (2400 Bd, 1800 Hz, RRC alpha=0.25).
+    #[value(name = "v32-9600")]
+    V32_9600,
+}
+
+impl ModemPreset {
+    pub const ALL: [ModemPreset; 8] = [
+        ModemPreset::Bell103,
+        ModemPreset::V21,
+        ModemPreset::Bell202,
+        ModemPreset::V22,
+        ModemPreset::V22bis,
+        ModemPreset::V32_4800,
+        ModemPreset::V29_9600,
+        ModemPreset::V32_9600,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ModemPreset::Bell103 => "Bell 103 (300 bps BFSK)",
+            ModemPreset::V21 => "V.21 (300 bps BFSK)",
+            ModemPreset::Bell202 => "Bell 202 (1200 bps BFSK)",
+            ModemPreset::V22 => "V.22 (1200 bps 4-DPSK)",
+            ModemPreset::V22bis => "V.22bis (2400 bps 16-QAM)",
+            ModemPreset::V32_4800 => "V.32 (4800 bps QPSK)",
+            ModemPreset::V29_9600 => "V.29 (9600 bps 16-Star)",
+            ModemPreset::V32_9600 => "V.32 (9600 bps 16-QAM)",
         }
     }
 
     pub fn bitrate_bps(self) -> u32 {
         match self {
-            ModemPreset::Retro300 => 300,
-            ModemPreset::Classic1200 => 1200,
-            ModemPreset::Fast2400 => 2400,
-            ModemPreset::Turbo4800 => 4800,
-            ModemPreset::Hyper9600 => 9600,
+            ModemPreset::Bell103 | ModemPreset::V21 => 300,
+            ModemPreset::Bell202 | ModemPreset::V22 => 1200,
+            ModemPreset::V22bis => 2400,
+            ModemPreset::V32_4800 => 4800,
+            ModemPreset::V29_9600 | ModemPreset::V32_9600 => 9600,
         }
     }
 
     pub fn baud_rate(self) -> u32 {
         match self {
-            ModemPreset::Retro300 => 300,
-            ModemPreset::Classic1200 => 1200,
-            ModemPreset::Fast2400 => 2400,
-            ModemPreset::Turbo4800 => 2400,
-            ModemPreset::Hyper9600 => 4800,
+            ModemPreset::Bell103 | ModemPreset::V21 => 300,
+            ModemPreset::V22 | ModemPreset::V22bis => 600,
+            ModemPreset::Bell202 => 1200,
+            ModemPreset::V32_4800 | ModemPreset::V29_9600 | ModemPreset::V32_9600 => 2400,
         }
     }
 
-    pub fn bits_per_symbol(self) -> usize {
-        match self {
-            ModemPreset::Retro300 | ModemPreset::Classic1200 | ModemPreset::Fast2400 => 1,
-            ModemPreset::Turbo4800 | ModemPreset::Hyper9600 => 2,
-        }
+    pub fn is_fsk(self) -> bool {
+        matches!(
+            self,
+            ModemPreset::Bell103 | ModemPreset::V21 | ModemPreset::Bell202
+        )
     }
 
+    /// True for standards that natively divide Caller/Answerer into non-overlapping FDD bands.
     pub fn supports_fdd_mono(self) -> bool {
-        !matches!(self, ModemPreset::Hyper9600)
+        matches!(
+            self,
+            ModemPreset::Bell103 | ModemPreset::V21 | ModemPreset::V22 | ModemPreset::V22bis
+        )
     }
 }
 
@@ -209,9 +270,10 @@ pub struct AppConfig {
     pub preferred_device: Option<String>,
     pub monitor_enabled: bool,
     pub monitor_volume: f32,
-    pub handshake_enabled: bool,
+    pub handshake_style: HandshakeStyle,
     pub virtual_wire: bool,
     pub snr_db: f32,
+    pub pstn_filter: bool,
     pub no_tun: bool,
     pub filter_multicast: bool,
     pub mtu: u16,
@@ -253,6 +315,12 @@ impl AppConfig {
             duplex = DuplexMode::StereoSplit;
         }
 
+        let handshake_style = if cli.no_handshake {
+            HandshakeStyle::Off
+        } else {
+            cli.handshake_style
+        };
+
         Self {
             is_loopback,
             node_role,
@@ -263,9 +331,10 @@ impl AppConfig {
             preferred_device: cli.device,
             monitor_enabled: cli.monitor,
             monitor_volume: cli.monitor_volume.clamp(0.0, 1.0),
-            handshake_enabled: !cli.no_handshake,
+            handshake_style,
             virtual_wire: cli.virtual_wire,
             snr_db: cli.snr_db.clamp(0.0, 60.0),
+            pstn_filter: cli.pstn_filter,
             no_tun: cli.no_tun,
             filter_multicast: !cli.no_filter,
             mtu: cli.mtu.clamp(256, 1500),

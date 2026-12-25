@@ -323,3 +323,366 @@ pub fn run_gui(engine: ModemEngine) -> Result<(), String> {
         .run_app(&mut app)
         .map_err(|e| format!("Event loop exited with error: {}", e))
 }
+
+#[cfg(test)]
+mod ui_snapshot_tests {
+    use super::*;
+    use crate::config::{AppConfig, CliArgs, DuplexMode, ModemPreset};
+    use clap::Parser;
+    use crate::dsp::SAMPLE_RATE;
+    use crate::gui::dashboard::LayoutPreset;
+    use crate::telemetry::{ConstellationPoint, LinkState};
+    use std::path::Path;
+
+    fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+        for y in 0..height as usize {
+            raw.push(0u8); // Filter type 0 (None)
+            let row_start = y * width as usize * 4;
+            raw.extend_from_slice(&rgba[row_start..row_start + width as usize * 4]);
+        }
+
+        // Zlib wrapper with uncompressed DEFLATE stored blocks.
+        let mut zlib = Vec::with_capacity(raw.len() + (raw.len() / 65535 + 1) * 5 + 6);
+        zlib.push(0x78);
+        zlib.push(0x01);
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let chunk_len = (raw.len() - offset).min(65535);
+            let is_last = offset + chunk_len >= raw.len();
+            zlib.push(if is_last { 0x01 } else { 0x00 });
+            let len16 = chunk_len as u16;
+            zlib.extend_from_slice(&len16.to_le_bytes());
+            zlib.extend_from_slice(&(!len16).to_le_bytes());
+            zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
+            offset += chunk_len;
+        }
+        // Adler-32 checksum
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in &raw {
+            s1 = (s1 + b as u32) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        zlib.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+
+        fn push_chunk(out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ctype);
+            out.extend_from_slice(data);
+            let mut h = crc32fast::Hasher::new();
+            h.update(ctype);
+            h.update(data);
+            out.extend_from_slice(&h.finalize().to_be_bytes());
+        }
+
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"IDAT", &zlib);
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn render_dashboard_to_png(
+        engine: &mut ModemEngine,
+        state: &mut DashboardState,
+        width: u32,
+        height: u32,
+        out_path: &Path,
+    ) {
+        let mut imgui = Context::create();
+        imgui.set_ini_filename(None);
+        {
+            let io = imgui.io_mut();
+            io.config_flags |= ConfigFlags::DOCKING_ENABLE;
+            io.config_docking_with_shift = false;
+            io.config_docking_always_tab_bar = false;
+            io.display_size = [width as f32, height as f32];
+            io.display_framebuffer_scale = [1.0, 1.0];
+        }
+        apply_el_amber_theme(imgui.style_mut());
+        let _ = configure_fonts(&mut imgui, None, false, 1.0);
+
+        // Build CPU-side RGBA32 font atlas texture once.
+        let (atlas_w, atlas_h, atlas_rgba) = {
+            let tex = imgui.fonts().build_rgba32_texture();
+            (tex.width as usize, tex.height as usize, tex.data.to_vec())
+        };
+
+        // Run 3 warm-up frames so DockBuilder commits split geometry and auto-scroll settles.
+        for _ in 0..3 {
+            imgui
+                .io_mut()
+                .update_delta_time(std::time::Duration::from_millis(16));
+            let ui = imgui.frame();
+            render_dashboard(ui, engine, state);
+            let _ = imgui.render();
+        }
+
+        imgui
+            .io_mut()
+            .update_delta_time(std::time::Duration::from_millis(16));
+        let ui = imgui.frame();
+        render_dashboard(ui, engine, state);
+        let draw_data = imgui.render();
+
+        // Clear framebuffer with our EL dark amber-black background.
+        let w = width as usize;
+        let h = height as usize;
+        let mut fb = vec![0u8; w * h * 4];
+        for px in fb.chunks_exact_mut(4) {
+            px[0] = 5;
+            px[1] = 3;
+            px[2] = 1;
+            px[3] = 255;
+        }
+
+        // Software rasterizer for Dear ImGui's 2D textured, vertex-colored, scissor-clipped triangles.
+        for draw_list in draw_data.draw_lists() {
+            let vtx = draw_list.vtx_buffer();
+            let idx = draw_list.idx_buffer();
+            for cmd in draw_list.commands() {
+                let imgui::DrawCmd::Elements { count, cmd_params } = cmd else {
+                    continue;
+                };
+                let [cx0, cy0, cx1, cy1] = cmd_params.clip_rect;
+                let clip_min_x = (cx0.floor() as isize).clamp(0, w as isize) as usize;
+                let clip_min_y = (cy0.floor() as isize).clamp(0, h as isize) as usize;
+                let clip_max_x = (cx1.ceil() as isize).clamp(0, w as isize) as usize;
+                let clip_max_y = (cy1.ceil() as isize).clamp(0, h as isize) as usize;
+                if clip_min_x >= clip_max_x || clip_min_y >= clip_max_y {
+                    continue;
+                }
+
+                let idx_base = cmd_params.idx_offset;
+                let vtx_base = cmd_params.vtx_offset;
+                for tri in (0..count).step_by(3) {
+                    let v0 = vtx[vtx_base + idx[idx_base + tri] as usize];
+                    let v1 = vtx[vtx_base + idx[idx_base + tri + 1] as usize];
+                    let v2 = vtx[vtx_base + idx[idx_base + tri + 2] as usize];
+
+                    let min_x = v0.pos[0]
+                        .min(v1.pos[0])
+                        .min(v2.pos[0])
+                        .floor()
+                        .max(clip_min_x as f32) as usize;
+                    let max_x = v0.pos[0]
+                        .max(v1.pos[0])
+                        .max(v2.pos[0])
+                        .ceil()
+                        .min(clip_max_x as f32) as usize;
+                    let min_y = v0.pos[1]
+                        .min(v1.pos[1])
+                        .min(v2.pos[1])
+                        .floor()
+                        .max(clip_min_y as f32) as usize;
+                    let max_y = v0.pos[1]
+                        .max(v1.pos[1])
+                        .max(v2.pos[1])
+                        .ceil()
+                        .min(clip_max_y as f32) as usize;
+                    if min_x >= max_x || min_y >= max_y {
+                        continue;
+                    }
+
+                    let edge = |ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32| {
+                        (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+                    };
+                    let area = edge(
+                        v0.pos[0], v0.pos[1], v1.pos[0], v1.pos[1], v2.pos[0], v2.pos[1],
+                    );
+                    if area.abs() < 1e-6 {
+                        continue;
+                    }
+                    let inv_area = 1.0 / area;
+
+                    for py_i in min_y..max_y {
+                        let py = py_i as f32 + 0.5;
+                        for px_i in min_x..max_x {
+                            let px = px_i as f32 + 0.5;
+                            let w0 = edge(v1.pos[0], v1.pos[1], v2.pos[0], v2.pos[1], px, py)
+                                * inv_area;
+                            let w1 = edge(v2.pos[0], v2.pos[1], v0.pos[0], v0.pos[1], px, py)
+                                * inv_area;
+                            let w2 = 1.0 - w0 - w1;
+                            if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                                continue;
+                            }
+
+                            let u = (w0 * v0.uv[0] + w1 * v1.uv[0] + w2 * v2.uv[0]).clamp(0.0, 1.0);
+                            let v = (w0 * v0.uv[1] + w1 * v1.uv[1] + w2 * v2.uv[1]).clamp(0.0, 1.0);
+                            let tx = ((u * atlas_w as f32) as usize).min(atlas_w - 1);
+                            let ty = ((v * atlas_h as f32) as usize).min(atlas_h - 1);
+                            let t_off = (ty * atlas_w + tx) * 4;
+
+                            let cr = w0 * v0.col[0] as f32
+                                + w1 * v1.col[0] as f32
+                                + w2 * v2.col[0] as f32;
+                            let cg = w0 * v0.col[1] as f32
+                                + w1 * v1.col[1] as f32
+                                + w2 * v2.col[1] as f32;
+                            let cb = w0 * v0.col[2] as f32
+                                + w1 * v1.col[2] as f32
+                                + w2 * v2.col[2] as f32;
+                            let ca = w0 * v0.col[3] as f32
+                                + w1 * v1.col[3] as f32
+                                + w2 * v2.col[3] as f32;
+
+                            let sr = cr * (atlas_rgba[t_off] as f32 / 255.0);
+                            let sg = cg * (atlas_rgba[t_off + 1] as f32 / 255.0);
+                            let sb = cb * (atlas_rgba[t_off + 2] as f32 / 255.0);
+                            let sa = (ca / 255.0) * (atlas_rgba[t_off + 3] as f32 / 255.0);
+                            if sa <= 0.001 {
+                                continue;
+                            }
+
+                            let p_off = (py_i * w + px_i) * 4;
+                            let inv_a = 1.0 - sa;
+                            fb[p_off] = (sr * sa + fb[p_off] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+                            fb[p_off + 1] =
+                                (sg * sa + fb[p_off + 1] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+                            fb[p_off + 2] =
+                                (sb * sa + fb[p_off + 2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
+                            fb[p_off + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+
+        let png = encode_png_rgba(width, height, &fb);
+        std::fs::write(out_path, png).expect("Failed to write snapshot PNG");
+    }
+
+    fn build_populated_engine(preset: ModemPreset, duplex: DuplexMode) -> ModemEngine {
+        let mut cfg = AppConfig::from_cli(CliArgs::parse_from(["modem-tun"]));
+        cfg.preset = preset;
+        cfg.duplex = duplex;
+        cfg.virtual_wire = true;
+        cfg.no_tun = true;
+        let engine = ModemEngine::new(cfg);
+
+        engine.telemetry.set_link_state(LinkState::Online);
+        engine
+            .telemetry
+            .set_active_backend("BlackHole 2ch (48kHz)");
+        engine.telemetry.update_node(false, |n| {
+            n.interface_name = "utun5".to_string();
+            n.carrier_detect = true;
+            n.measured_snr_db = Some(34.2);
+            n.sync_locks = 42;
+            n.tx_bps = 4820.0;
+            n.rx_bps = 9120.0;
+        });
+        engine.telemetry.update_node(true, |n| {
+            n.interface_name = "utun6".to_string();
+            n.carrier_detect = true;
+            n.measured_snr_db = Some(33.8);
+            n.sync_locks = 41;
+            n.tx_bps = 9120.0;
+            n.rx_bps = 4820.0;
+        });
+
+        // Feed realistic modulated tones into oscilloscope & FFT buffers.
+        let spec_low = engine.visual_spec(false);
+        let spec_high = engine.visual_spec(true);
+        let f0 = spec_low.marker_freqs_hz[0];
+        let f1 = spec_high.marker_freqs_hz[0];
+        let mut ch0 = Vec::with_capacity(2048);
+        let mut ch1 = Vec::with_capacity(2048);
+        for n in 0..2048 {
+            let t = n as f32 / SAMPLE_RATE as f32;
+            ch0.push(0.62 * (std::f32::consts::TAU * f0 * t).sin());
+            ch1.push(0.55 * (std::f32::consts::TAU * f1 * t).sin());
+        }
+        engine.telemetry.push_waveform(0, &ch0);
+        engine.telemetry.push_waveform(1, &ch1);
+
+        // Populate constellation around ideal targets.
+        let mut pts = Vec::new();
+        for (i, &(tx, ty, _)) in spec_low.constellation_targets.iter().enumerate() {
+            for k in 0..8 {
+                let jitter = ((i * 7 + k * 13) % 11) as f32 * 0.008 - 0.04;
+                let jitter2 = ((i * 11 + k * 5) % 11) as f32 * 0.008 - 0.04;
+                pts.push(ConstellationPoint {
+                    x: tx + jitter,
+                    y: ty + jitter2,
+                    symbol: (i % 4) as u8,
+                    evm: (jitter.hypot(jitter2) * 1.5).min(0.3),
+                });
+            }
+        }
+        engine
+            .telemetry
+            .update_node(false, |n| n.push_constellation(&pts));
+        engine
+            .telemetry
+            .update_node(true, |n| n.push_constellation(&pts));
+
+        // Populate 40 packet rows so the Packets table scrolls past its viewport.
+        for i in 0..40 {
+            let dir = if i % 2 == 0 { "A -> B" } else { "B -> A" };
+            let ok = i != 17;
+            engine.telemetry.record_packet(
+                dir,
+                if ok { "TCP" } else { "CRC-ERR" },
+                if ok {
+                    format!("10.66.1.1:8080 -> 10.66.0.1:50535 seq={}", i * 512)
+                } else {
+                    "Corrupted frame".to_string()
+                },
+                if i % 2 == 0 { 72 } else { 576 },
+                if i % 2 == 0 { 93.0 } else { 513.0 },
+                ok,
+            );
+            engine
+                .telemetry
+                .update_node(i % 2 == 1, |n| n.record_tx(576));
+            engine
+                .telemetry
+                .update_node(i % 2 == 0, |n| n.record_rx_ok(576));
+        }
+
+        for i in 0..18 {
+            engine
+                .telemetry
+                .push_log(format!("[{:02}] Modem link active ({})", i, preset.label()));
+        }
+        engine
+    }
+
+    #[test]
+    fn dump_ui_snapshots_when_requested() {
+        let Ok(dir) = std::env::var("MODEM_TUN_DUMP_UI_DIR") else {
+            return;
+        };
+        let dir_path = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir_path).unwrap();
+
+        let cases: &[(&str, ModemPreset, DuplexMode, u32, u32, bool, bool, Option<LayoutPreset>)] = &[
+            ("01_v21_default.png", ModemPreset::V21, DuplexMode::FddMono, 1420, 900, true, false, None),
+            ("02_bell103_default.png", ModemPreset::Bell103, DuplexMode::FddMono, 1420, 900, true, false, None),
+            ("03_v32_9600_default.png", ModemPreset::V32_9600, DuplexMode::StereoSplit, 1420, 900, true, false, None),
+            ("04_v21_24k_narrow_help.png", ModemPreset::V21, DuplexMode::FddMono, 1024, 680, false, true, None),
+            ("05_v29_signal_focus.png", ModemPreset::V29_9600, DuplexMode::StereoSplit, 1420, 900, true, false, Some(LayoutPreset::SignalAnalyzerFocus)),
+            ("06_v21_24k_fft_zoomout.png", ModemPreset::V21, DuplexMode::FddMono, 1420, 900, false, false, None),
+        ];
+
+        for &(fname, preset, duplex, w, h, fft_zoom, show_help, layout_override) in cases {
+            let mut engine = build_populated_engine(preset, duplex);
+            let mut state = DashboardState::default();
+            state.fft_voiceband_zoom = fft_zoom;
+            state.show_help = show_help;
+            if let Some(lp) = layout_override {
+                state.layout_initialized = true;
+                state.pending_layout_reset = Some(lp);
+            }
+            render_dashboard_to_png(&mut engine, &mut state, w, h, &dir_path.join(fname));
+        }
+    }
+}

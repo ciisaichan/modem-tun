@@ -18,8 +18,6 @@ pub struct AudioEndpoints {
     pub tx_ch0: HeapProd<f32>,
     /// Channel 1 TX producer (Answerer TX).
     pub tx_ch1: HeapProd<f32>,
-    /// Optional monitor-only audio producer (used for retro dial-up handshake SFX).
-    pub monitor_extra_tx: HeapProd<f32>,
     /// Channel 0 RX consumer (captured audio from Ch 0 -> Answerer RX).
     pub rx_ch0: HeapCons<f32>,
     /// Channel 1 RX consumer (captured audio from Ch 1 -> Caller RX).
@@ -32,15 +30,32 @@ pub struct LiveAudioParams {
     pub monitor_enabled: Arc<AtomicBool>,
     pub monitor_volume_bits: Arc<AtomicU32>,
     pub snr_db_bits: Arc<AtomicU32>,
+    pub pstn_filter_enabled: Arc<AtomicBool>,
 }
 
 impl LiveAudioParams {
-    pub fn new(monitor_enabled: bool, monitor_volume: f32, snr_db: f32) -> Self {
+    pub fn new(
+        monitor_enabled: bool,
+        monitor_volume: f32,
+        snr_db: f32,
+        pstn_filter_enabled: bool,
+    ) -> Self {
         Self {
             monitor_enabled: Arc::new(AtomicBool::new(monitor_enabled)),
             monitor_volume_bits: Arc::new(AtomicU32::new(monitor_volume.clamp(0.0, 1.0).to_bits())),
             snr_db_bits: Arc::new(AtomicU32::new(snr_db.clamp(0.0, 60.0).to_bits())),
+            pstn_filter_enabled: Arc::new(AtomicBool::new(pstn_filter_enabled)),
         }
+    }
+
+    pub fn get_pstn_filter(&self) -> bool {
+        self.pstn_filter_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_pstn_filter(&self, v: bool) {
+        self.pstn_filter_enabled
+            .store(v, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn get_monitor_enabled(&self) -> bool {
@@ -83,9 +98,9 @@ impl LiveAudioParams {
 }
 
 /// Helper allocating the paired lock-free SPSC queues between audio callbacks and DSP workers.
+#[allow(clippy::type_complexity)]
 pub(crate) fn allocate_ring_pairs() -> (
     AudioEndpoints,
-    HeapCons<f32>,
     HeapCons<f32>,
     HeapCons<f32>,
     HeapProd<f32>,
@@ -93,18 +108,16 @@ pub(crate) fn allocate_ring_pairs() -> (
 ) {
     let (tx0_p, tx0_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY).split();
     let (tx1_p, tx1_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY).split();
-    let (mon_p, mon_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY * 2).split();
     let (rx0_p, rx0_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY).split();
     let (rx1_p, rx1_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY).split();
 
     let endpoints = AudioEndpoints {
         tx_ch0: tx0_p,
         tx_ch1: tx1_p,
-        monitor_extra_tx: mon_p,
         rx_ch0: rx0_c,
         rx_ch1: rx1_c,
     };
-    (endpoints, tx0_c, tx1_c, mon_c, rx0_p, rx1_p)
+    (endpoints, tx0_c, tx1_c, rx0_p, rx1_p)
 }
 
 /// Active running audio backend handle; dropping it cleanly stops streams / threads.

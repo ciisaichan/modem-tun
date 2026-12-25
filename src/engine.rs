@@ -1,11 +1,11 @@
-//! Modem runtime engine coordinating `utun` interfaces, CPFSK TX/RX workers, audio backends,
-//! retro dial-up handshake playback, and live telemetry updates.
+//! Modem runtime engine coordinating `utun` interfaces, real two-way over-audio handshaking,
+//! CPFSK / QAM TX/RX workers, audio backends, and live telemetry updates.
 
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use ringbuf::traits::{Consumer, Producer};
@@ -13,10 +13,12 @@ use ringbuf::traits::{Consumer, Producer};
 use crate::audio::coreaudio::{list_audio_devices, start_coreaudio, AudioDeviceInventory};
 use crate::audio::virtual_wire::start_virtual_wire;
 use crate::audio::{ActiveAudioHandle, LiveAudioParams};
-use crate::config::{AppConfig, DuplexMode, NodeRole};
+use crate::config::{AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole};
 use crate::dsp::framing::{summarize_packet, FLAG_IPV4, FLAG_TEST};
-use crate::dsp::fsk::{CpfskDemodulator, CpfskModulator, FskProfile};
-use crate::dsp::handshake::{synthesize_dialup_handshake, DIAL_NUMBER};
+use crate::dsp::handshake::{run_answerer_handshake, run_caller_handshake};
+use crate::dsp::modem::{
+    build_tx_rx_modems, visual_spec, ModemDemodulator, ModemModulator, ModemVisualSpec,
+};
 use crate::net::nat::LoopbackNatRule;
 use crate::net::utun::UtunDevice;
 use crate::telemetry::{LinkState, NodeTelemetry, SharedTelemetry};
@@ -33,7 +35,6 @@ struct RunningSession {
     _audio: ActiveAudioHandle,
     tx_a_sender: Sender<TxPacket>,
     tx_b_sender: Option<Sender<TxPacket>>,
-    handshake_trigger: Sender<()>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -65,24 +66,26 @@ impl ModemEngine {
             config.monitor_enabled,
             config.monitor_volume,
             config.snr_db,
+            config.pstn_filter,
         );
         let filter_multicast = Arc::new(AtomicBool::new(config.filter_multicast));
         let devices = list_audio_devices();
 
         telemetry.push_log(format!(
-            "modem-tun initialized | mode={} | preset={} | duplex={}",
+            "modem-tun ready | mode={} | preset={} | duplex={} | handshake={}",
             if config.is_loopback {
                 "loopback"
             } else {
                 config.node_role.label()
             },
             config.preset.label(),
-            config.duplex.label()
+            config.duplex.label(),
+            config.handshake_style.label()
         ));
 
         if !devices.duplex_devices.is_empty() {
             telemetry.push_log(format!(
-                "Detected duplex audio devices: {}",
+                "Duplex audio devices: {}",
                 devices.duplex_devices.join(", ")
             ));
         }
@@ -110,15 +113,17 @@ impl ModemEngine {
         self.session.is_some()
     }
 
-    /// Dial, open audio & `utun` interfaces, optionally play the retro handshake, and bring link online.
+    /// Dial, open audio & `utun` interfaces, run the live two-way acoustic handshake, and bring link online.
     pub fn connect(&mut self) -> Result<(), String> {
         self.hang_up();
 
-        // Enforce stereo split for Hyper9600 (9600 bps uses full 0..20 kHz band).
+        // Enforce Stereo Split (4-wire) for full-voiceband standards (Bell 202, V.29, V.32).
         if self.config.duplex == DuplexMode::FddMono && !self.config.preset.supports_fdd_mono() {
             self.config.duplex = DuplexMode::StereoSplit;
-            self.telemetry
-                .push_log("Switched duplex mode to Stereo Split (required for hyper-9600)");
+            self.telemetry.push_log(format!(
+                "Switched duplex to Stereo Split (required for {})",
+                self.config.preset.label()
+            ));
         }
 
         let (mut node_a_tel, mut node_b_tel) = build_initial_node_telemetry(&self.config);
@@ -126,7 +131,7 @@ impl ModemEngine {
         // 1. Open macOS utun interfaces unless running in --no-tun dry-run mode.
         let (utun_a, utun_b) = if self.config.no_tun {
             self.telemetry
-                .push_log("Dry-run (--no-tun): skipping utun creation; use Test Frame buttons to test audio DSP");
+                .push_log("Dry-run (--no-tun): skipping utun creation; use Test/Burst to test DSP");
             (None, None)
         } else if self.config.is_loopback {
             let a_local = Ipv4Addr::new(10, 66, 0, 1);
@@ -156,11 +161,10 @@ impl ModemEngine {
                     (Some(Arc::new(ua)), Some(Arc::new(ub)))
                 }
                 (Err(e), _) | (_, Err(e)) => {
-                    let msg = format!(
-                        "Could not open macOS utun interfaces ({}). Run with `sudo` for live IP routing, or continuing in --no-tun dry-run mode.",
+                    self.telemetry.push_log(format!(
+                        "Could not open macOS utun ({}). Continuing in dry-run mode (run with sudo for IP routing).",
                         e
-                    );
-                    self.telemetry.push_log(msg);
+                    ));
                     (None, None)
                 }
             }
@@ -189,11 +193,10 @@ impl ModemEngine {
                     (Some(Arc::new(ua)), None)
                 }
                 Err(e) => {
-                    let msg = format!(
-                        "Could not open utun ({}). Run with `sudo` for live IP routing; continuing in audio dry-run mode.",
+                    self.telemetry.push_log(format!(
+                        "Could not open utun ({}). Continuing in dry-run mode.",
                         e
-                    );
-                    self.telemetry.push_log(msg);
+                    ));
                     (None, None)
                 }
             }
@@ -205,7 +208,7 @@ impl ModemEngine {
         let (audio_handle, endpoints) = if self.config.virtual_wire {
             let (vw, eps) = start_virtual_wire(self.config.duplex, self.audio_params.clone(), true);
             self.telemetry.set_active_backend(vw.label.clone());
-            self.telemetry.push_log(format!("Audio backend started: {}", vw.label));
+            self.telemetry.push_log(format!("Audio: {}", vw.label));
             (ActiveAudioHandle::VirtualWire(vw), eps)
         } else {
             let (ca, eps) = start_coreaudio(
@@ -214,11 +217,9 @@ impl ModemEngine {
                 self.audio_params.clone(),
             )?;
             self.telemetry.set_active_backend(ca.device_label.clone());
-            self.telemetry
-                .push_log(format!("Audio backend started: {}", ca.device_label));
+            self.telemetry.push_log(format!("Audio: {}", ca.device_label));
             if let Some(ref mon) = ca.monitor_label {
-                self.telemetry
-                    .push_log(format!("Speaker monitor output ready: {}", mon));
+                self.telemetry.push_log(format!("Monitor output: {}", mon));
             }
             (ActiveAudioHandle::CoreAudio(ca), eps)
         };
@@ -231,132 +232,68 @@ impl ModemEngine {
         } else {
             (None, None)
         };
-        let (hs_tx, hs_rx) = bounded::<()>(4);
 
-        let mut workers = Vec::new();
-
-        // 3. Handshake synthesizer / monitor player thread.
-        let mut mon_extra_tx = endpoints.monitor_extra_tx;
-        let stop_hs = stop.clone();
-        let tel_hs = self.telemetry.clone();
-        let play_initial_handshake = self.config.handshake_enabled;
-        let link_online_gate = Arc::new(AtomicBool::new(!play_initial_handshake));
-        let gate_hs = link_online_gate.clone();
-
-        if play_initial_handshake {
-            self.telemetry.set_link_state(LinkState::Handshaking);
-            let _ = hs_tx.try_send(());
-        } else {
+        let handshake_style = self.config.handshake_style;
+        if handshake_style == HandshakeStyle::Off {
             self.telemetry.set_link_state(LinkState::Online);
+            self.telemetry
+                .push_log("Handshake disabled - Link is ONLINE immediately");
+        } else if !self.config.is_loopback && self.config.node_role == NodeRole::Answerer {
+            self.telemetry.set_link_state(LinkState::WaitingForCall);
+            self.telemetry.set_handshake_stage("Waiting for DTMF");
+        } else {
+            self.telemetry.set_link_state(LinkState::Handshaking);
+            self.telemetry.set_handshake_stage("Initializing");
         }
 
-        workers.push(
-            thread::Builder::new()
-                .name("modem-handshake".to_string())
-                .spawn(move || {
-                    let sfx = synthesize_dialup_handshake();
-                    let mut first = true;
-                    while !stop_hs.load(Ordering::Relaxed) {
-                        match hs_rx.recv_timeout(Duration::from_millis(50)) {
-                            Ok(()) => {
-                                tel_hs.push_log(format!(
-                                    "Dialing {} (DTMF + V.25 + V.90 handshake)...",
-                                    DIAL_NUMBER
-                                ));
-                                let mut idx = 0;
-                                while idx < sfx.len() && !stop_hs.load(Ordering::Relaxed) {
-                                    let end = (idx + 480).min(sfx.len());
-                                    let chunk = &sfx[idx..end];
-                                    for &s in chunk {
-                                        while mon_extra_tx.try_push(s).is_err() {
-                                            if stop_hs.load(Ordering::Relaxed) {
-                                                break;
-                                            }
-                                            thread::sleep(Duration::from_millis(2));
-                                        }
-                                    }
-                                    idx = end;
-                                    thread::sleep(Duration::from_millis(9));
-                                }
-                                // Brief pause so the handshake tail clears the audio ring before carrier data starts.
-                                thread::sleep(Duration::from_millis(120));
-                                if first && !stop_hs.load(Ordering::Relaxed) {
-                                    first = false;
-                                    gate_hs.store(true, Ordering::Relaxed);
-                                    tel_hs.set_link_state(LinkState::Online);
-                                    tel_hs.push_log("CARRIER LOCKED - Link is ONLINE!");
-                                }
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                })
-                .expect("Failed to spawn handshake worker"),
-        );
+        let mut workers = Vec::new();
+        let preset = self.config.preset;
 
-        // 4. Spawn DSP + TUN workers according to topology.
+        // 3. Spawn per-node lifecycle workers (Handshake -> Online TX/RX).
         if self.config.is_loopback {
-            let (prof_a_tx, prof_a_rx) = FskProfile::tx_rx_for_role(
-                self.config.preset,
-                self.config.duplex,
+            let ready_count = Arc::new(AtomicUsize::new(0));
+            let failed_flag = Arc::new(AtomicBool::new(false));
+
+            // Node A (Caller): TX=Ch0, RX=Ch1
+            workers.push(spawn_node_lifecycle(
+                "node-a-lifecycle",
+                false,
                 NodeRole::Caller,
-            );
-            let (prof_b_tx, prof_b_rx) = FskProfile::tx_rx_for_role(
-                self.config.preset,
-                self.config.duplex,
-                NodeRole::Answerer,
-            );
-
-            // Node A TX -> Ch 0
-            workers.push(spawn_tx_worker(
-                "node-a-tx",
-                false,
-                0,
-                prof_a_tx,
-                tx_a_receiver,
-                endpoints.tx_ch0,
-                self.telemetry.clone(),
-                stop.clone(),
-                link_online_gate.clone(),
-            ));
-
-            // Node B TX -> Ch 1
-            workers.push(spawn_tx_worker(
-                "node-b-tx",
-                true,
-                1,
-                prof_b_tx,
-                tx_b_receiver.unwrap(),
-                endpoints.tx_ch1,
-                self.telemetry.clone(),
-                stop.clone(),
-                link_online_gate.clone(),
-            ));
-
-            // Node B RX <- Ch 0 (applies Loopback NAT A->B)
-            workers.push(spawn_rx_worker(
-                "node-b-rx",
-                true,
-                0,
-                "A -> B",
-                prof_b_rx,
-                endpoints.rx_ch0,
-                utun_b.clone(),
-                Some(LoopbackNatRule::for_node_b_rx()),
-                self.telemetry.clone(),
-                stop.clone(),
-            ));
-
-            // Node A RX <- Ch 1 (applies Loopback NAT B->A)
-            workers.push(spawn_rx_worker(
-                "node-a-rx",
-                false,
                 1,
                 "B -> A",
-                prof_a_rx,
+                preset,
+                handshake_style,
+                true,
+                endpoints.tx_ch0,
                 endpoints.rx_ch1,
+                tx_a_receiver,
                 utun_a.clone(),
                 Some(LoopbackNatRule::for_node_a_rx()),
+                ready_count.clone(),
+                2,
+                failed_flag.clone(),
+                self.telemetry.clone(),
+                stop.clone(),
+            ));
+
+            // Node B (Answerer): TX=Ch1, RX=Ch0
+            workers.push(spawn_node_lifecycle(
+                "node-b-lifecycle",
+                true,
+                NodeRole::Answerer,
+                0,
+                "A -> B",
+                preset,
+                handshake_style,
+                true,
+                endpoints.tx_ch1,
+                endpoints.rx_ch0,
+                tx_b_receiver.unwrap(),
+                utun_b.clone(),
+                Some(LoopbackNatRule::for_node_b_rx()),
+                ready_count,
+                2,
+                failed_flag,
                 self.telemetry.clone(),
                 stop.clone(),
             ));
@@ -384,37 +321,32 @@ impl ModemEngine {
                 ));
             }
         } else {
-            // Single-endpoint two-machine mode.
             let role = self.config.node_role;
-            let (prof_tx, prof_rx) =
-                FskProfile::tx_rx_for_role(self.config.preset, self.config.duplex, role);
-
-            let (tx_prod, rx_cons, tx_ch_idx, rx_ch_idx, rx_dir) = match role {
-                NodeRole::Caller => (endpoints.tx_ch0, endpoints.rx_ch1, 0, 1, "PEER -> CALLER"),
-                NodeRole::Answerer => (endpoints.tx_ch1, endpoints.rx_ch0, 1, 0, "PEER -> ANSWER"),
+            let (tx_prod, rx_cons, rx_ch_idx, rx_dir) = match role {
+                NodeRole::Caller => (endpoints.tx_ch0, endpoints.rx_ch1, 1, "PEER -> CALLER"),
+                NodeRole::Answerer => (endpoints.tx_ch1, endpoints.rx_ch0, 0, "PEER -> ANSWER"),
             };
 
-            workers.push(spawn_tx_worker(
-                "node-tx",
-                false,
-                tx_ch_idx,
-                prof_tx,
-                tx_a_receiver,
-                tx_prod,
-                self.telemetry.clone(),
-                stop.clone(),
-                link_online_gate.clone(),
-            ));
+            let ready_count = Arc::new(AtomicUsize::new(0));
+            let failed_flag = Arc::new(AtomicBool::new(false));
 
-            workers.push(spawn_rx_worker(
-                "node-rx",
+            workers.push(spawn_node_lifecycle(
+                "node-lifecycle",
                 false,
+                role,
                 rx_ch_idx,
                 rx_dir,
-                prof_rx,
+                preset,
+                handshake_style,
+                false,
+                tx_prod,
                 rx_cons,
+                tx_a_receiver,
                 utun_a.clone(),
-                None, // Transparent mode (no NAT) for two-machine operation.
+                None,
+                ready_count,
+                1,
+                failed_flag,
                 self.telemetry.clone(),
                 stop.clone(),
             ));
@@ -437,7 +369,6 @@ impl ModemEngine {
             _audio: audio_handle,
             tx_a_sender,
             tx_b_sender,
-            handshake_trigger: hs_tx,
             workers,
         });
 
@@ -451,18 +382,16 @@ impl ModemEngine {
             sess.shutdown();
             self.telemetry.set_link_state(LinkState::Idle);
             self.telemetry.set_active_backend("Disconnected");
-            self.telemetry.push_log("Link disconnected (ON-HOOK)");
+            self.telemetry.push_log("Link disconnected (IDLE)");
         }
     }
 
-    /// Trigger another playback of the retro dial-up handshake sound while connected.
-    pub fn replay_handshake(&self) {
-        if let Some(ref sess) = self.session {
-            let _ = sess.handshake_trigger.try_send(());
-        } else {
-            self.telemetry
-                .push_log("Dial & Connect first to play the handshake sound");
+    /// Hang up and trigger a fresh two-way over-audio handshake.
+    pub fn redial(&mut self) -> Result<(), String> {
+        if self.config.handshake_style == HandshakeStyle::Off {
+            self.config.handshake_style = HandshakeStyle::Auto;
         }
+        self.connect()
     }
 
     /// Inject a built-in test frame through the live audio modulator/demodulator pipeline.
@@ -472,6 +401,11 @@ impl ModemEngine {
                 .push_log("Cannot send test frame while link is IDLE");
             return;
         };
+        if self.telemetry.snapshot().link_state != LinkState::Online {
+            self.telemetry
+                .push_log("Wait until handshake completes (ONLINE) before sending test frames");
+            return;
+        }
         self.test_seq += 1;
         let payload = format!(
             "ATDT-PING #{} [{}] {:.0}bps",
@@ -501,33 +435,9 @@ impl ModemEngine {
         }
     }
 
-    /// Return the active RX FskProfile for Node A / Node B (used by GUI to render frequency guides & constellation targets).
-    pub fn active_rx_profile(&self, is_node_b: bool) -> FskProfile {
-        let role = if self.config.is_loopback {
-            if is_node_b {
-                NodeRole::Answerer
-            } else {
-                NodeRole::Caller
-            }
-        } else {
-            self.config.node_role
-        };
-        let (_tx, rx) = FskProfile::tx_rx_for_role(self.config.preset, self.config.duplex, role);
-        rx
-    }
-
-    pub fn active_tx_profile(&self, is_node_b: bool) -> FskProfile {
-        let role = if self.config.is_loopback {
-            if is_node_b {
-                NodeRole::Answerer
-            } else {
-                NodeRole::Caller
-            }
-        } else {
-            self.config.node_role
-        };
-        let (tx, _rx) = FskProfile::tx_rx_for_role(self.config.preset, self.config.duplex, role);
-        tx
+    /// Return visual specification for rendering FFT markers and Constellation targets.
+    pub fn visual_spec(&self, use_high_band: bool) -> ModemVisualSpec {
+        visual_spec(self.config.preset, use_high_band)
     }
 }
 
@@ -553,6 +463,134 @@ fn build_initial_node_telemetry(config: &AppConfig) -> (NodeTelemetry, Option<No
             None,
         )
     }
+}
+
+/// Runs the complete node lifecycle: live over-audio handshake -> seamless transition to TX/RX data workers.
+#[allow(clippy::too_many_arguments)]
+fn spawn_node_lifecycle(
+    thread_name: &'static str,
+    is_node_b: bool,
+    role: NodeRole,
+    rx_channel_idx: usize,
+    direction_label: &'static str,
+    preset: ModemPreset,
+    handshake_style: HandshakeStyle,
+    is_loopback: bool,
+    mut audio_tx: ringbuf::HeapProd<f32>,
+    mut audio_rx: ringbuf::HeapCons<f32>,
+    rx_packets: Receiver<TxPacket>,
+    utun: Option<Arc<UtunDevice>>,
+    nat_rule: Option<LoopbackNatRule>,
+    ready_count: Arc<AtomicUsize>,
+    expected_ready: usize,
+    failed_flag: Arc<AtomicBool>,
+    telemetry: SharedTelemetry,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            // 1. Live Two-Way Acoustic Handshake Phase.
+            if handshake_style != HandshakeStyle::Off {
+                let wait_timeout = if is_loopback {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(15)
+                };
+                let hs_res = match role {
+                    NodeRole::Caller => run_caller_handshake(
+                        preset,
+                        handshake_style,
+                        &mut audio_tx,
+                        &mut audio_rx,
+                        rx_channel_idx,
+                        &telemetry,
+                        &stop,
+                        wait_timeout,
+                    ),
+                    NodeRole::Answerer => run_answerer_handshake(
+                        preset,
+                        handshake_style,
+                        &mut audio_tx,
+                        &mut audio_rx,
+                        rx_channel_idx,
+                        is_node_b,
+                        &telemetry,
+                        &stop,
+                        wait_timeout,
+                    ),
+                };
+
+                match hs_res {
+                    Ok(_outcome) => {
+                        let done = ready_count.fetch_add(1, Ordering::SeqCst) + 1;
+                        if done >= expected_ready && !failed_flag.load(Ordering::Relaxed) {
+                            telemetry.clear_constellations();
+                            telemetry.set_link_state(LinkState::Online);
+                            telemetry.push_log(format!(
+                                "CARRIER LOCKED - Link ONLINE ({})",
+                                preset.label()
+                            ));
+                        }
+                    }
+                    Err(reason) => {
+                        if !stop.load(Ordering::Relaxed) {
+                            failed_flag.store(true, Ordering::SeqCst);
+                            telemetry.set_link_state(LinkState::NoCarrier);
+                            telemetry.update_node(is_node_b, |n| {
+                                n.err_led_until = Some(Instant::now() + Duration::from_secs(3));
+                            });
+                            telemetry.push_log(format!("NO CARRIER ({}): {}", role.label(), reason));
+                        }
+                        return;
+                    }
+                }
+
+                // Wait briefly for peer node in loopback mode so both enter data mode together.
+                let sync_deadline = Instant::now() + Duration::from_secs(3);
+                while ready_count.load(Ordering::SeqCst) < expected_ready {
+                    if stop.load(Ordering::Relaxed) || failed_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if Instant::now() > sync_deadline {
+                        break;
+                    }
+                    while audio_rx.try_pop().is_some() {}
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+
+            // Flush any stale packets queued during handshaking.
+            while rx_packets.try_recv().is_ok() {}
+            while audio_rx.try_pop().is_some() {}
+
+            // 2. Online Data Phase: hand audio_rx to a dedicated RX thread, run TX loop on this thread.
+            let (modulator, demodulator) = build_tx_rx_modems(preset, role);
+            let rx_handle = spawn_rx_data_worker(
+                &format!("{}-rx", thread_name),
+                is_node_b,
+                rx_channel_idx,
+                direction_label,
+                demodulator,
+                audio_rx,
+                utun,
+                nat_rule,
+                telemetry.clone(),
+                stop.clone(),
+            );
+
+            run_tx_data_loop(
+                is_node_b,
+                modulator,
+                rx_packets,
+                audio_tx,
+                telemetry,
+                stop,
+            );
+
+            let _ = rx_handle.join();
+        })
+        .expect("Failed to spawn node lifecycle thread")
 }
 
 fn spawn_utun_reader(
@@ -601,58 +639,42 @@ fn spawn_utun_reader(
         .expect("Failed to spawn utun reader thread")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_tx_worker(
-    thread_name: &str,
+fn run_tx_data_loop(
     is_node_b: bool,
-    _channel_idx: usize,
-    profile: FskProfile,
+    mut modulator: Box<dyn ModemModulator>,
     rx_packets: Receiver<TxPacket>,
     mut audio_tx: ringbuf::HeapProd<f32>,
     telemetry: SharedTelemetry,
     stop: Arc<AtomicBool>,
-    online_gate: Arc<AtomicBool>,
-) -> JoinHandle<()> {
-    thread::Builder::new()
-        .name(thread_name.to_string())
-        .spawn(move || {
-            let mut modulator = CpfskModulator::new(profile);
-            // Small inter-frame silence gap (6 ms = 288 samples) so demodulator cleanly resets between bursts.
-            let gap = vec![0.0f32; 288];
+) {
+    let gap = vec![0.0f32; 480];
+    while !stop.load(Ordering::Relaxed) {
+        match rx_packets.recv_timeout(Duration::from_millis(30)) {
+            Ok(pkt) => {
+                let depth = rx_packets.len();
+                telemetry.update_node(is_node_b, |n| {
+                    n.tx_queue_depth = depth;
+                    n.record_tx(pkt.payload.len());
+                });
 
-            while !stop.load(Ordering::Relaxed) {
-                if !online_gate.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-                match rx_packets.recv_timeout(Duration::from_millis(30)) {
-                    Ok(pkt) => {
-                        let depth = rx_packets.len();
-                        telemetry.update_node(is_node_b, |n| {
-                            n.tx_queue_depth = depth;
-                            n.record_tx(pkt.payload.len());
-                        });
-
-                        let samples = modulator.modulate_frame(pkt.flags, &pkt.payload);
-                        push_samples_blocking(&mut audio_tx, &samples, &stop);
-                        push_samples_blocking(&mut audio_tx, &gap, &stop);
-                    }
-                    Err(_) => {
-                        telemetry.update_node(is_node_b, |n| n.tx_queue_depth = 0);
-                    }
-                }
+                let samples = modulator.modulate_frame(pkt.flags, &pkt.payload);
+                push_samples_blocking(&mut audio_tx, &samples, &stop);
+                push_samples_blocking(&mut audio_tx, &gap, &stop);
             }
-        })
-        .expect("Failed to spawn TX worker")
+            Err(_) => {
+                telemetry.update_node(is_node_b, |n| n.tx_queue_depth = 0);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_rx_worker(
+fn spawn_rx_data_worker(
     thread_name: &str,
     is_node_b: bool,
     channel_idx: usize,
     direction_label: &'static str,
-    profile: FskProfile,
+    mut demod: Box<dyn ModemDemodulator>,
     mut audio_rx: ringbuf::HeapCons<f32>,
     utun: Option<Arc<UtunDevice>>,
     nat_rule: Option<LoopbackNatRule>,
@@ -662,7 +684,6 @@ fn spawn_rx_worker(
     thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
-            let mut demod = CpfskDemodulator::new(profile);
             let mut chunk = vec![0.0f32; 256];
 
             while !stop.load(Ordering::Relaxed) {
@@ -718,7 +739,8 @@ fn spawn_rx_worker(
                             }
                         }
 
-                        if frame.flags != FLAG_TEST {
+                        if frame.flags != FLAG_TEST && frame.flags != crate::dsp::framing::FLAG_CTRL
+                        {
                             if let Some(ref dev) = utun {
                                 if let Err(e) = dev.write_packet(frame.flags, &frame.payload) {
                                     telemetry.push_log(format!(
@@ -764,68 +786,281 @@ fn push_samples_blocking(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::ModemPreset;
     use crate::dsp::framing::FLAG_IPV4;
 
     #[test]
-    fn virtual_wire_full_stack_20_packets_lossless() {
-        let params = LiveAudioParams::new(false, 0.0, 45.0);
+    fn live_v8_v34_handshake_then_v29_data_over_virtual_wire() {
+        let params = LiveAudioParams::new(false, 0.0, 28.0, true);
         let (vw, eps) = start_virtual_wire(DuplexMode::StereoSplit, params, false);
 
-        let (prof_a_tx, prof_a_rx) =
-            FskProfile::tx_rx_for_role(ModemPreset::Turbo4800, DuplexMode::StereoSplit, NodeRole::Caller);
-        let (prof_b_tx, prof_b_rx) =
-            FskProfile::tx_rx_for_role(ModemPreset::Turbo4800, DuplexMode::StereoSplit, NodeRole::Answerer);
-
         let stop = Arc::new(AtomicBool::new(false));
-        let gate = Arc::new(AtomicBool::new(true));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
         let tel = SharedTelemetry::new(
             NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
             Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
         );
+        tel.set_link_state(LinkState::Handshaking);
 
         let (tx_a_s, tx_a_r) = bounded(32);
         let (tx_b_s, tx_b_r) = bounded(32);
 
-        let h1 = spawn_tx_worker("t1", false, 0, prof_a_tx, tx_a_r, eps.tx_ch0, tel.clone(), stop.clone(), gate.clone());
-        let h2 = spawn_tx_worker("t2", true, 1, prof_b_tx, tx_b_r, eps.tx_ch1, tel.clone(), stop.clone(), gate);
-        let h3 = spawn_rx_worker("r1", true, 0, "A->B", prof_b_rx, eps.rx_ch0, None, None, tel.clone(), stop.clone());
-        let h4 = spawn_rx_worker("r2", false, 1, "B->A", prof_a_rx, eps.rx_ch1, None, None, tel.clone(), stop.clone());
+        let ha = spawn_node_lifecycle(
+            "hs-a",
+            false,
+            NodeRole::Caller,
+            1,
+            "B->A",
+            ModemPreset::V29_9600,
+            HandshakeStyle::ClassicV8V34,
+            true,
+            eps.tx_ch0,
+            eps.rx_ch1,
+            tx_a_r,
+            None,
+            None,
+            ready.clone(),
+            2,
+            failed.clone(),
+            tel.clone(),
+            stop.clone(),
+        );
+        let hb = spawn_node_lifecycle(
+            "hs-b",
+            true,
+            NodeRole::Answerer,
+            0,
+            "A->B",
+            ModemPreset::V29_9600,
+            HandshakeStyle::ClassicV8V34,
+            true,
+            eps.tx_ch1,
+            eps.rx_ch0,
+            tx_b_r,
+            None,
+            None,
+            ready,
+            2,
+            failed,
+            tel.clone(),
+            stop.clone(),
+        );
 
-        // Send 6 packets each direction concurrently over real-time 48 kHz Virtual Wire.
-        for i in 0..6u8 {
-            let mut p = vec![0x45u8; 40];
+        // Wait up to 12 seconds for real-time 6.5s V.8+V.34 handshake to complete.
+        let start = Instant::now();
+        loop {
+            let snap = tel.snapshot();
+            if snap.link_state == LinkState::Online {
+                break;
+            }
+            if snap.link_state == LinkState::NoCarrier {
+                panic!("Handshake unexpectedly failed with NO CARRIER: {:?}", snap.logs);
+            }
+            if start.elapsed() > Duration::from_secs(12) {
+                panic!("Handshake timed out: stage={} logs={:?}", snap.handshake_stage, snap.logs);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // Verify both nodes measured real acoustic SNR during V.34 L1/L2 comb probing!
+        let snap_hs = tel.snapshot();
+        assert!(snap_hs.node_a.measured_snr_db.is_some());
+        assert!(snap_hs.node_b.as_ref().unwrap().measured_snr_db.is_some());
+
+        // Now send real IP packets over the negotiated V.29 9600 bps link.
+        let base_a = snap_hs.node_a.rx_packets;
+        let base_b = snap_hs.node_b.as_ref().unwrap().rx_packets;
+        for i in 0..3u8 {
+            let mut p = vec![0x45u8; 44];
             p[19] = i;
             tx_a_s.send(TxPacket { flags: FLAG_IPV4, payload: p.clone() }).unwrap();
             tx_b_s.send(TxPacket { flags: FLAG_IPV4, payload: p }).unwrap();
         }
 
-        // Wait up to 3.5 seconds for all 12 packets (6 each way) to arrive.
-        let start = std::time::Instant::now();
+        let data_start = Instant::now();
         loop {
             let snap = tel.snapshot();
-            let nb = snap.node_b.as_ref().unwrap();
-            if snap.node_a.rx_packets >= 6 && nb.rx_packets >= 6 {
+            if snap.node_a.rx_packets >= base_a + 3
+                && snap.node_b.as_ref().unwrap().rx_packets >= base_b + 3
+            {
                 break;
             }
-            if start.elapsed() > Duration::from_secs(4) {
-                panic!(
-                    "Timed out waiting for Virtual Wire packets: A_rx={}, B_rx={}, A_crc={}, B_crc={}",
-                    snap.node_a.rx_packets, nb.rx_packets, snap.node_a.crc_errors, nb.crc_errors
-                );
+            if data_start.elapsed() > Duration::from_secs(4) {
+                panic!("Post-handshake IP packets timed out");
             }
             thread::sleep(Duration::from_millis(25));
         }
 
         stop.store(true, Ordering::Relaxed);
-        let _ = h1.join();
-        let _ = h2.join();
-        let _ = h3.join();
-        let _ = h4.join();
+        let _ = ha.join();
+        let _ = hb.join();
         drop(vw);
 
-        let snap = tel.snapshot();
-        assert_eq!(snap.node_a.crc_errors, 0);
-        assert_eq!(snap.node_b.unwrap().crc_errors, 0);
+        let final_snap = tel.snapshot();
+        assert_eq!(final_snap.node_a.crc_errors, 0);
+        assert_eq!(final_snap.node_b.unwrap().crc_errors, 0);
+    }
+
+    #[test]
+    fn era_specific_v22bis_and_v32_handshakes_succeed() {
+        for (preset, duplex) in [
+            (ModemPreset::V22bis, DuplexMode::FddMono),
+            (ModemPreset::V32_9600, DuplexMode::StereoSplit),
+        ] {
+            let params = LiveAudioParams::new(false, 0.0, 35.0, true);
+            let (vw, eps) = start_virtual_wire(duplex, params, false);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicUsize::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let tel = SharedTelemetry::new(
+                NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+                Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+            );
+            tel.set_link_state(LinkState::Handshaking);
+
+            let (_tx_a_s, tx_a_r) = bounded(8);
+            let (_tx_b_s, tx_b_r) = bounded(8);
+
+            let ha = spawn_node_lifecycle(
+                "era-a",
+                false,
+                NodeRole::Caller,
+                1,
+                "B->A",
+                preset,
+                HandshakeStyle::Auto,
+                true,
+                eps.tx_ch0,
+                eps.rx_ch1,
+                tx_a_r,
+                None,
+                None,
+                ready.clone(),
+                2,
+                failed.clone(),
+                tel.clone(),
+                stop.clone(),
+            );
+            let hb = spawn_node_lifecycle(
+                "era-b",
+                true,
+                NodeRole::Answerer,
+                0,
+                "A->B",
+                preset,
+                HandshakeStyle::Auto,
+                true,
+                eps.tx_ch1,
+                eps.rx_ch0,
+                tx_b_r,
+                None,
+                None,
+                ready,
+                2,
+                failed,
+                tel.clone(),
+                stop.clone(),
+            );
+
+            let start = Instant::now();
+            loop {
+                let snap = tel.snapshot();
+                if snap.link_state == LinkState::Online {
+                    break;
+                }
+                if snap.link_state == LinkState::NoCarrier {
+                    panic!("{:?} handshake failed: {:?}", preset, snap.logs);
+                }
+                if start.elapsed() > Duration::from_secs(10) {
+                    panic!("{:?} handshake timed out: {:?}", preset, snap.logs);
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+
+            stop.store(true, Ordering::Relaxed);
+            let _ = ha.join();
+            let _ = hb.join();
+            drop(vw);
+        }
+    }
+
+    #[test]
+    fn handshake_reports_no_carrier_on_0db_noise_line() {
+        let params = LiveAudioParams::new(false, 0.0, 0.0, false);
+        let (vw, eps) = start_virtual_wire(DuplexMode::StereoSplit, params, false);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let tel = SharedTelemetry::new(
+            NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+            Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+        );
+        tel.set_link_state(LinkState::Handshaking);
+
+        let (_tx_a_s, tx_a_r) = bounded(8);
+        let (_tx_b_s, tx_b_r) = bounded(8);
+
+        let ha = spawn_node_lifecycle(
+            "nc-a",
+            false,
+            NodeRole::Caller,
+            1,
+            "B->A",
+            ModemPreset::V29_9600,
+            HandshakeStyle::ClassicV8V34,
+            true,
+            eps.tx_ch0,
+            eps.rx_ch1,
+            tx_a_r,
+            None,
+            None,
+            ready.clone(),
+            2,
+            failed.clone(),
+            tel.clone(),
+            stop.clone(),
+        );
+        let hb = spawn_node_lifecycle(
+            "nc-b",
+            true,
+            NodeRole::Answerer,
+            0,
+            "A->B",
+            ModemPreset::V29_9600,
+            HandshakeStyle::ClassicV8V34,
+            true,
+            eps.tx_ch1,
+            eps.rx_ch0,
+            tx_b_r,
+            None,
+            None,
+            ready,
+            2,
+            failed,
+            tel.clone(),
+            stop.clone(),
+        );
+
+        let start = Instant::now();
+        loop {
+            let snap = tel.snapshot();
+            if snap.link_state == LinkState::NoCarrier {
+                break;
+            }
+            if snap.link_state == LinkState::Online {
+                panic!("Handshake should NOT succeed at 0 dB SNR");
+            }
+            if start.elapsed() > Duration::from_secs(10) {
+                panic!("Expected NO CARRIER within 10s");
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = ha.join();
+        let _ = hb.join();
+        drop(vw);
     }
 }

@@ -1,12 +1,14 @@
 //! Data-link framing, 9-bit LFSR data whitening, CRC-8 header protection, CRC-32 payload
 //! integrity checks, and IP packet summary formatting for the GUI inspector.
 
+use crate::dsp::scrambler::ScramblerKind;
 use crate::dsp::MAX_FRAME_PAYLOAD;
 
 /// Frame type flags carried in the 4-byte frame header.
 pub const FLAG_IPV4: u8 = 0x01;
 pub const FLAG_IPV6: u8 = 0x02;
 pub const FLAG_TEST: u8 = 0x03;
+pub const FLAG_CTRL: u8 = 0x04;
 
 /// Fixed header size: `[flags(1), len_hi(1), len_lo(1), hdr_crc8(1)]`.
 pub const HEADER_LEN: usize = 4;
@@ -37,28 +39,10 @@ pub fn crc8(data: &[u8]) -> u8 {
     crc
 }
 
-/// Apply (or reverse) a self-inverse 9-bit LFSR scrambler (`x^9 + x^5 + 1`, seed `0x1FF`).
+/// Encode a payload into a framed byte vector (header + scrambled payload + CRC-32).
 ///
-/// Data whitening prevents long runs of identical zero bytes (common in IP headers and
-/// ICMP echo payloads) from producing flat single-tone carriers.
-pub fn whiten_in_place(data: &mut [u8]) {
-    let mut lfsr: u16 = 0x01FF;
-    for byte in data.iter_mut() {
-        let mut mask: u8 = 0;
-        for bit in (0..8).rev() {
-            let out_bit = (lfsr & 1) as u8;
-            mask |= out_bit << bit;
-            let feedback = ((lfsr & 1) ^ ((lfsr >> 5) & 1)) & 1;
-            lfsr = (lfsr >> 1) | (feedback << 8);
-        }
-        *byte ^= mask;
-    }
-}
-
-/// Encode a payload into a framed byte vector (header + whitened payload + CRC-32).
-///
-/// The physical layer prepends the alternating preamble and unwhitened 32-bit sync word.
-pub fn encode_frame(flags: u8, payload: &[u8]) -> Vec<u8> {
+/// The physical layer prepends its preamble and unscrambled sync sequence.
+pub fn encode_frame(flags: u8, payload: &[u8], scrambler: ScramblerKind) -> Vec<u8> {
     assert!(
         payload.len() <= MAX_FRAME_PAYLOAD,
         "Payload length {} exceeds MAX_FRAME_PAYLOAD {}",
@@ -75,11 +59,11 @@ pub fn encode_frame(flags: u8, payload: &[u8]) -> Vec<u8> {
     hasher.update(payload);
     let checksum = hasher.finalize().to_be_bytes();
 
-    // Whiten payload + CRC-32 together so every byte after the header has balanced transitions.
+    // Scramble payload + CRC-32 together so every byte after the header has balanced transitions.
     let mut body = Vec::with_capacity(payload.len() + CRC32_LEN);
     body.extend_from_slice(payload);
     body.extend_from_slice(&checksum);
-    whiten_in_place(&mut body);
+    scrambler.scramble_bytes(&mut body);
 
     let mut frame = Vec::with_capacity(HEADER_LEN + body.len());
     frame.extend_from_slice(&hdr3);
@@ -94,7 +78,7 @@ pub fn parse_header(hdr: &[u8; HEADER_LEN]) -> Option<FrameHeader> {
         return None;
     }
     let flags = hdr[0];
-    if flags != FLAG_IPV4 && flags != FLAG_IPV6 && flags != FLAG_TEST {
+    if flags != FLAG_IPV4 && flags != FLAG_IPV6 && flags != FLAG_TEST && flags != FLAG_CTRL {
         return None;
     }
     let payload_len = u16::from_be_bytes([hdr[1], hdr[2]]) as usize;
@@ -104,15 +88,19 @@ pub fn parse_header(hdr: &[u8; HEADER_LEN]) -> Option<FrameHeader> {
     Some(FrameHeader { flags, payload_len })
 }
 
-/// De-whiten and verify CRC-32 on a received frame body (`payload + 4-byte CRC-32`).
+/// Descramble and verify CRC-32 on a received frame body (`payload + 4-byte CRC-32`).
 ///
 /// Returns `(payload_bytes, crc_ok)`.
-pub fn decode_body(header: FrameHeader, whitened_body: &[u8]) -> (Vec<u8>, bool) {
-    if whitened_body.len() != header.payload_len + CRC32_LEN {
+pub fn decode_body(
+    header: FrameHeader,
+    scrambled_body: &[u8],
+    scrambler: ScramblerKind,
+) -> (Vec<u8>, bool) {
+    if scrambled_body.len() != header.payload_len + CRC32_LEN {
         return (Vec::new(), false);
     }
-    let mut body = whitened_body.to_vec();
-    whiten_in_place(&mut body);
+    let mut body = scrambled_body.to_vec();
+    scrambler.descramble_bytes(&mut body);
     let (payload, crc_bytes) = body.split_at(header.payload_len);
 
     let len_u16 = header.payload_len as u16;
@@ -128,6 +116,10 @@ pub fn decode_body(header: FrameHeader, whitened_body: &[u8]) -> (Vec<u8>, bool)
 
 /// Produce a short human-readable `(protocol, summary)` pair for the GUI Packet Inspector.
 pub fn summarize_packet(flags: u8, payload: &[u8]) -> (String, String) {
+    if flags == FLAG_CTRL {
+        let text = String::from_utf8_lossy(payload);
+        return ("CTRL".to_string(), text.into_owned());
+    }
     if flags == FLAG_TEST {
         let text = String::from_utf8_lossy(payload);
         return ("TEST".to_string(), format!("Modem test frame: \"{}\"", text));
@@ -230,24 +222,29 @@ mod tests {
     #[test]
     fn frame_roundtrip_and_whitening() {
         let zeros = vec![0u8; 84];
-        let encoded = encode_frame(FLAG_IPV4, &zeros);
-        // Whitened payload should not stay all zeros.
-        assert!(encoded[HEADER_LEN..].iter().any(|&b| b != 0));
+        for kind in [
+            ScramblerKind::Lfsr9,
+            ScramblerKind::ItuV22,
+            ScramblerKind::ItuV29V32,
+        ] {
+            let encoded = encode_frame(FLAG_IPV4, &zeros, kind);
+            assert!(encoded[HEADER_LEN..].iter().any(|&b| b != 0));
 
-        let hdr: [u8; 4] = encoded[0..4].try_into().unwrap();
-        let parsed = parse_header(&hdr).expect("header should parse");
-        assert_eq!(parsed.flags, FLAG_IPV4);
-        assert_eq!(parsed.payload_len, 84);
+            let hdr: [u8; 4] = encoded[0..4].try_into().unwrap();
+            let parsed = parse_header(&hdr).expect("header should parse");
+            assert_eq!(parsed.flags, FLAG_IPV4);
+            assert_eq!(parsed.payload_len, 84);
 
-        let (decoded, ok) = decode_body(parsed, &encoded[HEADER_LEN..]);
-        assert!(ok);
-        assert_eq!(decoded, zeros);
+            let (decoded, ok) = decode_body(parsed, &encoded[HEADER_LEN..], kind);
+            assert!(ok);
+            assert_eq!(decoded, zeros);
+        }
     }
 
     #[test]
     fn corrupt_header_and_payload_detected() {
         let payload = b"hello dial-up world!".to_vec();
-        let mut encoded = encode_frame(FLAG_TEST, &payload);
+        let mut encoded = encode_frame(FLAG_TEST, &payload, ScramblerKind::ItuV22);
 
         // Corrupt length byte -> header CRC-8 rejects it.
         encoded[2] ^= 0x04;
@@ -259,7 +256,7 @@ mod tests {
         let good_hdr: [u8; 4] = encoded[0..4].try_into().unwrap();
         let parsed = parse_header(&good_hdr).unwrap();
         encoded[HEADER_LEN + 3] ^= 0x01;
-        let (_decoded, ok) = decode_body(parsed, &encoded[HEADER_LEN..]);
+        let (_decoded, ok) = decode_body(parsed, &encoded[HEADER_LEN..], ScramblerKind::ItuV22);
         assert!(!ok);
     }
 }

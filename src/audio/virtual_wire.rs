@@ -17,6 +17,7 @@ use ringbuf::HeapRb;
 use crate::audio::coreaudio::start_monitor_only_stream;
 use crate::audio::{allocate_ring_pairs, AudioEndpoints, LiveAudioParams, AUDIO_RING_CAPACITY};
 use crate::config::DuplexMode;
+use crate::dsp::rrc::PstnLineFilter;
 use crate::dsp::SAMPLE_RATE;
 
 /// Active Virtual Wire simulator session; dropping stops the pacing thread cleanly.
@@ -45,8 +46,7 @@ pub fn start_virtual_wire(
     params: LiveAudioParams,
     enable_speaker_monitor: bool,
 ) -> (VirtualWireSession, AudioEndpoints) {
-    let (endpoints, mut tx0_c, mut tx1_c, mut mon_extra_c, mut rx0_p, mut rx1_p) =
-        allocate_ring_pairs();
+    let (endpoints, mut tx0_c, mut tx1_c, mut rx0_p, mut rx1_p) = allocate_ring_pairs();
 
     let (mut mon_mix_p, mon_mix_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY * 2).split();
     let monitor_stream = if enable_speaker_monitor {
@@ -62,14 +62,16 @@ pub fn start_virtual_wire(
     let worker = thread::Builder::new()
         .name("virtual-wire-audio".to_string())
         .spawn(move || {
-            let mut rng = StdRng::seed_from_u64(0x1995_04_80);
+            let mut rng = StdRng::seed_from_u64(0x1995_0480);
+            let mut pstn_ch0 = PstnLineFilter::new(SAMPLE_RATE);
+            let mut pstn_ch1 = PstnLineFilter::new(SAMPLE_RATE);
             // Process in 5 ms blocks (240 frames at 48 kHz) for smooth low-latency pacing.
             const BLOCK: usize = 240;
             let block_dur = Duration::from_micros(5_000);
             let mut next_tick = Instant::now();
 
-            // Nominal signal RMS of our 0.72-amplitude sine carrier is 0.72 / sqrt(2) ~= 0.509.
-            const NOMINAL_SIG_RMS: f32 = 0.509;
+            // Nominal signal RMS of our modulated passband carrier (~0.42 RMS).
+            const NOMINAL_SIG_RMS: f32 = 0.42;
 
             while !stop_flag.load(Ordering::Relaxed) {
                 let now = Instant::now();
@@ -87,13 +89,13 @@ pub fn start_virtual_wire(
                 } else {
                     NOMINAL_SIG_RMS / 10.0f32.powf(snr_db / 20.0)
                 };
+                let pstn_on = params.get_pstn_filter();
                 let mon_on = params.get_monitor_enabled();
                 let mon_vol = params.get_monitor_volume();
 
                 for _ in 0..BLOCK {
                     let s0 = tx0_c.try_pop().unwrap_or(0.0);
                     let s1 = tx1_c.try_pop().unwrap_or(0.0);
-                    let extra = mon_extra_c.try_pop().unwrap_or(0.0);
 
                     let (n0, n1) = if sigma > 0.0 {
                         let u1 = rng.gen::<f32>().clamp(1e-7, 1.0);
@@ -105,15 +107,21 @@ pub fn start_virtual_wire(
                         (0.0, 0.0)
                     };
 
-                    let (out0, out1) = if is_fdd {
-                        let mono = ((s0 + s1) * 0.5 + extra + n0).clamp(-1.0, 1.0);
+                    let (mut out0, mut out1) = if is_fdd {
+                        let mono = ((s0 + s1) * 0.5 + n0).clamp(-1.0, 1.0);
                         (mono, mono)
                     } else {
-                        (
-                            (s0 + extra + n0).clamp(-1.0, 1.0),
-                            (s1 + extra + n1).clamp(-1.0, 1.0),
-                        )
+                        ((s0 + n0).clamp(-1.0, 1.0), (s1 + n1).clamp(-1.0, 1.0))
                     };
+
+                    if pstn_on {
+                        out0 = pstn_ch0.process(out0).clamp(-1.0, 1.0);
+                        out1 = if is_fdd {
+                            out0
+                        } else {
+                            pstn_ch1.process(out1).clamp(-1.0, 1.0)
+                        };
+                    }
 
                     let _ = rx0_p.try_push(out0);
                     let _ = rx1_p.try_push(out1);

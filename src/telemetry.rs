@@ -15,16 +15,20 @@ pub const LOG_HISTORY_CAPACITY: usize = 300;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LinkState {
     Idle,
+    WaitingForCall,
     Handshaking,
     Online,
+    NoCarrier,
 }
 
 impl LinkState {
     pub fn label(self) -> &'static str {
         match self {
             LinkState::Idle => "IDLE",
+            LinkState::WaitingForCall => "WAITING",
             LinkState::Handshaking => "DIALING",
             LinkState::Online => "ONLINE",
+            LinkState::NoCarrier => "NO CARRIER",
         }
     }
 }
@@ -75,6 +79,8 @@ pub struct NodeTelemetry {
     pub rx_led_until: Option<Instant>,
     pub err_led_until: Option<Instant>,
     pub evm_rms_percent: f32,
+    /// Real acoustic line SNR (dB) measured during V.34 L1/L2 comb probing (when available).
+    pub measured_snr_db: Option<f32>,
     pub constellation: VecDeque<ConstellationPoint>,
     // Internal sliding-window bitrate estimator fields.
     last_rate_tick: Instant,
@@ -105,6 +111,7 @@ impl NodeTelemetry {
             rx_led_until: None,
             err_led_until: None,
             evm_rms_percent: 0.0,
+            measured_snr_db: None,
             constellation: VecDeque::with_capacity(CONSTELLATION_CAPACITY),
             last_rate_tick: Instant::now(),
             bytes_tx_window: 0,
@@ -193,6 +200,7 @@ impl NodeTelemetry {
 #[derive(Clone, Debug)]
 pub struct TelemetrySnapshot {
     pub link_state: LinkState,
+    pub handshake_stage: String,
     pub active_backend: String,
     pub node_a: NodeTelemetry,
     pub node_b: Option<NodeTelemetry>,
@@ -207,6 +215,7 @@ pub struct TelemetrySnapshot {
 struct TelemetryInner {
     start_time: Instant,
     link_state: LinkState,
+    handshake_stage: String,
     active_backend: String,
     node_a: NodeTelemetry,
     node_b: Option<NodeTelemetry>,
@@ -232,6 +241,7 @@ impl SharedTelemetry {
         let inner = TelemetryInner {
             start_time: Instant::now(),
             link_state: LinkState::Idle,
+            handshake_stage: String::new(),
             active_backend: "Disconnected".to_string(),
             node_a,
             node_b,
@@ -253,6 +263,15 @@ impl SharedTelemetry {
     pub fn set_link_state(&self, state: LinkState) {
         if let Ok(mut g) = self.inner.lock() {
             g.link_state = state;
+            if state != LinkState::Handshaking && state != LinkState::WaitingForCall {
+                g.handshake_stage.clear();
+            }
+        }
+    }
+
+    pub fn set_handshake_stage(&self, stage: impl Into<String>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.handshake_stage = stage.into();
         }
     }
 
@@ -301,9 +320,8 @@ impl SharedTelemetry {
             *counter += samples.len();
             if *counter >= 512 {
                 *counter = 0;
-                // Extract the latest 512 samples for the spectrum analyzer.
-                let start = buf.len().saturating_sub(512);
-                let tail: Vec<f32> = buf.iter().skip(start).copied().collect();
+                // Extract the latest 2048 samples for high-resolution 23.4 Hz/bin spectrum analysis.
+                let tail: Vec<f32> = buf.iter().copied().collect();
                 let bins = g.fft_analyzer.compute_db(&tail);
                 if channel == 0 {
                     g.fft_ch0 = bins;
@@ -382,6 +400,7 @@ impl SharedTelemetry {
         }
         TelemetrySnapshot {
             link_state: g.link_state,
+            handshake_stage: g.handshake_stage.clone(),
             active_backend: g.active_backend.clone(),
             node_a: g.node_a.clone(),
             node_b: g.node_b.clone(),

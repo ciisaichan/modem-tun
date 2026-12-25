@@ -7,12 +7,15 @@ An IP-over-Audio dial-up modem demo for macOS built in Rust. It reads real IP pa
 - **Dual Operating Topologies**:
   - **Single-Mac Loopback (`loopback`)**: Opens two real `utun` interfaces (`10.66.0.1 -> 10.66.0.2` and `10.66.1.1 -> 10.66.1.2`) with stateless IPv4 Loopback NAT so real `ping`, `nc`, and `curl` traffic genuinely traverses `utunA -> CPFSK Mod -> BlackHole 2ch (Ch 0) -> CPFSK Demod -> utunB` (and back on `Ch 1`) without macOS kernel `lo0` shortcutting.
   - **Two-Machine / Single-Endpoint Mode (`node`)**: Transparent `utun` endpoint (`--role caller` or `--role answerer`) supporting **Stereo Split** (virtual/AUX cable) and **FDD Mono** (non-overlapping dual-band frequencies for mono links or speakers + microphone over air).
-- **5 Selectable Bitrate Presets** (48 kHz orthogonal CPFSK + Gray coding + LFSR data whitening + CRC-8/CRC-32):
-  - `retro300` (300 bps BFSK)
-  - `classic1200` (1200 bps BFSK)
-  - `fast2400` (2400 bps BFSK)
-  - `turbo4800` (4800 bps 4-FSK, default)
-  - `hyper9600` (9600 bps 4-FSK, Stereo Split only)
+- **8 Authentic Historical Bell & ITU-T PSTN Standards** (all strictly inside the **300–3400 Hz** telephone voiceband at 48 kHz):
+  - `bell103` — **Bell 103 (1962)**: 300 bps FDD BFSK (`1070/1270 Hz` & `2025/2225 Hz`)
+  - `v21` — **ITU-T V.21 (1964)**: 300 bps FDD BFSK (`980/1180 Hz` & `1650/1850 Hz`)
+  - `bell202` — **Bell 202 (1976)**: 1200 bps BFSK (`1200/2200 Hz`, APRS / `minimodem 1200`)
+  - `v22` — **ITU-T V.22 (1980)**: 1200 bps FDD 4-DPSK (600 Bd, `1200/2400 Hz`, RRC $\alpha=0.75$, 17-bit ITU scrambler)
+  - `v22bis` — **ITU-T V.22bis (1984)**: 2400 bps FDD 16-QAM (600 Bd, `1200/2400 Hz`, RRC $\alpha=0.75$, 4×4 grid)
+  - `v32-4800` — **ITU-T V.32 (4800)**: 4800 bps QPSK (2400 Bd, `1800 Hz`, RRC $\alpha=0.15$, 23-bit ITU scrambler)
+  - `v29-9600` *(default)* — **ITU-T V.29 (1976)**: 9600 bps 16-Star QAM (2400 Bd, `1700 Hz`, 3-ring star constellation, 9-tap complex LMS equalizer)
+  - `v32-9600` — **ITU-T V.32 (9600)**: 9600 bps 16-QAM (2400 Bd, `1800 Hz`, 4×4 square QAM, 9-tap complex LMS equalizer)
 - **Dear ImGui Metal Cockpit**:
   - Hardware-style status LEDs (`PWR`, `OH`, `CD`, `TXD`, `RXD`, `ERR`).
   - Dual-channel live **Oscilloscope** (`Ch 0` / `Ch 1`).
@@ -67,10 +70,10 @@ curl -v http://10.66.0.2:8080/
 ### 4. Two-Machine Mode (Over Cable or Real Speakers + Microphone)
 ```bash
 # Machine A (Caller):
-sudo ./target/release/modem-tun node --role caller --duplex fdd-mono --preset classic1200 --monitor
+sudo ./target/release/modem-tun node --role caller --duplex fdd-mono --preset v22bis --monitor
 
 # Machine B (Answerer):
-sudo ./target/release/modem-tun node --role answerer --duplex fdd-mono --preset classic1200 --monitor
+sudo ./target/release/modem-tun node --role answerer --duplex fdd-mono --preset v22bis --monitor
 ```
 
 ### 5. Optional System Font Fallback

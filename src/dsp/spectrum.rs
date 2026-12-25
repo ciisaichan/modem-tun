@@ -6,7 +6,7 @@ use std::sync::Arc;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
-pub const FFT_SIZE: usize = 512;
+pub const FFT_SIZE: usize = 2048;
 pub const FFT_BINS: usize = FFT_SIZE / 2;
 
 /// Reusable Hann-windowed FFT analyzer producing dBFS magnitudes across `0..24 kHz`.
