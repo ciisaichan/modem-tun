@@ -118,6 +118,10 @@ pub struct CliArgs {
     /// Disable ITU-T V.42bis link-layer LZ77 data compression (equivalent to `AT%C0`).
     #[arg(long, default_value_t = false, global = true)]
     pub no_v42bis: bool,
+
+    /// Disable V.X2 Dynamic Seamless Rate Adaptation (`AT+SRA=0`).
+    #[arg(long, default_value_t = false, global = true)]
+    pub no_sra: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -633,6 +637,108 @@ impl Vx2Profile {
             self.ldpc_rate.label()
         )
     }
+
+    /// Pack this complete `Vx2Profile` into 4 compact bytes for the per-frame `V.X2` `SIG` header.
+    pub fn pack_bytes(&self) -> [u8; 4] {
+        let mut bits24: u32 = 0;
+        for (i, &b) in self.subband_bits.iter().enumerate() {
+            let code: u32 = match b {
+                2 => 1,
+                4 => 2,
+                6 => 3,
+                8 => 4,
+                10 => 5,
+                _ => 0,
+            };
+            bits24 |= (code & 0x7) << (i * 3);
+        }
+        let rate_code: u8 = match self.ldpc_rate {
+            LdpcRate::Rate3_4 => 0,
+            LdpcRate::Rate5_6 => 1,
+            LdpcRate::Rate7_8 => 2,
+        };
+        let cp_code: u8 = match self.cp_len {
+            24 => 0,
+            32 => 1,
+            64 => 2,
+            _ => 3, // 96
+        };
+        [
+            ((bits24 >> 16) & 0xFF) as u8,
+            ((bits24 >> 8) & 0xFF) as u8,
+            (bits24 & 0xFF) as u8,
+            (rate_code << 6) | (cp_code << 4),
+        ]
+    }
+
+    /// Unpack 4 bytes from a per-frame `V.X2` `SIG` header back into a validated [`Vx2Profile`].
+    pub fn unpack_bytes(bytes: [u8; 4]) -> Option<Self> {
+        let bits24 = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | (bytes[2] as u32);
+        let mut subband_bits = [0u8; 8];
+        for (i, slot) in subband_bits.iter_mut().enumerate() {
+            let code = (bits24 >> (i * 3)) & 0x7;
+            *slot = match code {
+                0 => 0,
+                1 => 2,
+                2 => 4,
+                3 => 6,
+                4 => 8,
+                5 => 10,
+                _ => return None,
+            };
+        }
+        if subband_bits.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let ldpc_rate = match (bytes[3] >> 6) & 0x3 {
+            0 => LdpcRate::Rate3_4,
+            1 => LdpcRate::Rate5_6,
+            2 => LdpcRate::Rate7_8,
+            _ => return None,
+        };
+        let cp_len = match (bytes[3] >> 4) & 0x3 {
+            0 => 24,
+            1 => 32,
+            2 => 64,
+            _ => 96,
+        };
+        Some(Self {
+            subband_bits,
+            ldpc_rate,
+            cp_len,
+        })
+    }
+
+    /// Step down one conservative modulation notch on active subbands (used by SRA on CRC burst).
+    pub fn step_down_one_notch(&self) -> Self {
+        let mut bits = self.subband_bits;
+        let mut changed = false;
+        let max_b = bits.iter().copied().max().unwrap_or(2);
+        if max_b > 2 {
+            for b in &mut bits {
+                if *b == max_b {
+                    *b -= 2;
+                    changed = true;
+                }
+            }
+        }
+        let ldpc_rate = if !changed {
+            match self.ldpc_rate {
+                LdpcRate::Rate7_8 => LdpcRate::Rate5_6,
+                _ => LdpcRate::Rate3_4,
+            }
+        } else if bits.iter().copied().max().unwrap_or(2) <= 4 {
+            LdpcRate::Rate3_4
+        } else {
+            self.ldpc_rate
+        };
+        let cp_len = if self.cp_len < 64 { 64 } else { self.cp_len };
+        Self {
+            subband_bits: bits,
+            ldpc_rate,
+            cp_len,
+        }
+    }
 }
 
 /// Authentic historical PSTN dial-up standards plus the modern wideband `V.X1` & `V.X2` protocols.
@@ -780,6 +886,8 @@ pub struct AppConfig {
     pub v42_enabled: bool,
     /// Enable ITU-T V.42bis sliding-window LZ77 data compression (`AT%C1`).
     pub v42bis_enabled: bool,
+    /// Enable V.X2 Dynamic Seamless Rate Adaptation (`AT+SRA=1`).
+    pub sra_enabled: bool,
 }
 
 impl AppConfig {
@@ -850,6 +958,7 @@ impl AppConfig {
             carrier_wait_secs: 15,
             v42_enabled: !cli.no_v42,
             v42bis_enabled: !cli.no_v42bis,
+            sra_enabled: !cli.no_sra,
         }
     }
 }

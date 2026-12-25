@@ -16,6 +16,21 @@ pub struct DecodedFrame {
     pub airtime_ms: f32,
 }
 
+/// Real-time per-frame physical channel diagnostics emitted by wideband modems (e.g. V.X2 OFDM).
+#[derive(Debug, Clone)]
+pub struct ChannelDiagSample {
+    /// Per-subband measured SNR in dB (`SB0..SB7`).
+    pub subband_snr_db: [f32; 8],
+    /// Per-subband attenuation in dB relative to strongest subband (`SB0..SB7`).
+    pub subband_atten_db: [f32; 8],
+    /// Per-bin SNR in dB across all 228 OFDM bins (`k = 4..=231`).
+    pub bin_snr_db: Vec<f32>,
+    /// Active `Vx2Profile` decoded from the frame's self-describing `SIG` header.
+    pub rx_profile: Vx2Profile,
+    /// True if the frame passed CRC-32 cleanly.
+    pub crc_ok: bool,
+}
+
 /// Output emitted by [`ModemDemodulator::process_samples`].
 #[derive(Debug)]
 pub struct DemodOutput {
@@ -24,6 +39,22 @@ pub struct DemodOutput {
     pub carrier_detect: bool,
     pub new_sync_locks: u64,
     pub new_header_errors: u64,
+    pub channel_diag: Option<ChannelDiagSample>,
+}
+
+impl DemodOutput {
+    /// Helper for demodulators without per-subcarrier channel diagnostics.
+    #[allow(dead_code)]
+    pub fn empty(carrier_detect: bool) -> Self {
+        Self {
+            frames: Vec::new(),
+            constellation_points: Vec::new(),
+            carrier_detect,
+            new_sync_locks: 0,
+            new_header_errors: 0,
+            channel_diag: None,
+        }
+    }
 }
 
 /// Visual & frequency metadata exposed to the Dear ImGui FFT and Constellation panels.
@@ -40,6 +71,9 @@ pub struct ModemVisualSpec {
 /// Uniform modulator trait implemented by both FSK and QAM/DPSK engines.
 pub trait ModemModulator: Send {
     fn modulate_frame(&mut self, flags: u8, payload: &[u8]) -> Vec<f32>;
+
+    /// Dynamically switch `V.X2 HyperOFDM` modulation profile mid-call (SRA); no-op for other PHYs.
+    fn set_vx2_profile(&mut self, _profile: Vx2Profile) {}
 }
 
 /// Uniform demodulator trait implemented by both FSK and QAM/DPSK engines.

@@ -586,6 +586,7 @@ impl ModemDemodulator for FskDemodulator {
             carrier_detect: self.carrier_detect,
             new_sync_locks,
             new_header_errors,
+            channel_diag: None,
         }
     }
 }

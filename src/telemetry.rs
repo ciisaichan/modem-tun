@@ -87,6 +87,22 @@ pub struct NodeTelemetry {
     pub v42_acks: u64,
     pub v42_raw_bytes: u64,
     pub v42_wire_bytes: u64,
+    /// Number of dynamic V.X2 SRA rate adaptations performed on this node's TX/RX.
+    pub sra_switches: u64,
+    /// Active V.X2 profile currently received from peer (for asymmetric SRA telemetry).
+    pub rx_vx2_profile: Option<Vx2Profile>,
+    /// Active V.X2 profile currently transmitted by this node (for asymmetric SRA telemetry).
+    pub tx_vx2_profile: Option<Vx2Profile>,
+    /// Live smoothed per-subband SNR (dB) across `SB0..SB7`.
+    pub subband_snr_db: [f32; 8],
+    /// Live smoothed per-subband attenuation (dB) across `SB0..SB7`.
+    pub subband_atten_db: [f32; 8],
+    /// Live 228-bin (`0.38..21.66 kHz`) subcarrier SNR curve (dB) for Channel Diagnostics UI.
+    pub bin_snr_db: Vec<f32>,
+    /// Live Acoustic Echo Canceller ERLE (dB) when AEC 2-wire full-duplex is active (Phase 2/3).
+    pub aec_erle_db: f32,
+    /// Estimated bulk echo delay in milliseconds (Phase 2/3).
+    pub aec_delay_ms: f32,
     pub evm_rms_percent: f32,
     /// Real acoustic line SNR (dB) measured during V.34 / V.X1 comb probing (when available).
     pub measured_snr_db: Option<f32>,
@@ -127,6 +143,14 @@ impl NodeTelemetry {
             v42_acks: 0,
             v42_raw_bytes: 0,
             v42_wire_bytes: 0,
+            sra_switches: 0,
+            rx_vx2_profile: None,
+            tx_vx2_profile: None,
+            subband_snr_db: [0.0; 8],
+            subband_atten_db: [0.0; 8],
+            bin_snr_db: Vec::new(),
+            aec_erle_db: 0.0,
+            aec_delay_ms: 0.0,
             evm_rms_percent: 0.0,
             measured_snr_db: None,
             measured_fmax_hz: None,

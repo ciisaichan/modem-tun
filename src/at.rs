@@ -509,6 +509,33 @@ impl AtProcessor {
             return;
         }
 
+        if let Some(arg) = upper.strip_prefix("+SRA") {
+            let arg = arg.trim();
+            if arg.is_empty() || arg == "?" {
+                self.push_line(
+                    AtLineKind::Info,
+                    format!("+SRA: {}", u8::from(engine.config.sra_enabled)),
+                );
+                self.emit_ok();
+                return;
+            }
+            let val = arg.strip_prefix('=').unwrap_or(arg).trim();
+            match val {
+                "0" | "OFF" => {
+                    engine.config.sra_enabled = false;
+                    self.push_line(AtLineKind::Info, "V.X2 Dynamic SRA -> OFF");
+                    self.emit_ok();
+                }
+                "1" | "ON" => {
+                    engine.config.sra_enabled = true;
+                    self.push_line(AtLineKind::Info, "V.X2 Dynamic SRA -> ON");
+                    self.emit_ok();
+                }
+                _ => self.emit_error(),
+            }
+            return;
+        }
+
         if let Some(arg) = upper.strip_prefix("+AGC") {
             let arg = arg.trim();
             if arg.is_empty() || arg == "?" {
@@ -1011,12 +1038,13 @@ impl AtProcessor {
                 self.push_line(
                     AtLineKind::Info,
                     format!(
-                        "Node A     : TX={} ({}B)  RX={} ({}B)  Retx={}  CRC-Err={}",
+                        "Node A     : TX={} ({}B)  RX={} ({}B)  Retx={}  SRA={}  CRC-Err={}",
                         a.tx_packets,
                         a.tx_bytes,
                         a.rx_packets,
                         a.rx_bytes,
                         a.v42_retransmits,
+                        a.sra_switches,
                         a.crc_errors
                     ),
                 );
@@ -1024,12 +1052,13 @@ impl AtProcessor {
                     self.push_line(
                         AtLineKind::Info,
                         format!(
-                            "Node B     : TX={} ({}B)  RX={} ({}B)  Retx={}  CRC-Err={}  DC={:.2}x",
+                            "Node B     : TX={} ({}B)  RX={} ({}B)  Retx={}  SRA={}  CRC-Err={}  DC={:.2}x",
                             b.tx_packets,
                             b.tx_bytes,
                             b.rx_packets,
                             b.rx_bytes,
                             b.v42_retransmits,
+                            b.sra_switches,
                             b.crc_errors,
                             b.compression_ratio()
                         ),
@@ -1047,7 +1076,7 @@ impl AtProcessor {
         self.push_line(
             AtLineKind::Info,
             format!(
-                "E{} Q{} V{} M{} L{} &Q{} %C{}  DIAL={}  MS={}  DUP={}",
+                "E{} Q{} V{} M{} L{} &Q{} %C{} SRA={} DIAL={} MS={} DUP={}",
                 u8::from(self.echo),
                 u8::from(self.quiet),
                 u8::from(self.verbose),
@@ -1055,6 +1084,7 @@ impl AtProcessor {
                 self.speaker_vol,
                 if engine.config.v42_enabled { 5 } else { 0 },
                 if engine.config.v42bis_enabled { 1 } else { 0 },
+                u8::from(engine.config.sra_enabled),
                 engine.config.dial_number,
                 preset_short_code(engine.config.preset),
                 match engine.config.duplex {
@@ -1103,7 +1133,7 @@ impl AtProcessor {
         );
         self.push_line(
             AtLineKind::Info,
-            "  AT+DUP=<STEREO|FDD|HALF> | AT+HS=<AUTO|V8|OFF> | AT+AGC=<0|1>",
+            "  AT+DUP=<STEREO|FDD|HALF> | AT+HS=<AUTO|V8|OFF> | AT+AGC=<0|1> | AT+SRA=<0|1>",
         );
         self.push_line(
             AtLineKind::Info,

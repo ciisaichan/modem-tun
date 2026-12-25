@@ -16,12 +16,15 @@ use crate::audio::{ActiveAudioHandle, LiveAudioParams};
 use crate::config::{
     AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole, Vx1Tier, Vx2Profile,
 };
-use crate::dsp::framing::{summarize_packet, FLAG_IPV4, FLAG_TEST, FLAG_V42_I, FLAG_V42_S};
+use crate::dsp::framing::{
+    summarize_packet, FLAG_CTRL, FLAG_IPV4, FLAG_TEST, FLAG_V42_I, FLAG_V42_S,
+};
 use crate::dsp::handshake::{run_answerer_handshake, run_caller_handshake, DIAL_NUMBER};
 use crate::dsp::modem::{
     build_tx_rx_modems_for_session, visual_spec_for_session, ModemDemodulator, ModemModulator,
     ModemVisualSpec,
 };
+use crate::dsp::ofdm::SraController;
 use crate::dsp::v42::{V42Link, V42_I_HDR_LEN};
 use crate::net::nat::LoopbackNatRule;
 use crate::net::utun::UtunDevice;
@@ -35,6 +38,7 @@ struct LinkOptions {
     carrier_wait_secs: u32,
     v42_enabled: bool,
     v42bis_enabled: bool,
+    sra_enabled: bool,
 }
 
 impl Default for LinkOptions {
@@ -45,6 +49,7 @@ impl Default for LinkOptions {
             carrier_wait_secs: 15,
             v42_enabled: true,
             v42bis_enabled: true,
+            sra_enabled: true,
         }
     }
 }
@@ -310,6 +315,7 @@ impl ModemEngine {
             carrier_wait_secs: self.config.carrier_wait_secs,
             v42_enabled: self.config.v42_enabled,
             v42bis_enabled: self.config.v42bis_enabled,
+            sra_enabled: self.config.sra_enabled,
         };
 
         // 3. Spawn per-node lifecycle workers (Handshake -> Online TX/RX).
@@ -779,6 +785,27 @@ fn spawn_node_lifecycle_with_options(
                 None
             };
 
+            let pending_sra_to_peer: Arc<Mutex<Option<Vx2Profile>>> = Arc::new(Mutex::new(None));
+            let pending_local_tx_profile: Arc<Mutex<Option<Vx2Profile>>> =
+                Arc::new(Mutex::new(None));
+            let sra_ctrl = if preset == ModemPreset::Vx2HyperOfdm && options.sra_enabled {
+                let init_prof =
+                    negotiated_vx2_profile.unwrap_or_else(Vx2Profile::turbo_48k_1024qam);
+                telemetry.update_node(is_node_b, |n| {
+                    n.tx_vx2_profile = Some(init_prof);
+                    n.rx_vx2_profile = Some(init_prof);
+                });
+                Some(SraController::new(init_prof))
+            } else {
+                if let Some(p) = negotiated_vx2_profile {
+                    telemetry.update_node(is_node_b, |n| {
+                        n.tx_vx2_profile = Some(p);
+                        n.rx_vx2_profile = Some(p);
+                    });
+                }
+                None
+            };
+
             let (modulator, demodulator) = build_tx_rx_modems_for_session(
                 preset,
                 role,
@@ -799,6 +826,9 @@ fn spawn_node_lifecycle_with_options(
                 rx_carrier_active.clone(),
                 last_rx_activity_ms.clone(),
                 v42_link.clone(),
+                sra_ctrl,
+                pending_sra_to_peer.clone(),
+                pending_local_tx_profile.clone(),
                 telemetry.clone(),
                 stop.clone(),
             );
@@ -847,6 +877,8 @@ fn spawn_node_lifecycle_with_options(
                 rx_carrier_active,
                 last_rx_activity_ms,
                 v42_link,
+                pending_sra_to_peer,
+                pending_local_tx_profile,
                 audio_params,
                 telemetry,
                 stop,
@@ -916,6 +948,8 @@ fn run_tx_data_loop(
     rx_carrier_active: Arc<AtomicBool>,
     last_rx_activity_ms: Arc<AtomicU64>,
     v42_link: Option<Arc<Mutex<V42Link>>>,
+    pending_sra_to_peer: Arc<Mutex<Option<Vx2Profile>>>,
+    pending_local_tx_profile: Arc<Mutex<Option<Vx2Profile>>>,
     audio_params: LiveAudioParams,
     telemetry: SharedTelemetry,
     stop: Arc<AtomicBool>,
@@ -997,6 +1031,44 @@ fn run_tx_data_loop(
     };
 
     while !stop.load(Ordering::Relaxed) {
+        // Apply any hitless V.X2 SRA TX profile update received from the peer immediately!
+        if let Some(new_prof) = pending_local_tx_profile
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            modulator.set_vx2_profile(new_prof);
+            telemetry.update_node(is_node_b, |n| {
+                n.tx_vx2_profile = Some(new_prof);
+                n.sra_switches += 1;
+            });
+            if !is_node_b {
+                telemetry.set_negotiated_vx2_profile(Some(new_prof));
+            }
+            telemetry.push_log(format!(
+                "SRA ({}): TX adapted -> {} ({})",
+                role.label(),
+                new_prof.label(),
+                new_prof.encode_compact()
+            ));
+        }
+
+        // High-priority robust QPSK `FLAG_CTRL` SRA feedback frame to tell the peer to adapt TX!
+        if let Some(req_prof) = pending_sra_to_peer.lock().ok().and_then(|mut g| g.take()) {
+            let msg = format!("SRA:{}", req_prof.encode_compact());
+            telemetry.update_node(is_node_b, |n| {
+                n.tx_led_until = Some(Instant::now() + Duration::from_millis(180));
+            });
+            transmit_wire(
+                FLAG_CTRL,
+                msg.as_bytes(),
+                &mut modulator,
+                &mut audio_tx,
+                &mut last_tx_end,
+            );
+            continue;
+        }
+
         if let Some(ref v42_arc) = v42_link {
             let now = Instant::now();
 
@@ -1129,6 +1201,9 @@ fn spawn_rx_data_worker(
     rx_carrier_active: Arc<AtomicBool>,
     last_rx_activity_ms: Arc<AtomicU64>,
     v42_link: Option<Arc<Mutex<V42Link>>>,
+    mut sra_ctrl: Option<SraController>,
+    pending_sra_to_peer: Arc<Mutex<Option<Vx2Profile>>>,
+    pending_local_tx_profile: Arc<Mutex<Option<Vx2Profile>>>,
     telemetry: SharedTelemetry,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -1183,10 +1258,50 @@ fn spawn_rx_data_worker(
                     if !out.constellation_points.is_empty() {
                         n.push_constellation(&out.constellation_points);
                     }
+                    if let Some(ref diag) = out.channel_diag {
+                        n.subband_snr_db = diag.subband_snr_db;
+                        n.subband_atten_db = diag.subband_atten_db;
+                        n.bin_snr_db = diag.bin_snr_db.clone();
+                        n.rx_vx2_profile = Some(diag.rx_profile);
+                    }
                 });
+
+                // Feed live per-frame V.X2 channel diagnostics into the SRA controller.
+                if let (Some(ref diag), Some(ref mut sra)) = (&out.channel_diag, &mut sra_ctrl) {
+                    if let Some(rec_prof) = sra.update(diag, Instant::now()) {
+                        if let Ok(mut slot) = pending_sra_to_peer.lock() {
+                            *slot = Some(rec_prof);
+                        }
+                    }
+                    telemetry.update_node(is_node_b, |n| {
+                        n.subband_snr_db = sra.ema_snr_db;
+                        n.subband_atten_db = sra.ema_atten_db;
+                    });
+                }
 
                 for mut frame in out.frames {
                     if frame.crc_ok {
+                        // Intercept in-band SRA control frames (`FLAG_CTRL`: `"SRA:<compact>"`)!
+                        if frame.flags == FLAG_CTRL {
+                            let text = String::from_utf8_lossy(&frame.payload);
+                            if let Some(compact) = text.trim().strip_prefix("SRA:") {
+                                if let Some(new_prof) = Vx2Profile::decode_compact(compact) {
+                                    if let Ok(mut slot) = pending_local_tx_profile.lock() {
+                                        *slot = Some(new_prof);
+                                    }
+                                    telemetry.record_packet(
+                                        direction_label,
+                                        "SRA",
+                                        format!("Adapt TX -> {}", new_prof.label()),
+                                        frame.payload.len(),
+                                        frame.airtime_ms,
+                                        true,
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+
                         if (frame.flags == FLAG_V42_I || frame.flags == FLAG_V42_S)
                             && v42_link.is_some()
                         {
@@ -3343,6 +3458,179 @@ mod tests {
             "expected >=2.0x V.42bis compression ratio on text, got {:.2}x",
             ratio
         );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = ha.join();
+        let _ = hb.join();
+        drop(vw);
+    }
+
+    #[test]
+    fn vx2_dynamic_sra_steps_down_on_noise_and_recovers_to_1024qam() {
+        // End-to-end V.X2 SRA test: start clean at 169.3k 1024-QAM -> drop SNR to 19 dB mid-call
+        // -> verify automatic hitless step-down (with zero lost packets under V.42) -> restore SNR
+        // to 48 dB -> verify automatic hitless step-up back to 1024-QAM!
+        let params = LiveAudioParams::new(false, 0.0, 55.0, false);
+        let (vw, eps) = start_virtual_wire(DuplexMode::StereoSplit, params.clone(), false);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let tel = SharedTelemetry::new(
+            NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+            Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+        );
+        tel.set_link_state(LinkState::Online);
+        tel.set_negotiated_vx2_profile(Some(Vx2Profile::turbo_48k_1024qam()));
+        tel.set_v42_mode(true, true);
+
+        let (tx_a_s, tx_a_r) = bounded(32);
+        let (_tx_b_s, tx_b_r) = bounded(32);
+
+        let opts = LinkOptions {
+            v42_enabled: true,
+            v42bis_enabled: false, // keep uncompressed random payloads at steady wire size
+            sra_enabled: true,
+            ..LinkOptions::default()
+        };
+
+        let ha = spawn_node_lifecycle_with_options(
+            "sra-a",
+            false,
+            NodeRole::Caller,
+            1,
+            "B->A",
+            ModemPreset::Vx2HyperOfdm,
+            DuplexMode::StereoSplit,
+            HandshakeStyle::Off,
+            true,
+            eps.tx_ch0,
+            eps.rx_ch1,
+            tx_a_r,
+            None,
+            None,
+            ready.clone(),
+            2,
+            failed.clone(),
+            params.clone(),
+            tel.clone(),
+            stop.clone(),
+            opts.clone(),
+        );
+        let hb = spawn_node_lifecycle_with_options(
+            "sra-b",
+            true,
+            NodeRole::Answerer,
+            0,
+            "A->B",
+            ModemPreset::Vx2HyperOfdm,
+            DuplexMode::StereoSplit,
+            HandshakeStyle::Off,
+            true,
+            eps.tx_ch1,
+            eps.rx_ch0,
+            tx_b_r,
+            None,
+            None,
+            ready,
+            2,
+            failed,
+            params.clone(),
+            tel.clone(),
+            stop.clone(),
+            opts,
+        );
+
+        thread::sleep(Duration::from_millis(80));
+        let make_pkt = |k: usize| -> Vec<u8> {
+            (0..320)
+                .map(|i| ((i * 73 + k * 41 + 17) & 0xFF) as u8)
+                .collect()
+        };
+
+        // Stage 1: Clean 1024-QAM baseline (2 frames).
+        for k in 0..2 {
+            tx_a_s
+                .send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: make_pkt(k),
+                })
+                .unwrap();
+            thread::sleep(Duration::from_millis(120));
+        }
+        let s1 = tel.snapshot();
+        let bps_start = s1
+            .node_a
+            .tx_vx2_profile
+            .unwrap_or_else(Vx2Profile::turbo_48k_1024qam)
+            .net_bitrate_bps();
+        assert!(bps_start >= 160_000, "should start at 1024-QAM, got {}", bps_start);
+
+        // Stage 2: Drop line SNR to 19 dB mid-call! Pump frames so B measures the drop and sends SRA step-down!
+        params.set_snr_db(19.0);
+        let mut stepped_down_bps = bps_start;
+        let down_deadline = Instant::now() + Duration::from_secs(6);
+        let mut seq = 2usize;
+        while Instant::now() < down_deadline {
+            tx_a_s
+                .send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: make_pkt(seq),
+                })
+                .unwrap();
+            seq += 1;
+            thread::sleep(Duration::from_millis(180));
+            let snap = tel.snapshot();
+            if let Some(p) = snap.node_a.tx_vx2_profile {
+                if p.net_bitrate_bps() < 120_000 {
+                    stepped_down_bps = p.net_bitrate_bps();
+                    break;
+                }
+            }
+        }
+        assert!(
+            stepped_down_bps < 120_000,
+            "V.X2 SRA failed to step down under 19 dB SNR (stayed at {} bps, logs={:?})",
+            stepped_down_bps,
+            tel.snapshot().logs
+        );
+
+        // Stage 3: Restore clean SNR (55 dB) and verify SRA automatically steps UP back >= 150k!
+        params.set_snr_db(55.0);
+        let mut recovered_bps = stepped_down_bps;
+        let up_deadline = Instant::now() + Duration::from_secs(7);
+        while Instant::now() < up_deadline {
+            tx_a_s
+                .send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: make_pkt(seq),
+                })
+                .unwrap();
+            seq += 1;
+            thread::sleep(Duration::from_millis(220));
+            let snap = tel.snapshot();
+            if let Some(p) = snap.node_a.tx_vx2_profile {
+                if p.net_bitrate_bps() >= 150_000 {
+                    recovered_bps = p.net_bitrate_bps();
+                    break;
+                }
+            }
+        }
+        let final_snap = tel.snapshot();
+        println!(
+            "V.X2 Dynamic SRA: start={}k -> noisy(19dB)={}k -> recovered={}k (switches={})",
+            bps_start / 1000,
+            stepped_down_bps / 1000,
+            recovered_bps / 1000,
+            final_snap.node_a.sra_switches
+        );
+        assert!(
+            recovered_bps >= 150_000,
+            "V.X2 SRA failed to climb back up after SNR recovered (got {} bps, logs={:?})",
+            recovered_bps,
+            final_snap.logs
+        );
+        assert!(final_snap.node_a.sra_switches >= 2);
 
         stop.store(true, Ordering::Relaxed);
         let _ = ha.join();

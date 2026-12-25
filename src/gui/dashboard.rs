@@ -42,6 +42,7 @@ const WIN_NODE_B: &str = "Node B (Answerer)";
 const WIN_PACKETS: &str = "Packets";
 const WIN_LOGS: &str = "Event Log";
 const WIN_AT_TERMINAL: &str = "AT Terminal";
+const WIN_CHANNEL_DIAG: &str = "Channel Diag";
 const WIN_HELP: &str = "Help";
 const WIN_ABOUT: &str = "About";
 
@@ -88,6 +89,8 @@ pub struct DashboardState {
     pub show_packets: bool,
     pub show_logs: bool,
     pub show_at_terminal: bool,
+    pub show_channel_diag: bool,
+    pub diag_show_node_b: bool,
     pub show_help: bool,
     pub show_about: bool,
     pub copied_hint: Option<(&'static str, Instant)>,
@@ -123,6 +126,8 @@ impl Default for DashboardState {
             show_packets: true,
             show_logs: true,
             show_at_terminal: true,
+            show_channel_diag: true,
+            diag_show_node_b: false,
             show_help: false,
             show_about: false,
             copied_hint: None,
@@ -266,6 +271,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         state.show_packets = true;
         state.show_logs = true;
         state.show_at_terminal = true;
+        state.show_channel_diag = true;
         build_dock_layout(dockspace_id, preset, snap.node_b.is_some());
     }
 
@@ -353,6 +359,17 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
                 render_at_terminal_content(ui, engine, state);
             });
         state.show_at_terminal = open;
+    }
+
+    if state.show_channel_diag {
+        let mut open = state.show_channel_diag;
+        ui.window(WIN_CHANNEL_DIAG)
+            .size([480.0, 320.0], imgui::Condition::FirstUseEver)
+            .opened(&mut open)
+            .build(|| {
+                render_channel_diag_content(ui, engine, &snap, state);
+            });
+        state.show_channel_diag = open;
     }
 
     if state.show_help {
@@ -467,6 +484,7 @@ fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset, has_node_
                 dock_window(WIN_LEDS, top_leds);
                 dock_window(WIN_CONTROL, col_ctrl);
                 dock_window(WIN_OSC, col_osc);
+                dock_window(WIN_CHANNEL_DIAG, col_fft);
                 dock_window(WIN_FFT, col_fft);
                 dock_window(WIN_CONSTELLATION, col_const);
                 dock_window(WIN_PACKETS, bot_pkts);
@@ -559,6 +577,7 @@ fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset, has_node_
                 }
                 dock_window(WIN_LEDS, top_leds);
                 dock_window(WIN_OSC, sig_osc);
+                dock_window(WIN_CHANNEL_DIAG, sig_fft);
                 dock_window(WIN_FFT, sig_fft);
                 dock_window(WIN_CONSTELLATION, sig_const);
                 dock_window(WIN_PACKETS, bot_tabs);
@@ -621,6 +640,7 @@ fn render_main_menu_bar(
             ui.separator();
             ui.checkbox(WIN_OSC, &mut state.show_osc);
             ui.checkbox(WIN_FFT, &mut state.show_fft);
+            ui.checkbox(WIN_CHANNEL_DIAG, &mut state.show_channel_diag);
             ui.checkbox(WIN_CONSTELLATION, &mut state.show_constellation);
             ui.separator();
             ui.checkbox(WIN_NODE_A, &mut state.show_node_a);
@@ -642,6 +662,7 @@ fn render_main_menu_bar(
                 state.show_node_b = true;
                 state.show_packets = true;
                 state.show_at_terminal = true;
+                state.show_channel_diag = true;
                 state.show_logs = true;
             }
         });
@@ -2720,5 +2741,194 @@ fn render_at_terminal_content(ui: &Ui, engine: &mut ModemEngine, state: &mut Das
         state.at.execute_line(&cmd, engine);
         state.at_scroll_to_bottom = true;
         state.at_refocus_input = true;
+    }
+}
+
+/// Real-time EL Amber Channel Diagnostics window:
+/// - 228-subcarrier SNR curve (`0.38..21.66 kHz`) with QAM margin guides
+/// - 8-subband adaptive QAM Bit-Loading bars (`OFF / QPSK / 16 / 64 / 256 / 1024-QAM`)
+/// - Live V.X2 Dynamic SRA switch counter + AEC ERLE status
+fn render_channel_diag_content(
+    ui: &Ui,
+    engine: &mut ModemEngine,
+    snap: &TelemetrySnapshot,
+    state: &mut DashboardState,
+) {
+    if snap.node_b.is_some() {
+        let src_lbl = if state.diag_show_node_b {
+            "View: B RX##cd_src"
+        } else {
+            "View: A RX##cd_src"
+        };
+        if ui.small_button(src_lbl) {
+            state.diag_show_node_b = !state.diag_show_node_b;
+        }
+        ui.same_line();
+    }
+
+    let mut sra_on = engine.config.sra_enabled;
+    if ui.checkbox("SRA##cd_sra", &mut sra_on) {
+        engine.config.sra_enabled = sra_on;
+        engine.telemetry.push_log(format!(
+            "V.X2 Dynamic SRA: {} (active on connect)",
+            if sra_on { "ON" } else { "OFF" }
+        ));
+    }
+
+    let node = if state.diag_show_node_b {
+        snap.node_b.as_ref().unwrap_or(&snap.node_a)
+    } else {
+        &snap.node_a
+    };
+
+    ui.same_line();
+    ui.text_colored(EL_BRIGHT, format!("SRA:{}", node.sra_switches));
+    if node.aec_erle_db > 0.1 || node.aec_delay_ms > 0.1 {
+        ui.same_line();
+        ui.text_colored(
+            EL_ORANGE,
+            format!("ERLE:{:.1}dB ({:.1}ms)", node.aec_erle_db, node.aec_delay_ms),
+        );
+    }
+
+    let rx_lbl = node
+        .rx_vx2_profile
+        .or(snap.negotiated_vx2_profile)
+        .map(|p| p.label())
+        .unwrap_or_else(|| "Awaiting V.X2".to_string());
+    ui.text_colored(EL_HOT, rx_lbl);
+
+    let avail = ui.content_region_avail();
+    let w = avail[0].max(100.0).floor();
+    let total_h = avail[1].max(110.0).floor();
+    let upper_h = (total_h * 0.56).floor().max(54.0);
+    let lower_h = (total_h - upper_h - 6.0).floor().max(50.0);
+
+    // 1. Upper plot: 228-bin live subcarrier SNR (0..55 dB) with QAM threshold guide lines.
+    {
+        let raw = ui.cursor_screen_pos();
+        let origin = [raw[0].floor(), raw[1].floor()];
+        let end = [origin[0] + w, origin[1] + upper_h];
+        let draw = ui.get_window_draw_list();
+
+        draw.add_rect(origin, end, EL_BG_GLASS).filled(true).build();
+        draw.add_rect(origin, end, EL_GRID).build();
+
+        // Horizontal QAM threshold guide lines.
+        let guides = [
+            (35.5f32, "1024Q", EL_HOT),
+            (29.0f32, "256Q", EL_BRIGHT),
+            (22.0f32, "64Q", EL_ORANGE),
+            (15.0f32, "16Q", EL_MID),
+        ];
+        for (db, tag, col) in guides {
+            let y = (end[1] - (db / 55.0) * upper_h).floor();
+            draw.add_line([origin[0], y], [end[0], y], [col[0], col[1], col[2], 0.25])
+                .thickness(1.0)
+                .build();
+            draw.add_text([origin[0] + 3.0, (y - 11.0).max(origin[1] + 1.0)], EL_MUTED, tag);
+        }
+
+        if !node.bin_snr_db.is_empty() {
+            let n = node.bin_snr_db.len();
+            let plot_x0 = origin[0] + 38.0;
+            let plot_w = (w - 40.0).max(20.0);
+            let step_x = plot_w / (n.saturating_sub(1).max(1)) as f32;
+            let mut prev = [
+                plot_x0.floor(),
+                (end[1] - (node.bin_snr_db[0].clamp(0.0, 55.0) / 55.0) * upper_h).floor(),
+            ];
+            for (i, &snr) in node.bin_snr_db.iter().enumerate().skip(1) {
+                let x = (plot_x0 + i as f32 * step_x).floor();
+                let y = (end[1] - (snr.clamp(0.0, 55.0) / 55.0) * upper_h).floor();
+                let col = if snr >= 35.5 {
+                    EL_HOT
+                } else if snr >= 22.0 {
+                    EL_BRIGHT
+                } else if snr >= 15.0 {
+                    EL_ORANGE
+                } else {
+                    EL_CRIT
+                };
+                draw.add_line(prev, [x, y], col).thickness(1.0).build();
+                prev = [x, y];
+            }
+        } else {
+            draw.add_text(
+                [origin[0] + 44.0, (origin[1] + upper_h * 0.45).floor()],
+                EL_MUTED,
+                "Subcarrier SNR curve activates in V.X2 OFDM mode",
+            );
+        }
+        draw.add_text(
+            [end[0] - 88.0, origin[1] + 2.0],
+            EL_MUTED,
+            "0.4-21.7 kHz",
+        );
+        ui.dummy([w, upper_h]);
+    }
+
+    ui.dummy([0.0, 4.0]);
+
+    // 2. Lower plot: 8-Subband Adaptive QAM Bit-Loading Bars (`SB0..SB7`).
+    {
+        let raw = ui.cursor_screen_pos();
+        let origin = [raw[0].floor(), raw[1].floor()];
+        let end = [origin[0] + w, origin[1] + lower_h];
+        let draw = ui.get_window_draw_list();
+
+        draw.add_rect(origin, end, EL_BG_GLASS).filled(true).build();
+        draw.add_rect(origin, end, EL_GRID).build();
+
+        let prof = node.rx_vx2_profile.or(snap.negotiated_vx2_profile);
+        let pad_x = 6.0;
+        let col_w = ((w - pad_x * 2.0) / 8.0).max(16.0);
+        let bar_top = origin[1] + 15.0;
+        let bar_bot = end[1] - 15.0;
+        let bar_max_h = (bar_bot - bar_top).max(12.0);
+
+        for sb in 0..8 {
+            let bx0 = (origin[0] + pad_x + sb as f32 * col_w + 2.0).floor();
+            let bx1 = (origin[0] + pad_x + (sb + 1) as f32 * col_w - 3.0)
+                .floor()
+                .max(bx0 + 6.0);
+            let bits = prof.map(|p| p.subband_bits[sb]).unwrap_or(0);
+            let snr = node.subband_snr_db[sb];
+
+            let frac = (bits as f32 / 10.0).clamp(0.0, 1.0);
+            let fill_h = (bar_max_h * frac).floor();
+            let col = match bits {
+                10 => EL_HOT,
+                8 => EL_BRIGHT,
+                6 => EL_ORANGE,
+                4 => EL_MID,
+                2 => [0.65, 0.35, 0.05, 1.0],
+                _ => [0.18, 0.11, 0.02, 0.6],
+            };
+            if bits > 0 {
+                draw.add_rect([bx0, bar_bot - fill_h], [bx1, bar_bot], col)
+                    .filled(true)
+                    .build();
+            }
+            draw.add_rect([bx0, bar_top], [bx1, bar_bot], EL_GRID).build();
+
+            let qam_lbl = match bits {
+                10 => "1024",
+                8 => "256",
+                6 => "64",
+                4 => "16",
+                2 => "QPSK",
+                _ => "OFF",
+            };
+            draw.add_text([bx0 + 1.0, origin[1] + 2.0], if bits > 0 { EL_HOT } else { EL_MUTED }, qam_lbl);
+            let bot_lbl = if snr > 0.5 {
+                format!("S{}:{:.0}", sb, snr)
+            } else {
+                format!("SB{}", sb)
+            };
+            draw.add_text([bx0 + 1.0, bar_bot + 1.0], EL_MUTED, &bot_lbl);
+        }
+
+        ui.dummy([w, lower_h]);
     }
 }

@@ -942,5 +942,38 @@ mod ui_snapshot_tests {
             900,
             &dir_path.join("12_at_terminal_v42_leds.png"),
         );
+
+        // Verify Channel Diagnostics window (228-bin SNR curve + 8-subband QAM Bit-Loading + SRA).
+        let mut diag_engine = build_populated_engine(ModemPreset::Vx2HyperOfdm, DuplexMode::StereoSplit);
+        let mix_prof = crate::config::Vx2Profile {
+            subband_bits: [10, 10, 10, 10, 8, 6, 4, 0],
+            ldpc_rate: crate::config::LdpcRate::Rate5_6,
+            cp_len: 32,
+        };
+        diag_engine.telemetry.set_negotiated_vx2_profile(Some(mix_prof));
+        let snrs = [44.0, 41.2, 39.5, 36.8, 32.1, 25.4, 18.2, 8.0];
+        let bins: Vec<f32> = (0..228)
+            .map(|i| {
+                let f = i as f32 / 227.0;
+                (45.0 - 36.0 * f * f + (i as f32 * 0.25).sin() * 1.4).clamp(4.0, 50.0)
+            })
+            .collect();
+        diag_engine.telemetry.update_node(false, |n| {
+            n.rx_vx2_profile = Some(mix_prof);
+            n.tx_vx2_profile = Some(mix_prof);
+            n.subband_snr_db = snrs;
+            n.bin_snr_db = bins;
+            n.sra_switches = 3;
+        });
+        let mut diag_state = DashboardState::default();
+        diag_state.fft_voiceband_zoom = false;
+        diag_state.show_fft = false; // Bring Channel Diag tab to foreground for clear inspection!
+        render_dashboard_to_png(
+            &mut diag_engine,
+            &mut diag_state,
+            1420,
+            900,
+            &dir_path.join("13_channel_diag_sra.png"),
+        );
     }
 }
