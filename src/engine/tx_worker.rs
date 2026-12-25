@@ -1,0 +1,285 @@
+//! Online TX data worker: V.X2 SRA profile application, V.42 LAPM ARQ scheduling,
+//! half-duplex CSMA/echo-blanking gating, and blocking ring-buffer sample output.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::Receiver;
+use ringbuf::traits::{Observer, Producer};
+
+use crate::audio::LiveAudioParams;
+use crate::config::{NodeRole, Vx2Profile};
+use crate::dsp::framing::FLAG_CTRL;
+use crate::dsp::modem::ModemModulator;
+use crate::dsp::v42::{V42Link, V42_I_HDR_LEN};
+use crate::telemetry::SharedTelemetry;
+
+use super::TxPacket;
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_tx_data_loop(
+    is_node_b: bool,
+    role: NodeRole,
+    half_duplex: bool,
+    session_epoch: Instant,
+    mut modulator: Box<dyn ModemModulator>,
+    rx_packets: Receiver<TxPacket>,
+    mut audio_tx: ringbuf::HeapProd<f32>,
+    tx_blanking: Arc<AtomicBool>,
+    rx_carrier_active: Arc<AtomicBool>,
+    last_rx_activity_ms: Arc<AtomicU64>,
+    v42_link: Option<Arc<Mutex<V42Link>>>,
+    pending_sra_to_peer: Arc<Mutex<Option<Vx2Profile>>>,
+    pending_local_tx_profile: Arc<Mutex<Option<Vx2Profile>>>,
+    audio_params: LiveAudioParams,
+    telemetry: SharedTelemetry,
+    stop: Arc<AtomicBool>,
+) {
+    let gap = vec![0.0f32; 480];
+    let mut last_tx_end: Option<Instant> = None;
+
+    // Helper: transmit one framed payload over audio with Half-Duplex CSMA/echo-blanking protection.
+    let transmit_wire = |flags: u8,
+                         payload: &[u8],
+                         modulator: &mut Box<dyn ModemModulator>,
+                         audio_tx: &mut ringbuf::HeapProd<f32>,
+                         last_tx_end: &mut Option<Instant>| {
+        if half_duplex {
+            let echo_blank_ms = audio_params.get_echo_blank_ms() as u64;
+            let rx_turnaround_ms = echo_blank_ms + 45;
+            const POST_TX_YIELD_MS: u64 = 190;
+            const IDLE_ANSWERER_STAGGER_MS: u64 = 60;
+
+            let gate_start = Instant::now();
+            let gate_deadline = gate_start + Duration::from_secs(6);
+            let mut idle_stagger_done = role != NodeRole::Answerer;
+
+            while Instant::now() < gate_deadline && !stop.load(Ordering::Relaxed) {
+                if rx_carrier_active.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+
+                let now_ms = session_epoch.elapsed().as_millis() as u64;
+                let last_rx_ms = last_rx_activity_ms.load(Ordering::Acquire);
+                if last_rx_ms > 0 && now_ms.saturating_sub(last_rx_ms) < rx_turnaround_ms {
+                    idle_stagger_done = true;
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+
+                if let Some(tx_end) = *last_tx_end {
+                    if tx_end.elapsed() < Duration::from_millis(POST_TX_YIELD_MS) {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                }
+
+                if !idle_stagger_done {
+                    if gate_start.elapsed() < Duration::from_millis(IDLE_ANSWERER_STAGGER_MS) {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    idle_stagger_done = true;
+                    continue;
+                }
+
+                break;
+            }
+            tx_blanking.store(true, Ordering::SeqCst);
+        }
+
+        let samples = modulator.modulate_frame(flags, payload);
+        push_samples_blocking(audio_tx, &samples, &stop);
+        push_samples_blocking(audio_tx, &gap, &stop);
+
+        if half_duplex {
+            let drain_deadline = Instant::now() + Duration::from_secs(4);
+            while !audio_tx.is_empty()
+                && Instant::now() < drain_deadline
+                && !stop.load(Ordering::Relaxed)
+            {
+                thread::sleep(Duration::from_millis(4));
+            }
+            let tail_ms = audio_params.get_echo_blank_ms() as u64;
+            let tail_deadline = Instant::now() + Duration::from_millis(tail_ms);
+            while Instant::now() < tail_deadline && !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(4));
+            }
+            tx_blanking.store(false, Ordering::SeqCst);
+            *last_tx_end = Some(Instant::now());
+        }
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        // Apply any hitless V.X2 SRA TX profile update received from the peer immediately!
+        if let Some(new_prof) = pending_local_tx_profile
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            modulator.set_vx2_profile(new_prof);
+            telemetry.update_node(is_node_b, |n| {
+                n.tx_vx2_profile = Some(new_prof);
+                n.sra_switches += 1;
+            });
+            if !is_node_b {
+                telemetry.set_negotiated_vx2_profile(Some(new_prof));
+            }
+            telemetry.push_log(format!(
+                "SRA ({}): TX adapted -> {} ({})",
+                role.label(),
+                new_prof.label(),
+                new_prof.encode_compact()
+            ));
+        }
+
+        // High-priority robust QPSK `FLAG_CTRL` SRA feedback frame to tell the peer to adapt TX!
+        if let Some(req_prof) = pending_sra_to_peer.lock().ok().and_then(|mut g| g.take()) {
+            let msg = format!("SRA:{}", req_prof.encode_compact());
+            telemetry.update_node(is_node_b, |n| {
+                n.tx_led_until = Some(Instant::now() + Duration::from_millis(180));
+            });
+            transmit_wire(
+                FLAG_CTRL,
+                msg.as_bytes(),
+                &mut modulator,
+                &mut audio_tx,
+                &mut last_tx_end,
+            );
+            continue;
+        }
+
+        if let Some(ref v42_arc) = v42_link {
+            let now = Instant::now();
+
+            // Priority 1: V.42 LAPM fast-retransmit (`REJ`) or `T401` timeout retransmission.
+            let retx = v42_arc.lock().ok().and_then(|mut g| g.poll_retransmit(now));
+            if let Some(wf) = retx {
+                telemetry.update_node(is_node_b, |n| n.record_v42_retransmit());
+                transmit_wire(
+                    wf.flags,
+                    &wf.payload,
+                    &mut modulator,
+                    &mut audio_tx,
+                    &mut last_tx_end,
+                );
+                continue;
+            }
+
+            // Priority 2: Dequeue a new packet when sliding window has space.
+            let can_send = v42_arc.lock().map(|g| g.can_send_new()).unwrap_or(true);
+            let next_pkt = if can_send {
+                rx_packets.try_recv().ok()
+            } else {
+                None
+            };
+            if let Some(pkt) = next_pkt {
+                let wf = v42_arc
+                    .lock()
+                    .unwrap()
+                    .enqueue_new_i_frame(pkt.flags, &pkt.payload, now);
+                let depth = rx_packets.len();
+                let wire_body_len = wf.payload.len().saturating_sub(V42_I_HDR_LEN);
+                telemetry.update_node(is_node_b, |n| {
+                    n.tx_queue_depth = depth;
+                    n.record_tx(wf.raw_len);
+                    n.record_v42_comp_stats(wf.raw_len, wire_body_len, wf.compressed);
+                });
+                transmit_wire(
+                    wf.flags,
+                    &wf.payload,
+                    &mut modulator,
+                    &mut audio_tx,
+                    &mut last_tx_end,
+                );
+                continue;
+            }
+
+            // Priority 3: Standalone V.42 Supervisory `REJ` / `RR` ACK frame.
+            let sup = v42_arc.lock().ok().and_then(|mut g| g.poll_supervisory(now));
+            if let Some(wf) = sup {
+                telemetry.update_node(is_node_b, |n| {
+                    n.tx_led_until = Some(Instant::now() + Duration::from_millis(160));
+                });
+                transmit_wire(
+                    wf.flags,
+                    &wf.payload,
+                    &mut modulator,
+                    &mut audio_tx,
+                    &mut last_tx_end,
+                );
+                continue;
+            }
+
+            // Idle wait: sleep briefly or wake immediately when a new outbound packet arrives.
+            if can_send {
+                if let Ok(pkt) = rx_packets.recv_timeout(Duration::from_millis(12)) {
+                    let wf = v42_arc.lock().unwrap().enqueue_new_i_frame(
+                        pkt.flags,
+                        &pkt.payload,
+                        Instant::now(),
+                    );
+                    let depth = rx_packets.len();
+                    let wire_body_len = wf.payload.len().saturating_sub(V42_I_HDR_LEN);
+                    telemetry.update_node(is_node_b, |n| {
+                        n.tx_queue_depth = depth;
+                        n.record_tx(wf.raw_len);
+                        n.record_v42_comp_stats(wf.raw_len, wire_body_len, wf.compressed);
+                    });
+                    transmit_wire(
+                        wf.flags,
+                        &wf.payload,
+                        &mut modulator,
+                        &mut audio_tx,
+                        &mut last_tx_end,
+                    );
+                } else {
+                    telemetry.update_node(is_node_b, |n| n.tx_queue_depth = rx_packets.len());
+                }
+            } else {
+                telemetry.update_node(is_node_b, |n| n.tx_queue_depth = rx_packets.len());
+                thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            // Direct unbuffered mode (`AT&Q0` / `--no-v42`): transmit raw frames identically to legacy mode.
+            match rx_packets.recv_timeout(Duration::from_millis(30)) {
+                Ok(pkt) => {
+                    let depth = rx_packets.len();
+                    telemetry.update_node(is_node_b, |n| {
+                        n.tx_queue_depth = depth;
+                        n.record_tx(pkt.payload.len());
+                    });
+                    transmit_wire(
+                        pkt.flags,
+                        &pkt.payload,
+                        &mut modulator,
+                        &mut audio_tx,
+                        &mut last_tx_end,
+                    );
+                }
+                Err(_) => {
+                    telemetry.update_node(is_node_b, |n| n.tx_queue_depth = 0);
+                }
+            }
+        }
+    }
+    tx_blanking.store(false, Ordering::SeqCst);
+}
+
+pub(super) fn push_samples_blocking(
+    prod: &mut ringbuf::HeapProd<f32>,
+    samples: &[f32],
+    stop: &AtomicBool,
+) {
+    let mut idx = 0;
+    while idx < samples.len() && !stop.load(Ordering::Relaxed) {
+        let pushed = prod.push_slice(&samples[idx..]);
+        idx += pushed;
+        if idx < samples.len() {
+            thread::sleep(Duration::from_millis(4));
+        }
+    }
+}
