@@ -560,7 +560,7 @@ mod ui_snapshot_tests {
             io.display_framebuffer_scale = [1.0, 1.0];
         }
         apply_el_amber_theme(imgui.style_mut());
-        let _ = configure_fonts(&mut imgui, None, false, 1.0);
+        let _ = configure_fonts(&mut imgui, None, engine.config.system_font_fallback, 1.0);
 
         // Build CPU-side RGBA32 font atlas texture once.
         let (atlas_w, atlas_h, atlas_rgba) = {
@@ -853,5 +853,19 @@ mod ui_snapshot_tests {
             }
             render_dashboard_to_png(&mut engine, &mut state, w, h, &dir_path.join(fname));
         }
+
+        // Verify localized CJK audio device names render cleanly with system font fallback.
+        let mut cjk_engine = build_populated_engine(ModemPreset::V29_9600, DuplexMode::HalfDuplexMono);
+        cjk_engine.config.virtual_wire = false;
+        cjk_engine.config.preferred_output_device = Some("MacBook Pro 扬声器".to_string());
+        cjk_engine.config.preferred_input_device = Some("MacBook Pro 麦克风".to_string());
+        let mut cjk_state = DashboardState::default();
+        render_dashboard_to_png(
+            &mut cjk_engine,
+            &mut cjk_state,
+            1420,
+            900,
+            &dir_path.join("09_cjk_device_fallback.png"),
+        );
     }
 }

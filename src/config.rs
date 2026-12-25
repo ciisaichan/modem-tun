@@ -95,9 +95,13 @@ pub struct CliArgs {
     #[arg(long, global = true)]
     pub fallback_font: Option<PathBuf>,
 
-    /// Auto-detect a standard macOS system font and merge it as fallback into ImGui's default font.
+    /// Auto-detect a system CJK/Unicode fallback font (enabled by default; kept for compatibility).
     #[arg(long, default_value_t = false, global = true)]
     pub system_font_fallback: bool,
+
+    /// Disable automatic system CJK/Unicode fallback font loading (use built-in ASCII ProggyClean only).
+    #[arg(long, default_value_t = false, global = true)]
+    pub no_system_font_fallback: bool,
 
     /// Automatically dial and connect immediately on startup.
     #[arg(long, default_value_t = false, global = true)]
@@ -487,7 +491,7 @@ impl AppConfig {
             mtu: cli.mtu.clamp(256, 1500),
             headless: cli.headless,
             fallback_font: cli.fallback_font,
-            system_font_fallback: cli.system_font_fallback,
+            system_font_fallback: !cli.no_system_font_fallback || cli.system_font_fallback,
             auto_connect: cli.auto_connect || cli.headless,
         }
     }

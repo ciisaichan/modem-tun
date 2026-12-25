@@ -1,7 +1,9 @@
 //! Dear ImGui font loading policy:
-//! - Uses Dear ImGui's built-in default font (`ProggyClean`) as the primary font.
-//! - Optionally merges a user-specified or macOS system fallback font using `merge_mode = true`
-//!   so extended glyphs render gracefully without replacing the default ImGui aesthetic.
+//! - Uses Dear ImGui's built-in default pixel font (`ProggyClean`) for all ASCII glyphs.
+//! - Automatically merges a platform CJK/Unicode system fallback font (`MergeMode = true`) with
+//!   `FontGlyphRanges::chinese_simplified_common()` so localized OS audio device names (e.g.,
+//!   `MacBook Pro 扬声器`, `麦克风`, Japanese/fullwidth labels) render cleanly without altering the
+//!   retro pixel-art English UI.
 
 use std::path::{Path, PathBuf};
 
@@ -10,32 +12,38 @@ use imgui::{Context, FontConfig, FontGlyphRanges, FontSource};
 #[cfg(target_os = "macos")]
 const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-    "/System/Library/Fonts/SFNS.ttf",
-    "/System/Library/Fonts/Geneva.ttf",
-    "/System/Library/Fonts/Helvetica.ttc",
-    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/STHeiti Light.ttc",
+    "/System/Library/Fonts/Supplemental/NISC18030.ttf",
 ];
 
 #[cfg(target_os = "windows")]
 const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[
-    r"C:\Windows\Fonts\consola.ttf",
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\msyh.ttf",
+    r"C:\Windows\Fonts\simhei.ttf",
+    r"C:\Windows\Fonts\simsun.ttc",
     r"C:\Windows\Fonts\segoeui.ttf",
     r"C:\Windows\Fonts\arial.ttf",
 ];
 
 #[cfg(target_os = "linux")]
 const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[
-    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-    "/usr/share/fonts/gnu-free/FreeMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
 ];
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[];
 
-/// Configure ImGui's font atlas with the built-in default font and optional system fallback.
+/// Configure ImGui's font atlas with the built-in default pixel font and CJK/Unicode fallback.
 ///
 /// Returns a human-readable English description of the loaded font configuration for logging.
 pub fn configure_fonts(
@@ -47,7 +55,8 @@ pub fn configure_fonts(
     // Snap HiDPI scaling to an exact integer multiple so ImGui's 13px bitmap font stays razor-sharp.
     let int_scale = hidpi_scale.round().max(1.0);
     let base_size = 13.0 * int_scale;
-    let fallback_size = 13.0 * int_scale;
+    // Slightly taller CJK fallback matches ProggyClean's visual cap-height & baseline cleanly.
+    let fallback_size = 14.0 * int_scale;
 
     let fallback_path: Option<PathBuf> = if let Some(path) = explicit_fallback {
         Some(path.to_path_buf())
@@ -83,10 +92,12 @@ pub fn configure_fonts(
 
     if let Some((ref path, ref bytes)) = fallback_bytes {
         // In imgui-rs 0.12, passing multiple FontSource entries to `add_font` automatically
-        // enables MergeMode for every source after the first (acting as glyph fallback).
+        // enables MergeMode for every source after the first: ASCII stays on ProggyClean while
+        // CJK/extended glyphs fall back to the merged system font.
         let merge_cfg = FontConfig {
             size_pixels: fallback_size,
-            glyph_ranges: FontGlyphRanges::default(),
+            glyph_ranges: FontGlyphRanges::chinese_simplified_common(),
+            glyph_offset: [0.0, 1.0 * int_scale],
             oversample_h: 1,
             oversample_v: 1,
             pixel_snap_h: true,
@@ -104,7 +115,7 @@ pub fn configure_fonts(
         ]);
         imgui.io_mut().font_global_scale = 1.0 / int_scale;
         format!(
-            "ImGui default font ({:.0}px) + merged fallback '{}'",
+            "ImGui default font ({:.0}px) + CJK fallback '{}'",
             base_size,
             path.display()
         )
@@ -114,5 +125,50 @@ pub fn configure_fonts(
         }]);
         imgui.io_mut().font_global_scale = 1.0 / int_scale;
         format!("ImGui default font ({:.0}px, no fallback merged)", base_size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_cjk_fallback_loads_and_renders_chinese_device_glyphs() {
+        let mut imgui = Context::create();
+        imgui.set_ini_filename(None);
+        let summary = configure_fonts(&mut imgui, None, true, 2.0);
+        let tex = imgui.fonts().build_rgba32_texture();
+        assert!(tex.width > 0 && tex.height > 0);
+        // Ensure atlas fits comfortably within standard GPU texture limits (8192px).
+        assert!(
+            tex.width <= 8192 && tex.height <= 8192,
+            "Font atlas {}x{} exceeds 8192px GPU limit ({})",
+            tex.width,
+            tex.height,
+            summary
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(
+                summary.contains("CJK fallback"),
+                "Expected macOS system CJK fallback font to load, got: {}",
+                summary
+            );
+            let font_id = imgui.fonts().fonts()[0];
+            let font = imgui.fonts().get_font(font_id).expect("default font");
+            // Verify Chinese audio device glyphs are genuinely rasterized (not '?').
+            let raw_font = font as *const imgui::Font as *mut imgui::sys::ImFont;
+            for ch in ['扬', '声', '器', '麦', '克', '风', '耳', '机', 'A', '0'] {
+                let glyph = unsafe { imgui::sys::ImFont_FindGlyphNoFallback(raw_font, ch as u32) };
+                assert!(
+                    !glyph.is_null(),
+                    "Missing glyph '{}' (U+{:04X}) in font atlas ({})",
+                    ch,
+                    ch as u32,
+                    summary
+                );
+            }
+        }
     }
 }
