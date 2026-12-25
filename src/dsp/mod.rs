@@ -5,7 +5,9 @@
 pub mod framing;
 pub mod fsk;
 pub mod handshake;
+pub mod ldpc;
 pub mod modem;
+pub mod ofdm;
 pub mod qam;
 pub mod rrc;
 pub mod scrambler;

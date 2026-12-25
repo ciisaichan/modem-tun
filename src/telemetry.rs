@@ -4,11 +4,11 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::config::Vx1Tier;
+use crate::config::{Vx1Tier, Vx2Profile};
 use crate::dsp::spectrum::{SpectrumAnalyzer, FFT_BINS};
 
 pub const WAVEFORM_CAPACITY: usize = 2048;
-pub const CONSTELLATION_CAPACITY: usize = 256;
+pub const CONSTELLATION_CAPACITY: usize = 1024;
 pub const PACKET_HISTORY_CAPACITY: usize = 200;
 pub const LOG_HISTORY_CAPACITY: usize = 300;
 
@@ -207,6 +207,7 @@ pub struct TelemetrySnapshot {
     pub handshake_stage: String,
     pub active_backend: String,
     pub negotiated_vx1_tier: Option<Vx1Tier>,
+    pub negotiated_vx2_profile: Option<Vx2Profile>,
     pub node_a: NodeTelemetry,
     pub node_b: Option<NodeTelemetry>,
     pub wave_ch0: Vec<f32>,
@@ -223,6 +224,7 @@ struct TelemetryInner {
     handshake_stage: String,
     active_backend: String,
     negotiated_vx1_tier: Option<Vx1Tier>,
+    negotiated_vx2_profile: Option<Vx2Profile>,
     node_a: NodeTelemetry,
     node_b: Option<NodeTelemetry>,
     wave_ch0: VecDeque<f32>,
@@ -250,6 +252,7 @@ impl SharedTelemetry {
             handshake_stage: String::new(),
             active_backend: "Disconnected".to_string(),
             negotiated_vx1_tier: None,
+            negotiated_vx2_profile: None,
             node_a,
             node_b,
             wave_ch0: VecDeque::from(vec![0.0; WAVEFORM_CAPACITY]),
@@ -296,6 +299,16 @@ impl SharedTelemetry {
 
     pub fn negotiated_vx1_tier(&self) -> Option<Vx1Tier> {
         self.inner.lock().ok().and_then(|g| g.negotiated_vx1_tier)
+    }
+
+    pub fn set_negotiated_vx2_profile(&self, profile: Option<Vx2Profile>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.negotiated_vx2_profile = profile;
+        }
+    }
+
+    pub fn negotiated_vx2_profile(&self) -> Option<Vx2Profile> {
+        self.inner.lock().ok().and_then(|g| g.negotiated_vx2_profile)
     }
 
     pub fn reset_nodes(&self, node_a: NodeTelemetry, node_b: Option<NodeTelemetry>) {
@@ -420,6 +433,7 @@ impl SharedTelemetry {
             handshake_stage: g.handshake_stage.clone(),
             active_backend: g.active_backend.clone(),
             negotiated_vx1_tier: g.negotiated_vx1_tier,
+            negotiated_vx2_profile: g.negotiated_vx2_profile,
             node_a: g.node_a.clone(),
             node_b: g.node_b.clone(),
             wave_ch0: g.wave_ch0.iter().copied().collect(),

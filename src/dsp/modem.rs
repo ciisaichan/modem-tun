@@ -1,8 +1,9 @@
 //! Unified physical-layer modem interface abstracting narrowband FSK (Bell 103 / V.21 / Bell 202)
 //! and single-carrier passband QAM/DPSK (V.22 / V.22bis / V.29 / V.32).
 
-use crate::config::{ModemPreset, NodeRole, Vx1Tier};
+use crate::config::{ModemPreset, NodeRole, Vx1Tier, Vx2Profile};
 use crate::dsp::fsk::{FskDemodulator, FskModulator, FskProfile};
+use crate::dsp::ofdm::{ideal_qam_targets, OfdmDemodulator, OfdmModulator};
 use crate::dsp::qam::{QamDemodulator, QamModulator, QamProfile};
 use crate::telemetry::ConstellationPoint;
 
@@ -51,14 +52,25 @@ pub fn build_tx_rx_modems(
     preset: ModemPreset,
     role: NodeRole,
 ) -> (Box<dyn ModemModulator>, Box<dyn ModemDemodulator>) {
-    build_tx_rx_modems_for_tier(preset, role, None)
+    build_tx_rx_modems_for_session(preset, role, None, None)
 }
 
 /// Build TX and RX modulator/demodulator instances, honoring an optional negotiated `V.X1` tier.
+#[allow(dead_code)]
 pub fn build_tx_rx_modems_for_tier(
     preset: ModemPreset,
     role: NodeRole,
     vx1_tier: Option<Vx1Tier>,
+) -> (Box<dyn ModemModulator>, Box<dyn ModemDemodulator>) {
+    build_tx_rx_modems_for_session(preset, role, vx1_tier, None)
+}
+
+/// Build TX and RX modulator/demodulator instances, honoring negotiated `V.X1` or `V.X2` parameters.
+pub fn build_tx_rx_modems_for_session(
+    preset: ModemPreset,
+    role: NodeRole,
+    vx1_tier: Option<Vx1Tier>,
+    vx2_profile: Option<Vx2Profile>,
 ) -> (Box<dyn ModemModulator>, Box<dyn ModemDemodulator>) {
     let tx_high = matches!(role, NodeRole::Answerer);
     let rx_high = matches!(role, NodeRole::Caller);
@@ -69,6 +81,12 @@ pub fn build_tx_rx_modems_for_tier(
         (
             Box::new(FskModulator::new(tx_prof)),
             Box::new(FskDemodulator::new(rx_prof)),
+        )
+    } else if preset == ModemPreset::Vx2HyperOfdm {
+        let prof = vx2_profile.unwrap_or_else(Vx2Profile::turbo_48k_1024qam);
+        (
+            Box::new(OfdmModulator::new(prof)),
+            Box::new(OfdmDemodulator::new(prof)),
         )
     } else if preset == ModemPreset::Vx1HyperBand {
         let tier = vx1_tier.unwrap_or(Vx1Tier::T4Turbo80k);
@@ -91,14 +109,15 @@ pub fn build_tx_rx_modems_for_tier(
 /// Build the visual specification for rendering FFT markers and Constellation targets.
 #[allow(dead_code)]
 pub fn visual_spec(preset: ModemPreset, use_high_band: bool) -> ModemVisualSpec {
-    visual_spec_for_tier(preset, use_high_band, None)
+    visual_spec_for_session(preset, use_high_band, None, None)
 }
 
-/// Build the visual specification, honoring an optional negotiated `V.X1` tier.
-pub fn visual_spec_for_tier(
+/// Build the visual specification, honoring negotiated `V.X1` tier or `V.X2` OFDM profile.
+pub fn visual_spec_for_session(
     preset: ModemPreset,
     use_high_band: bool,
     vx1_tier: Option<Vx1Tier>,
+    vx2_profile: Option<Vx2Profile>,
 ) -> ModemVisualSpec {
     if preset.is_fsk() {
         let prof = FskProfile::for_standard(preset, use_high_band);
@@ -107,6 +126,15 @@ pub fn visual_spec_for_tier(
             constellation_targets: vec![(-0.75, 0.0, "0"), (0.75, 0.0, "1")],
             axis_x_label: "Freq Disc",
             axis_y_label: "Jitter",
+        }
+    } else if preset == ModemPreset::Vx2HyperOfdm {
+        let prof = vx2_profile.unwrap_or_else(Vx2Profile::turbo_48k_1024qam);
+        let (f_lo, f_hi) = prof.active_band_hz();
+        ModemVisualSpec {
+            marker_freqs_hz: vec![f_lo, f_hi],
+            constellation_targets: ideal_qam_targets(prof.dominant_bits_per_sc()),
+            axis_x_label: "I",
+            axis_y_label: "Q",
         }
     } else {
         let prof = if preset == ModemPreset::Vx1HyperBand {

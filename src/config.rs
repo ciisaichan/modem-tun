@@ -300,7 +300,330 @@ impl Vx1Tier {
     }
 }
 
-/// Authentic historical PSTN dial-up standards plus the modern wideband `V.X1 HyperBand v1.0`.
+/// Systematic Quasi-Cyclic LDPC code rates used by `V.X2 HyperOFDM v2.0`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LdpcRate {
+    /// Rate 3/4 (`N=1152, K=864, M=288`, ~6 dB coding gain for noisy / acoustic / PSTN links).
+    Rate3_4,
+    /// Rate 5/6 (`N=1152, K=960, M=192`, ~5 dB coding gain for Hi-Fi 64-QAM links).
+    Rate5_6,
+    /// Rate 7/8 (`N=1536, K=1344, M=192`, ~4 dB coding gain for ultra-fast 256/1024-QAM links).
+    Rate7_8,
+}
+
+impl LdpcRate {
+    pub fn label(self) -> &'static str {
+        match self {
+            LdpcRate::Rate7_8 => "7/8",
+            LdpcRate::Rate5_6 => "5/6",
+            LdpcRate::Rate3_4 => "3/4",
+        }
+    }
+
+    pub fn code_char(self) -> char {
+        match self {
+            LdpcRate::Rate7_8 => '7',
+            LdpcRate::Rate5_6 => '5',
+            LdpcRate::Rate3_4 => '3',
+        }
+    }
+
+    pub fn from_code_char(c: char) -> Option<Self> {
+        match c {
+            '7' => Some(LdpcRate::Rate7_8),
+            '5' => Some(LdpcRate::Rate5_6),
+            '3' => Some(LdpcRate::Rate3_4),
+            _ => None,
+        }
+    }
+
+    pub fn ratio(self) -> f32 {
+        match self {
+            LdpcRate::Rate7_8 => 7.0 / 8.0,
+            LdpcRate::Rate5_6 => 5.0 / 6.0,
+            LdpcRate::Rate3_4 => 3.0 / 4.0,
+        }
+    }
+}
+
+/// Inclusive FFT bin ranges (`k * 93.75 Hz` at 48 kHz, `N=512`) for the 8 `V.X2 HyperOFDM` subbands.
+pub const VX2_SUBBANDS: [(usize, usize); 8] = [
+    (4, 35),    // SB0: 0.38 - 3.28 kHz (PSTN voiceband)
+    (36, 63),   // SB1: 3.38 - 5.91 kHz
+    (64, 91),   // SB2: 6.00 - 8.53 kHz
+    (92, 119),  // SB3: 8.63 - 11.16 kHz
+    (120, 147), // SB4: 11.25 - 13.78 kHz
+    (148, 175), // SB5: 13.88 - 16.41 kHz
+    (176, 211), // SB6: 16.50 - 19.78 kHz (44.1 kHz upper edge)
+    (212, 231), // SB7: 19.88 - 21.66 kHz (48 kHz extended band)
+];
+
+/// Fixed 12 comb pilot FFT bin indices spanning all 8 subbands (2 inside SB0 for PSTN SCO tracking).
+pub const VX2_PILOT_BINS: [usize; 12] = [10, 28, 46, 66, 86, 106, 126, 146, 166, 186, 206, 224];
+
+/// Negotiated 8-subband bit-loading, LDPC rate, and cyclic prefix profile for `V.X2 HyperOFDM v2.0`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Vx2Profile {
+    /// Bits per subcarrier for each of the 8 subbands (`0, 2, 4, 6, 8, or 10`).
+    pub subband_bits: [u8; 8],
+    pub ldpc_rate: LdpcRate,
+    /// Cyclic prefix length in samples (`24`, `32`, `64`, or `96` at 48 kHz).
+    pub cp_len: usize,
+}
+
+impl Vx2Profile {
+    /// Peak 48 kHz clean profile: all 8 subbands at 1024-QAM + LDPC 7/8 (~169.3k net / 193.4k raw).
+    pub fn turbo_48k_1024qam() -> Self {
+        Self {
+            subband_bits: [10; 8],
+            ldpc_rate: LdpcRate::Rate7_8,
+            cp_len: 24,
+        }
+    }
+
+    /// Clean 44.1 kHz profile: SB0..SB6 (0.38-19.78 kHz) at 1024-QAM + LDPC 7/8 (~152.1k net / 173.8k raw).
+    #[allow(dead_code)]
+    pub fn clean_44k_1024qam() -> Self {
+        Self {
+            subband_bits: [10, 10, 10, 10, 10, 10, 10, 0],
+            ldpc_rate: LdpcRate::Rate7_8,
+            cp_len: 32,
+        }
+    }
+
+    /// Ultra-robust QPSK-OFDM profile used for handshake capability exchange (`SB0..SB6` or `SB0`).
+    pub fn robust_control(wideband: bool) -> Self {
+        Self {
+            subband_bits: if wideband {
+                [2, 2, 2, 2, 2, 2, 0, 0]
+            } else {
+                [2, 0, 0, 0, 0, 0, 0, 0]
+            },
+            ldpc_rate: LdpcRate::Rate3_4,
+            cp_len: 96,
+        }
+    }
+
+    /// Recommend optimal per-subband bit-loading, LDPC rate, and CP length from measured 8-subband
+    /// SNRs (dB) and relative passband attenuation (dB below the strongest subband).
+    pub fn from_subband_snrs(snr_db: &[f32; 8], atten_db: &[f32; 8]) -> Self {
+        let mut bits = [0u8; 8];
+        for i in 0..8 {
+            // Shut off severely rolled-off subbands (>18 dB below reference passband).
+            if atten_db[i] > 18.0 {
+                bits[i] = 0;
+                continue;
+            }
+            let s = snr_db[i];
+            bits[i] = if s >= 35.5 {
+                10 // 1024-QAM
+            } else if s >= 29.0 {
+                8 // 256-QAM
+            } else if s >= 22.0 {
+                6 // 64-QAM
+            } else if s >= 15.0 {
+                4 // 16-QAM
+            } else if s >= 7.5 {
+                2 // QPSK
+            } else {
+                0
+            };
+        }
+        // Guarantee at least SB0 QPSK fallback if the entire probe was noisy.
+        if bits.iter().all(|&b| b == 0) {
+            bits[0] = 2;
+        }
+
+        let active_cnt = bits.iter().filter(|&&b| b > 0).count();
+        let min_active_bits = bits.iter().copied().filter(|&b| b > 0).min().unwrap_or(2);
+        let max_active_bits = bits.iter().copied().max().unwrap_or(2);
+
+        let ldpc_rate = if active_cnt <= 2 {
+            // Narrowband / PSTN path: maximize reliability with Rate 3/4.
+            LdpcRate::Rate3_4
+        } else if min_active_bits >= 8 {
+            LdpcRate::Rate7_8
+        } else if max_active_bits >= 6 && min_active_bits >= 6 {
+            LdpcRate::Rate5_6
+        } else {
+            LdpcRate::Rate3_4
+        };
+
+        let cp_len = if active_cnt <= 2 {
+            96 // Steep PSTN IIR group delay protection
+        } else if bits[7] >= 8 && min_active_bits >= 8 {
+            24 // Clean flat 48 kHz wired/virtual interface
+        } else if min_active_bits >= 6 {
+            32 // Clean 44.1 kHz / moderate wideband
+        } else {
+            64 // Acoustic / dispersive room protection
+        };
+
+        Self {
+            subband_bits: bits,
+            ldpc_rate,
+            cp_len,
+        }
+    }
+
+    /// Take the symmetric worst-case intersection of `A->B` and `B->A` profiles.
+    pub fn intersect(self, other: Self) -> Self {
+        let mut bits = [0u8; 8];
+        for i in 0..8 {
+            bits[i] = self.subband_bits[i].min(other.subband_bits[i]);
+        }
+        if bits.iter().all(|&b| b == 0) {
+            bits[0] = 2;
+        }
+        Self {
+            subband_bits: bits,
+            ldpc_rate: self.ldpc_rate.min(other.ldpc_rate),
+            cp_len: self.cp_len.max(other.cp_len),
+        }
+    }
+
+    /// Raw bits carried per single 512-pt OFDM data symbol across all active non-pilot bins.
+    pub fn raw_bits_per_symbol(&self) -> usize {
+        let mut total = 0usize;
+        for (sb_idx, &(lo, hi)) in VX2_SUBBANDS.iter().enumerate() {
+            let b = self.subband_bits[sb_idx] as usize;
+            if b == 0 {
+                continue;
+            }
+            for bin in lo..=hi {
+                if !VX2_PILOT_BINS.contains(&bin) {
+                    total += b;
+                }
+            }
+        }
+        total
+    }
+
+#[allow(dead_code)]
+    /// Number of active non-pilot data subcarriers.
+    pub fn active_data_bins(&self) -> usize {
+        let mut count = 0usize;
+        for (sb_idx, &(lo, hi)) in VX2_SUBBANDS.iter().enumerate() {
+            if self.subband_bits[sb_idx] == 0 {
+                continue;
+            }
+            for bin in lo..=hi {
+                if !VX2_PILOT_BINS.contains(&bin) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    /// Uncoded physical-layer throughput in bps (excluding STS/LTS preamble).
+    pub fn raw_bitrate_bps(&self) -> u32 {
+        let sym_samples = 512 + self.cp_len;
+        let sym_rate = 48_000.0 / sym_samples as f64;
+        (self.raw_bits_per_symbol() as f64 * sym_rate).round() as u32
+    }
+
+    /// Net coded throughput in bps after QC-LDPC redundancy.
+    pub fn net_bitrate_bps(&self) -> u32 {
+        (self.raw_bitrate_bps() as f32 * self.ldpc_rate.ratio()).round() as u32
+    }
+
+    /// Highest active bits/subcarrier (`2, 4, 6, 8, or 10`), used for Constellation rendering & labels.
+    pub fn dominant_bits_per_sc(&self) -> u8 {
+        self.subband_bits.iter().copied().max().unwrap_or(2).max(2)
+    }
+
+    pub fn dominant_qam_name(&self) -> &'static str {
+        match self.dominant_bits_per_sc() {
+            10 => "1024-QAM",
+            8 => "256-QAM",
+            6 => "64-QAM",
+            4 => "16-QAM",
+            _ => "QPSK",
+        }
+    }
+
+    /// Active passband lower and upper frequencies in Hz for FFT visual markers.
+    pub fn active_band_hz(&self) -> (f32, f32) {
+        let df = 48_000.0 / 512.0;
+        let mut lo_bin = 4usize;
+        let mut hi_bin = 35usize;
+        let mut found = false;
+        for (i, &(lo, hi)) in VX2_SUBBANDS.iter().enumerate() {
+            if self.subband_bits[i] > 0 {
+                if !found {
+                    lo_bin = lo;
+                    found = true;
+                }
+                hi_bin = hi;
+            }
+        }
+        (lo_bin as f32 * df, hi_bin as f32 * df)
+    }
+
+    /// Encode into a compact 16-byte ASCII token like `"AAAAAAAA:7:24"` for handshake negotiation.
+    pub fn encode_compact(&self) -> String {
+        let mut bl = String::with_capacity(8);
+        for &b in &self.subband_bits {
+            let ch = match b {
+                10 => 'A',
+                8 => '8',
+                6 => '6',
+                4 => '4',
+                2 => '2',
+                _ => '0',
+            };
+            bl.push(ch);
+        }
+        format!("{}:{}:{}", bl, self.ldpc_rate.code_char(), self.cp_len)
+    }
+
+    /// Decode a compact token produced by [`Self::encode_compact`].
+    pub fn decode_compact(s: &str) -> Option<Self> {
+        let mut parts = s.trim().split(':');
+        let bl = parts.next()?;
+        let rate_s = parts.next()?;
+        let cp_s = parts.next()?;
+        if bl.len() != 8 {
+            return None;
+        }
+        let mut subband_bits = [0u8; 8];
+        for (i, ch) in bl.chars().enumerate() {
+            subband_bits[i] = match ch {
+                'A' | 'a' => 10,
+                '8' => 8,
+                '6' => 6,
+                '4' => 4,
+                '2' => 2,
+                '0' => 0,
+                _ => return None,
+            };
+        }
+        let ldpc_rate = LdpcRate::from_code_char(rate_s.chars().next()?)?;
+        let cp_len: usize = cp_s.parse().ok()?;
+        if !matches!(cp_len, 24 | 32 | 64 | 96) {
+            return None;
+        }
+        Some(Self {
+            subband_bits,
+            ldpc_rate,
+            cp_len,
+        })
+    }
+
+    /// Human-readable status badge (e.g. `"VX2 169k 1024-QAM [7/8]"`).
+    pub fn label(&self) -> String {
+        let kbps = self.net_bitrate_bps() as f32 / 1000.0;
+        format!(
+            "VX2 {:.1}k {} [{}]",
+            kbps,
+            self.dominant_qam_name(),
+            self.ldpc_rate.label()
+        )
+    }
+}
+
+/// Authentic historical PSTN dial-up standards plus the modern wideband `V.X1` & `V.X2` protocols.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ModemPreset {
     /// Bell 103 (1962): 300 bps FDD BFSK (1070/1270 Hz & 2025/2225 Hz).
@@ -330,10 +653,13 @@ pub enum ModemPreset {
     /// V.X1 HyperBand v1.0 (Modern 44.1 kHz PC Audio): up to 80,000 bps adaptive 32-Cross QAM (1.4-19.8 kHz).
     #[value(name = "vx1")]
     Vx1HyperBand,
+    /// V.X2 HyperOFDM v2.0 (Shannon-pushing PC Audio): 512-pt DMT-OFDM + 1024-QAM + QC-LDPC (~169k net / 193k raw mono).
+    #[value(name = "vx2")]
+    Vx2HyperOfdm,
 }
 
 impl ModemPreset {
-    pub const ALL: [ModemPreset; 9] = [
+    pub const ALL: [ModemPreset; 10] = [
         ModemPreset::Bell103,
         ModemPreset::V21,
         ModemPreset::Bell202,
@@ -343,6 +669,7 @@ impl ModemPreset {
         ModemPreset::V29_9600,
         ModemPreset::V32_9600,
         ModemPreset::Vx1HyperBand,
+        ModemPreset::Vx2HyperOfdm,
     ];
 
     pub fn label(self) -> &'static str {
@@ -356,6 +683,7 @@ impl ModemPreset {
             ModemPreset::V29_9600 => "V.29 (9600 bps 16-Star)",
             ModemPreset::V32_9600 => "V.32 (9600 bps 16-QAM)",
             ModemPreset::Vx1HyperBand => "V.X1 HyperBand (80k 32-QAM)",
+            ModemPreset::Vx2HyperOfdm => "V.X2 HyperOFDM (170k 1024-QAM)",
         }
     }
 
@@ -367,6 +695,7 @@ impl ModemPreset {
             ModemPreset::V32_4800 => 4800,
             ModemPreset::V29_9600 | ModemPreset::V32_9600 => 9600,
             ModemPreset::Vx1HyperBand => 80_000,
+            ModemPreset::Vx2HyperOfdm => Vx2Profile::turbo_48k_1024qam().net_bitrate_bps(),
         }
     }
 
@@ -378,6 +707,7 @@ impl ModemPreset {
             ModemPreset::Bell202 => 1200,
             ModemPreset::V32_4800 | ModemPreset::V29_9600 | ModemPreset::V32_9600 => 2400,
             ModemPreset::Vx1HyperBand => 16_000,
+            ModemPreset::Vx2HyperOfdm => 19_343,
         }
     }
 
@@ -389,7 +719,7 @@ impl ModemPreset {
     }
 
     pub fn is_wideband(self) -> bool {
-        matches!(self, ModemPreset::Vx1HyperBand)
+        matches!(self, ModemPreset::Vx1HyperBand | ModemPreset::Vx2HyperOfdm)
     }
 
     /// True for standards that natively divide Caller/Answerer into non-overlapping FDD bands.

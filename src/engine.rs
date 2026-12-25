@@ -13,11 +13,13 @@ use ringbuf::traits::{Consumer, Observer, Producer};
 use crate::audio::coreaudio::{list_audio_devices, start_coreaudio, AudioDeviceInventory};
 use crate::audio::virtual_wire::start_virtual_wire;
 use crate::audio::{ActiveAudioHandle, LiveAudioParams};
-use crate::config::{AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole, Vx1Tier};
+use crate::config::{
+    AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole, Vx1Tier, Vx2Profile,
+};
 use crate::dsp::framing::{summarize_packet, FLAG_IPV4, FLAG_TEST};
 use crate::dsp::handshake::{run_answerer_handshake, run_caller_handshake};
 use crate::dsp::modem::{
-    build_tx_rx_modems_for_tier, visual_spec_for_tier, ModemDemodulator, ModemModulator,
+    build_tx_rx_modems_for_session, visual_spec_for_session, ModemDemodulator, ModemModulator,
     ModemVisualSpec,
 };
 use crate::net::nat::LoopbackNatRule;
@@ -220,6 +222,15 @@ impl ModemEngine {
                 None
             },
         );
+        self.telemetry.set_negotiated_vx2_profile(
+            if self.config.preset == ModemPreset::Vx2HyperOfdm
+                && self.config.handshake_style == HandshakeStyle::Off
+            {
+                Some(Vx2Profile::turbo_48k_1024qam())
+            } else {
+                None
+            },
+        );
 
         // 2. Start audio backend (Host OS Audio or Virtual Wire simulator).
         let (audio_handle, endpoints) = if self.config.virtual_wire {
@@ -409,6 +420,7 @@ impl ModemEngine {
             self.telemetry.set_link_state(LinkState::Idle);
             self.telemetry.set_active_backend("Disconnected");
             self.telemetry.set_negotiated_vx1_tier(None);
+            self.telemetry.set_negotiated_vx2_profile(None);
             self.telemetry.push_log("Link disconnected (IDLE)");
         }
     }
@@ -434,7 +446,12 @@ impl ModemEngine {
             return;
         }
         self.test_seq += 1;
-        let active_bps = if self.config.preset == ModemPreset::Vx1HyperBand {
+        let active_bps = if self.config.preset == ModemPreset::Vx2HyperOfdm {
+            self.telemetry
+                .negotiated_vx2_profile()
+                .map(|p| p.net_bitrate_bps())
+                .unwrap_or_else(|| self.config.preset.bitrate_bps())
+        } else if self.config.preset == ModemPreset::Vx1HyperBand {
             self.telemetry
                 .negotiated_vx1_tier()
                 .map(|t| t.bitrate_bps())
@@ -473,7 +490,8 @@ impl ModemEngine {
     /// Return visual specification for rendering FFT markers and Constellation targets.
     pub fn visual_spec(&self, use_high_band: bool) -> ModemVisualSpec {
         let tier = self.telemetry.negotiated_vx1_tier();
-        visual_spec_for_tier(self.config.preset, use_high_band, tier)
+        let vx2 = self.telemetry.negotiated_vx2_profile();
+        visual_spec_for_session(self.config.preset, use_high_band, tier, vx2)
     }
 }
 
@@ -534,6 +552,12 @@ fn spawn_node_lifecycle(
             } else {
                 None
             };
+            let mut negotiated_vx2_profile: Option<Vx2Profile> =
+                if preset == ModemPreset::Vx2HyperOfdm {
+                    Some(Vx2Profile::turbo_48k_1024qam())
+                } else {
+                    None
+                };
             // In Half-Duplex Mono (or mono FDD handshake turns), blank local echo tail during handshake turns.
             let hs_echo_blank_ms = if duplex == DuplexMode::HalfDuplexMono {
                 audio_params.get_echo_blank_ms() as u64
@@ -585,6 +609,10 @@ fn spawn_node_lifecycle(
                             negotiated_vx1_tier = Some(tier);
                             telemetry.set_negotiated_vx1_tier(Some(tier));
                         }
+                        if let Some(prof) = outcome.negotiated_vx2_profile {
+                            negotiated_vx2_profile = Some(prof);
+                            telemetry.set_negotiated_vx2_profile(Some(prof));
+                        }
                         // Flush any packets queued before Online, BEFORE signaling readiness.
                         while rx_packets.try_recv().is_ok() {}
                         while audio_rx.try_pop().is_some() {}
@@ -628,8 +656,12 @@ fn spawn_node_lifecycle(
             let rx_carrier_active = Arc::new(AtomicBool::new(false));
             let last_rx_activity_ms = Arc::new(AtomicU64::new(0));
 
-            let (modulator, demodulator) =
-                build_tx_rx_modems_for_tier(preset, role, negotiated_vx1_tier);
+            let (modulator, demodulator) = build_tx_rx_modems_for_session(
+                preset,
+                role,
+                negotiated_vx1_tier,
+                negotiated_vx2_profile,
+            );
             let rx_handle = spawn_rx_data_worker(
                 &format!("{}-rx", thread_name),
                 is_node_b,
@@ -653,9 +685,17 @@ fn spawn_node_lifecycle(
                 if live >= expected_ready * 2 && !failed_flag.load(Ordering::Relaxed) {
                     telemetry.clear_constellations();
                     telemetry.set_link_state(LinkState::Online);
-                    let mode_desc = match negotiated_vx1_tier {
-                        Some(t) => format!("V.X1 HyperBand [{}]", t.label()),
-                        None => preset.label().to_string(),
+                    let mode_desc = if let Some(p) = negotiated_vx2_profile {
+                        format!(
+                            "V.X2 HyperOFDM [{} | net {} / raw {} bps]",
+                            p.label(),
+                            p.net_bitrate_bps(),
+                            p.raw_bitrate_bps()
+                        )
+                    } else if let Some(t) = negotiated_vx1_tier {
+                        format!("V.X1 HyperBand [{}]", t.label())
+                    } else {
+                        preset.label().to_string()
                     };
                     telemetry.push_log(format!("CARRIER LOCKED - Link ONLINE ({})", mode_desc));
                 }
@@ -1790,6 +1830,7 @@ mod tests {
             ModemPreset::V29_9600,
             ModemPreset::V32_9600,
             ModemPreset::Vx1HyperBand,
+            ModemPreset::Vx2HyperOfdm,
         ] {
             assert_eq!(
                 DuplexMode::FddMono.normalize_for_preset(preset),
@@ -1813,6 +1854,7 @@ mod tests {
             (ModemPreset::V29_9600, DuplexMode::HalfDuplexMono, 3, 84),
             (ModemPreset::Bell202, DuplexMode::HalfDuplexMono, 2, 64),
             (ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, 3, 84),
+            (ModemPreset::Vx2HyperOfdm, DuplexMode::HalfDuplexMono, 3, 84),
             (ModemPreset::Bell103, DuplexMode::FddMono, 1, 20),
             (ModemPreset::V21, DuplexMode::FddMono, 1, 20),
             (ModemPreset::V22bis, DuplexMode::FddMono, 2, 64),
@@ -1990,6 +2032,175 @@ mod tests {
                 0,
                 "Mono {:?} ({:?}) had Answerer CRC errors: {:?}",
                 preset, duplex, snap.packets
+            );
+
+            stop.store(true, Ordering::Relaxed);
+            let _ = ha.join();
+            let _ = hb.join();
+            drop(vw);
+        }
+    }
+
+    #[test]
+    fn live_vx2_handshake_negotiates_1024qam_256qam_and_pstn_fallback() {
+        // Test live 2-way V.X2-HS v2.0 wideband OFDM sounder + QPSK-OFDM negotiation + 1500B data!
+        let scenarios: &[(&str, f32, bool, u8, u32)] = &[
+            ("clean-48k-1024qam", 55.0, false, 10, 165_000),
+            // Virtual Wire adds AWGN calibrated to 0.42 nominal RMS (while OFDM RMS is ~0.24, ~5 dB lower),
+            // so Virtual Wire `snr_db = 36.0` gives ~31 dB effective OFDM SNR -> 256-QAM (`~125-135 kbps` net)!
+            ("noisy-31db-256qam", 36.0, false, 8, 110_000),
+            ("pstn-300-3400hz", 55.0, true, 6, 10_000),
+        ];
+
+        for &(name, vw_snr_db, pstn_on, min_qam_bits, min_net_bps) in scenarios {
+            let params = LiveAudioParams::new(false, 0.0, vw_snr_db, pstn_on);
+            let (vw, eps) = start_virtual_wire(DuplexMode::StereoSplit, params.clone(), false);
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicUsize::new(0));
+            let failed = Arc::new(AtomicBool::new(false));
+            let tel = SharedTelemetry::new(
+                NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+                Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+            );
+            tel.set_link_state(LinkState::Handshaking);
+
+            let (tx_a_s, tx_a_r) = bounded(16);
+            let (tx_b_s, tx_b_r) = bounded(16);
+
+            let ha = spawn_node_lifecycle(
+                "vx2-a",
+                false,
+                NodeRole::Caller,
+                1,
+                "B->A",
+                ModemPreset::Vx2HyperOfdm,
+                DuplexMode::StereoSplit,
+                HandshakeStyle::Auto,
+                true,
+                eps.tx_ch0,
+                eps.rx_ch1,
+                tx_a_r,
+                None,
+                None,
+                ready.clone(),
+                2,
+                failed.clone(),
+                params.clone(),
+                tel.clone(),
+                stop.clone(),
+            );
+            let hb = spawn_node_lifecycle(
+                "vx2-b",
+                true,
+                NodeRole::Answerer,
+                0,
+                "A->B",
+                ModemPreset::Vx2HyperOfdm,
+                DuplexMode::StereoSplit,
+                HandshakeStyle::Auto,
+                true,
+                eps.tx_ch1,
+                eps.rx_ch0,
+                tx_b_r,
+                None,
+                None,
+                ready,
+                2,
+                failed,
+                params,
+                tel.clone(),
+                stop.clone(),
+            );
+
+            let start = Instant::now();
+            loop {
+                let snap = tel.snapshot();
+                if snap.link_state == LinkState::Online {
+                    break;
+                }
+                if snap.link_state == LinkState::NoCarrier
+                    || start.elapsed() > Duration::from_secs(12)
+                {
+                    panic!("V.X2 scenario '{}' handshake failed: {:?}", name, snap.logs);
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+
+            let snap_online = tel.snapshot();
+            let prof = snap_online
+                .negotiated_vx2_profile
+                .expect("V.X2 profile should be locked");
+            assert!(
+                prof.dominant_bits_per_sc() >= min_qam_bits,
+                "V.X2 '{}' negotiated {:?} (< {} b/sc), logs: {:?}",
+                name,
+                prof,
+                min_qam_bits,
+                snap_online.logs
+            );
+            assert!(
+                prof.net_bitrate_bps() >= min_net_bps,
+                "V.X2 '{}' net bitrate {} < {} bps ({:?})",
+                name,
+                prof.net_bitrate_bps(),
+                min_net_bps,
+                prof
+            );
+            if pstn_on {
+                assert!(
+                    prof.subband_bits[2..].iter().all(|&b| b == 0),
+                    "V.X2 PSTN should shut off high subbands, got {:?}",
+                    prof
+                );
+            }
+
+            // Send full 1500B MTU IPv4-sized frames simultaneously in BOTH directions!
+            let payload_ab: Vec<u8> = (0..1500).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let payload_ba: Vec<u8> = (0..1500).map(|i| ((i * 59 + 13) & 0xFF) as u8).collect();
+            tx_a_s
+                .send(TxPacket {
+                    flags: FLAG_IPV4,
+                    payload: payload_ab,
+                })
+                .unwrap();
+            tx_b_s
+                .send(TxPacket {
+                    flags: FLAG_IPV4,
+                    payload: payload_ba,
+                })
+                .unwrap();
+
+            let data_deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                let snap = tel.snapshot();
+                let ab_ok = snap
+                    .packets
+                    .iter()
+                    .any(|p| p.direction == "A->B" && p.crc_ok && p.size_bytes == 1500);
+                let ba_ok = snap
+                    .packets
+                    .iter()
+                    .any(|p| p.direction == "B->A" && p.crc_ok && p.size_bytes == 1500);
+                if ab_ok && ba_ok {
+                    break;
+                }
+                if Instant::now() > data_deadline {
+                    panic!(
+                        "V.X2 '{}' ({:?}) 1500B data failed: {:?}",
+                        name, prof, snap.packets
+                    );
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+
+            let snap = tel.snapshot();
+            assert_eq!(snap.node_a.crc_errors, 0, "V.X2 '{}' A CRC err", name);
+            assert_eq!(
+                snap.node_b.as_ref().unwrap().crc_errors,
+                0,
+                "V.X2 '{}' B CRC err",
+                name
             );
 
             stop.store(true, Ordering::Relaxed);

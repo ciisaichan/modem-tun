@@ -19,11 +19,14 @@ use std::time::{Duration, Instant};
 
 use ringbuf::traits::{Consumer, Observer, Producer};
 
-use crate::config::{HandshakeStyle, ModemPreset, NodeRole, Vx1Tier};
+use crate::config::{HandshakeStyle, ModemPreset, NodeRole, Vx1Tier, Vx2Profile};
 use crate::dsp::framing::FLAG_CTRL;
 use crate::dsp::fsk::{FskDemodulator, FskModulator, FskProfile};
 use crate::dsp::modem::{
-    build_tx_rx_modems, build_tx_rx_modems_for_tier, ModemDemodulator, ModemModulator,
+    build_tx_rx_modems, build_tx_rx_modems_for_session, ModemDemodulator, ModemModulator,
+};
+use crate::dsp::ofdm::{
+    analyze_vx2_sounder, gen_vx2_sounder, OfdmDemodulator, OfdmModulator, Vx2LineProbeResult,
 };
 use crate::dsp::SAMPLE_RATE;
 use crate::telemetry::SharedTelemetry;
@@ -64,6 +67,8 @@ enum HandshakeMode {
     ClassicV8V34,
     /// Original `V.X1-HS v1.0`: X-WAKE -> X-ANS -> X-CHIRP (0.3-20 kHz) -> 31-tone comb -> QPSK X-NEG -> X-TRN.
     Vx1HyperBand,
+    /// Original `V.X2-HS v2.0`: X2-WAKE -> X2-ANS -> 0.3-21k chirp + 8-sym 228-tone OFDM Sounder -> QPSK-OFDM X2-NEG -> X2-TRN.
+    Vx2HyperOfdm,
 }
 
 fn resolve_handshake_mode(style: HandshakeStyle, preset: ModemPreset) -> HandshakeMode {
@@ -77,6 +82,7 @@ fn resolve_handshake_mode(style: HandshakeStyle, preset: ModemPreset) -> Handsha
             ModemPreset::V32_4800 | ModemPreset::V32_9600 => HandshakeMode::V32,
             ModemPreset::V29_9600 => HandshakeMode::ClassicV8V34,
             ModemPreset::Vx1HyperBand => HandshakeMode::Vx1HyperBand,
+            ModemPreset::Vx2HyperOfdm => HandshakeMode::Vx2HyperOfdm,
         },
     }
 }
@@ -121,6 +127,7 @@ pub struct HandshakeOutcome {
     #[allow(dead_code)]
     pub measured_fmax_hz: Option<f32>,
     pub negotiated_vx1_tier: Option<Vx1Tier>,
+    pub negotiated_vx2_profile: Option<Vx2Profile>,
 }
 
 // ============================================================================
@@ -373,19 +380,49 @@ pub fn gen_vx1_wideband_comb(secs: f32) -> Vec<f32> {
     raw
 }
 
+/// `V.X2-HS v2.0` ascending 4-note wideband harmonic wakeup (`1.2 -> 2.8 -> 6.0 -> 12.0 kHz`).
+pub fn gen_vx2_wake() -> Vec<f32> {
+    let mut out = Vec::new();
+    for &f in &[1200.0f32, 2800.0, 6000.0, 12000.0] {
+        out.extend_from_slice(&gen_single_tone(f, 0.042, 0.40));
+    }
+    append_silence(&mut out, 0.03, SAMPLE_RATE as f32);
+    out
+}
+
+/// `V.X2-HS v2.0` dual-harmonic Answer Beacon (`2100 + 8400 Hz` with 25 Hz shimmer).
+pub fn gen_vx2_answer_beacon(secs: f32) -> Vec<f32> {
+    let sr = SAMPLE_RATE as f32;
+    let count = (secs * sr) as usize;
+    let ramp = (0.005 * sr) as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let t = i as f32 / sr;
+        let am = 1.0 + 0.15 * (TAU * 25.0 * t).sin();
+        let s = ((TAU * 2100.0 * t).sin() + (TAU * 8400.0 * t).sin()) * 0.24 * am;
+        out.push(s * edge_envelope(i, count, ramp));
+    }
+    out
+}
+
 /// Generate a short broadband equalizer training burst (`TRN` / `SB1` / `B1` / `X-TRN`) using the
 /// actual negotiated standard's modulator so the FFT & spectrum show authentic training.
 pub fn gen_broadband_trn(preset: ModemPreset, role: NodeRole) -> Vec<f32> {
-    gen_broadband_trn_for_tier(preset, role, None)
+    gen_broadband_trn_for_session(preset, role, None, None)
 }
 
-pub fn gen_broadband_trn_for_tier(
+pub fn gen_broadband_trn_for_session(
     preset: ModemPreset,
     role: NodeRole,
     vx1_tier: Option<Vx1Tier>,
+    vx2_profile: Option<Vx2Profile>,
 ) -> Vec<f32> {
-    let (mut tx, _rx) = build_tx_rx_modems_for_tier(preset, role, vx1_tier);
-    let bps = if preset == ModemPreset::Vx1HyperBand {
+    let (mut tx, _rx) = build_tx_rx_modems_for_session(preset, role, vx1_tier, vx2_profile);
+    let bps = if preset == ModemPreset::Vx2HyperOfdm {
+        vx2_profile
+            .unwrap_or_else(Vx2Profile::turbo_48k_1024qam)
+            .net_bitrate_bps()
+    } else if preset == ModemPreset::Vx1HyperBand {
         vx1_tier.unwrap_or(Vx1Tier::T4Turbo80k).bitrate_bps()
     } else {
         preset.bitrate_bps()
@@ -886,6 +923,40 @@ impl<'a> HandshakeIo<'a> {
         Err("Timed out waiting for V.X1 wideband comb probe".to_string())
     }
 
+    /// Wait for the `V.X2-HS v2.0` 8-symbol repeated 228-tone OFDM wideband channel sounder.
+    fn wait_for_vx2_sounder(&mut self, timeout: Duration) -> Result<Vx2LineProbeResult, String> {
+        let deadline = Instant::now() + timeout;
+        let mut accum = Vec::with_capacity(12_000);
+        let mut chunk = [0.0f32; 256];
+        let mut since_check = 0usize;
+
+        while Instant::now() < deadline {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err("Aborted by hang-up".to_string());
+            }
+            let n = self.read_rx_chunk(&mut chunk);
+            if n == 0 {
+                thread::sleep(Duration::from_millis(3));
+                continue;
+            }
+            accum.extend_from_slice(&chunk[..n]);
+            since_check += n;
+            // Once enough audio for the ~100 ms sounder is buffered, scan every ~20 ms.
+            if accum.len() >= 5_600 && since_check >= 1_024 {
+                since_check = 0;
+                if let Some(res) = analyze_vx2_sounder(&accum) {
+                    return Ok(res);
+                }
+                // Keep a rolling 180 ms window so earlier chirp audio slides out cleanly.
+                if accum.len() > 9_000 {
+                    let drop_n = accum.len() - 7_200;
+                    accum.drain(0..drop_n);
+                }
+            }
+        }
+        Err("Timed out waiting for V.X2 OFDM wideband sounder".to_string())
+    }
+
     /// Receive a valid `FLAG_CTRL` handshake frame using the provided live demodulator.
     fn recv_ctrl_frame(
         &mut self,
@@ -1202,6 +1273,7 @@ pub fn run_caller_handshake(
                 measured_snr_db: Some(snr_db),
                 measured_fmax_hz: Some(3_400.0),
                 negotiated_vx1_tier: None,
+                negotiated_vx2_profile: None,
             })
         }
 
@@ -1287,7 +1359,7 @@ pub fn run_caller_handshake(
 
             // Phase 4: Wideband RRC equalizer training burst at the negotiated gear tier.
             telemetry.set_handshake_stage(format!("V.X1 X-TRN ({})", tier.label()));
-            let trn = gen_broadband_trn_for_tier(preset, NodeRole::Caller, Some(tier));
+            let trn = gen_broadband_trn_for_session(preset, NodeRole::Caller, Some(tier), None);
             let _ = io.tx_and_drain(&trn);
             let _ = io.sleep_and_drain(140);
 
@@ -1295,6 +1367,99 @@ pub fn run_caller_handshake(
                 measured_snr_db: Some(ba.overall_snr_db),
                 measured_fmax_hz: Some(ba.fmax_hz),
                 negotiated_vx1_tier: Some(tier),
+                negotiated_vx2_profile: None,
+            })
+        }
+
+        HandshakeMode::Vx2HyperOfdm => {
+            // Phase 0: Send futuristic X2-WAKE 4-note harmonic sequence and detect X2-ANS beacon.
+            telemetry.set_handshake_stage("V.X2 X2-WAKE -> Wait X2-ANS");
+            let wake = gen_vx2_wake();
+            if !io.tx_and_drain(&wake) {
+                return Err("Aborted".to_string());
+            }
+            io.wait_for_blocks(960, 3, wait_answer_timeout, |b| {
+                block_matches_dual_tone(b, 2100.0, 8400.0, 0.14)
+                    || block_matches_single_tone(b, 2100.0, 0.34)
+            })
+            .map_err(|_| "No V.X2 X2-ANS answer beacon detected".to_string())?;
+            telemetry.push_log("Caller: Detected V.X2 X2-ANS beacon (2.1+8.4 kHz)");
+            if !io.sleep_and_drain(540 + io.echo_blank_ms) {
+                return Err("Aborted".to_string());
+            }
+
+            // Phase 1: Transmit 0.3-20 kHz sonar sweep + 8-symbol 228-tone OFDM wideband sounder.
+            telemetry.set_handshake_stage("V.X2 228-Tone OFDM Sounder");
+            let mut probe_tx = gen_vx1_chirp(0.24);
+            append_silence(&mut probe_tx, 0.04, SAMPLE_RATE as f32);
+            probe_tx.extend_from_slice(&gen_vx2_sounder());
+            append_silence(&mut probe_tx, 0.04, SAMPLE_RATE as f32);
+            if !io.tx_and_drain(&probe_tx) {
+                return Err("Aborted".to_string());
+            }
+
+            // Measure reverse-path (B->A) 8-subband SNR and bit-loading recommendation.
+            let ba = io.wait_for_vx2_sounder(Duration::from_millis(4500))?;
+            let ba_prof = ba.recommended_profile();
+            telemetry.push_log(format!(
+                "Caller: V.X2 Sounder (B->A) SNR={:.1}dB fmax={:.1}kHz -> {} ({})",
+                ba.overall_snr_db,
+                ba.fmax_hz / 1000.0,
+                ba_prof.label(),
+                ba_prof.encode_compact()
+            ));
+            telemetry.update_node(false, |n| {
+                n.measured_snr_db = Some(ba.overall_snr_db);
+                n.measured_fmax_hz = Some(ba.fmax_hz);
+            });
+            if !io.sleep_and_drain(180 + io.echo_blank_ms) {
+                return Err("Aborted".to_string());
+            }
+
+            // Phase 2: Exchange 8-subband bit-loading profile over ultra-robust SB0 QPSK-OFDM + LDPC 3/4.
+            telemetry.set_handshake_stage("V.X2 X2-NEG Bit-Loading Lock");
+            let ctrl_prof = Vx2Profile::robust_control(false);
+            let mut neg_tx = OfdmModulator::new(ctrl_prof);
+            let mut neg_rx = OfdmDemodulator::new(ctrl_prof);
+            let req = format!("VX2/2.0 P {}", ba_prof.encode_compact());
+
+            let mut locked_prof: Option<Vx2Profile> = None;
+            for attempt in 0..2 {
+                if !io.send_ctrl_frame(&mut neg_tx, &req) {
+                    return Err("Aborted".to_string());
+                }
+                if let Ok(reply) = io.recv_ctrl_frame(
+                    &mut neg_rx,
+                    "B -> A",
+                    Duration::from_millis(2400 + io.echo_blank_ms * 2),
+                ) {
+                    telemetry.push_log(format!("Caller: RX {}", reply));
+                    locked_prof = reply
+                        .split_whitespace()
+                        .last()
+                        .and_then(Vx2Profile::decode_compact);
+                    if locked_prof.is_some() {
+                        break;
+                    }
+                }
+                if attempt == 0 {
+                    telemetry.push_log("Caller: Retrying V.X2 X2-NEG frame...");
+                }
+            }
+            let profile =
+                locked_prof.ok_or_else(|| "V.X2 X2-NEG bit-loading lock timed out".to_string())?;
+
+            // Phase 3: Full-rate OFDM training burst at negotiated bit-loading & LDPC rate.
+            telemetry.set_handshake_stage(format!("V.X2 X2-TRN ({})", profile.label()));
+            let trn = gen_broadband_trn_for_session(preset, NodeRole::Caller, None, Some(profile));
+            let _ = io.tx_and_drain(&trn);
+            let _ = io.sleep_and_drain(140);
+
+            Ok(HandshakeOutcome {
+                measured_snr_db: Some(ba.overall_snr_db),
+                measured_fmax_hz: Some(ba.fmax_hz),
+                negotiated_vx1_tier: None,
+                negotiated_vx2_profile: Some(profile),
             })
         }
     }
@@ -1502,6 +1667,7 @@ pub fn run_answerer_handshake(
                 measured_snr_db: Some(snr_db),
                 measured_fmax_hz: Some(3_400.0),
                 negotiated_vx1_tier: None,
+                negotiated_vx2_profile: None,
             })
         }
 
@@ -1568,7 +1734,8 @@ pub fn run_answerer_handshake(
             ));
 
             // Phase 4: Wideband RRC equalizer training burst at the negotiated gear tier.
-            let trn = gen_broadband_trn_for_tier(preset, NodeRole::Answerer, Some(final_tier));
+            let trn =
+                gen_broadband_trn_for_session(preset, NodeRole::Answerer, Some(final_tier), None);
             let _ = io.tx_and_drain(&trn);
             let _ = io.sleep_and_drain(140);
 
@@ -1576,6 +1743,84 @@ pub fn run_answerer_handshake(
                 measured_snr_db: Some(ab.overall_snr_db),
                 measured_fmax_hz: Some(ab.fmax_hz),
                 negotiated_vx1_tier: Some(final_tier),
+                negotiated_vx2_profile: None,
+            })
+        }
+
+        HandshakeMode::Vx2HyperOfdm => {
+            // Phase 0: Send V.X2 dual-harmonic X2-ANS beacon (2100 + 8400 Hz shimmer).
+            telemetry.push_log("Answerer: TX V.X2 X2-ANS beacon (2.1 + 8.4 kHz)");
+            let beacon = gen_vx2_answer_beacon(0.58);
+            if !io.tx_and_drain(&beacon) {
+                return Err("Aborted".to_string());
+            }
+
+            // Phase 1: Receive Caller's 228-tone OFDM wideband sounder and measure A->B 8-subband SNR.
+            let ab = io.wait_for_vx2_sounder(Duration::from_millis(4500))?;
+            let ab_prof = ab.recommended_profile();
+            telemetry.push_log(format!(
+                "Answerer: V.X2 Sounder (A->B) SNR={:.1}dB fmax={:.1}kHz -> {} ({})",
+                ab.overall_snr_db,
+                ab.fmax_hz / 1000.0,
+                ab_prof.label(),
+                ab_prof.encode_compact()
+            ));
+            telemetry.update_node(is_node_b, |n| {
+                n.measured_snr_db = Some(ab.overall_snr_db);
+                n.measured_fmax_hz = Some(ab.fmax_hz);
+            });
+            if !io.sleep_and_drain(160 + io.echo_blank_ms) {
+                return Err("Aborted".to_string());
+            }
+
+            // Transmit Answerer's reverse-path 228-tone OFDM wideband sounder (B->A).
+            let mut probe_tx = gen_vx1_chirp(0.16);
+            append_silence(&mut probe_tx, 0.03, SAMPLE_RATE as f32);
+            probe_tx.extend_from_slice(&gen_vx2_sounder());
+            append_silence(&mut probe_tx, 0.04, SAMPLE_RATE as f32);
+            if !io.tx_and_drain(&probe_tx) {
+                return Err("Aborted".to_string());
+            }
+
+            // Phase 2: Negotiate symmetric per-subband bit-loading over robust SB0 QPSK-OFDM + LDPC 3/4.
+            let ctrl_prof = Vx2Profile::robust_control(false);
+            let mut neg_tx = OfdmModulator::new(ctrl_prof);
+            let mut neg_rx = OfdmDemodulator::new(ctrl_prof);
+            let req = io
+                .recv_ctrl_frame(&mut neg_rx, "A -> B", Duration::from_secs(4))
+                .map_err(|_| "Timed out waiting for Caller V.X2 X2-NEG frame".to_string())?;
+            telemetry.push_log(format!("Answerer: RX {}", req));
+
+            let peer_prof = req
+                .split_whitespace()
+                .last()
+                .and_then(Vx2Profile::decode_compact)
+                .unwrap_or(ab_prof);
+            let final_prof = ab_prof.intersect(peer_prof);
+
+            let lock_msg = format!("VX2/2.0 L {}", final_prof.encode_compact());
+            if !io.send_ctrl_frame(&mut neg_tx, &lock_msg) {
+                return Err("Aborted".to_string());
+            }
+            telemetry.push_log(format!(
+                "Answerer: V.X2 Bit-Loading Locked -> {} (net {} bps / raw {} bps | CP={})",
+                final_prof.label(),
+                final_prof.net_bitrate_bps(),
+                final_prof.raw_bitrate_bps(),
+                final_prof.cp_len
+            ));
+
+            // Phase 3: Full-rate OFDM training burst at negotiated bit-loading & LDPC rate.
+            let trn =
+                gen_broadband_trn_for_session(preset, NodeRole::Answerer, None, Some(final_prof));
+            let _ = io.tx_and_drain(&trn);
+            let _ = io.sleep_and_drain(140);
+
+            Ok(HandshakeOutcome {
+                measured_snr_db: Some(ab.overall_snr_db),
+                measured_fmax_hz: Some(ab.fmax_hz),
+                negotiated_vx1_tier: None,
+                negotiated_vx2_profile: Some(final_prof),
             })
         }
     }

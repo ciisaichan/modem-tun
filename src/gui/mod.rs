@@ -724,7 +724,11 @@ mod ui_snapshot_tests {
         engine.audio_params.set_rx_rms(0, 0.24);
         engine.audio_params.set_rx_rms(1, 0.24);
         engine.telemetry.set_link_state(LinkState::Online);
-        if preset == ModemPreset::Vx1HyperBand {
+        if preset == ModemPreset::Vx2HyperOfdm {
+            engine
+                .telemetry
+                .set_negotiated_vx2_profile(Some(crate::config::Vx2Profile::turbo_48k_1024qam()));
+        } else if preset == ModemPreset::Vx1HyperBand {
             engine
                 .telemetry
                 .set_negotiated_vx1_tier(Some(crate::config::Vx1Tier::T4Turbo80k));
@@ -735,61 +739,89 @@ mod ui_snapshot_tests {
         engine.telemetry.update_node(false, |n| {
             n.interface_name = "utun5".to_string();
             n.carrier_detect = true;
-            n.measured_snr_db = Some(34.2);
-            if preset == ModemPreset::Vx1HyperBand {
+            n.measured_snr_db = Some(if preset == ModemPreset::Vx2HyperOfdm { 42.5 } else { 34.2 });
+            if preset == ModemPreset::Vx2HyperOfdm {
+                n.measured_fmax_hz = Some(21_656.0);
+            } else if preset == ModemPreset::Vx1HyperBand {
                 n.measured_fmax_hz = Some(19_500.0);
             }
             n.sync_locks = 42;
-            n.tx_bps = 4820.0;
-            n.rx_bps = 9120.0;
+            n.tx_bps = if preset == ModemPreset::Vx2HyperOfdm { 164_200.0 } else { 4820.0 };
+            n.rx_bps = if preset == ModemPreset::Vx2HyperOfdm { 168_900.0 } else { 9120.0 };
         });
         engine.telemetry.update_node(true, |n| {
             n.interface_name = "utun6".to_string();
             n.carrier_detect = true;
-            n.measured_snr_db = Some(33.8);
-            if preset == ModemPreset::Vx1HyperBand {
+            n.measured_snr_db = Some(if preset == ModemPreset::Vx2HyperOfdm { 42.1 } else { 33.8 });
+            if preset == ModemPreset::Vx2HyperOfdm {
+                n.measured_fmax_hz = Some(21_656.0);
+            } else if preset == ModemPreset::Vx1HyperBand {
                 n.measured_fmax_hz = Some(19_500.0);
             }
             n.sync_locks = 41;
-            n.tx_bps = 9120.0;
-            n.rx_bps = 4820.0;
+            n.tx_bps = if preset == ModemPreset::Vx2HyperOfdm { 168_900.0 } else { 9120.0 };
+            n.rx_bps = if preset == ModemPreset::Vx2HyperOfdm { 164_200.0 } else { 4820.0 };
         });
 
-        // Feed realistic modulated tones into oscilloscope & FFT buffers.
-        let spec_low = engine.visual_spec(false);
-        let spec_high = engine.visual_spec(true);
-        let f0 = spec_low.marker_freqs_hz[0];
-        let f1 = spec_high.marker_freqs_hz[0];
-        let mut ch0 = Vec::with_capacity(2048);
-        let mut ch1 = Vec::with_capacity(2048);
-        for n in 0..2048 {
-            let t = n as f32 / SAMPLE_RATE as f32;
-            ch0.push(0.62 * (std::f32::consts::TAU * f0 * t).sin());
-            ch1.push(0.55 * (std::f32::consts::TAU * f1 * t).sin());
-        }
-        engine.telemetry.push_waveform(0, &ch0);
-        engine.telemetry.push_waveform(1, &ch1);
-
-        // Populate constellation around ideal targets.
-        let mut pts = Vec::new();
-        for (i, &(tx, ty, _)) in spec_low.constellation_targets.iter().enumerate() {
-            for k in 0..8 {
-                let jitter = ((i * 7 + k * 13) % 11) as f32 * 0.008 - 0.04;
-                let jitter2 = ((i * 11 + k * 5) % 11) as f32 * 0.008 - 0.04;
-                pts.push(ConstellationPoint {
-                    x: tx + jitter,
-                    y: ty + jitter2,
-                    symbol: (i % 4) as u8,
-                    evm: (jitter.hypot(jitter2) * 1.5).min(0.3),
-                });
+        // Feed realistic modulated tones (or genuine V.X2 1024-QAM OFDM audio + constellation!).
+        if preset == ModemPreset::Vx2HyperOfdm {
+            use crate::dsp::framing::FLAG_IPV4;
+            use crate::dsp::modem::{ModemDemodulator, ModemModulator};
+            use crate::dsp::ofdm::{OfdmDemodulator, OfdmModulator};
+            let prof = crate::config::Vx2Profile::turbo_48k_1024qam();
+            let mut tx = OfdmModulator::new(prof);
+            let mut rx = OfdmDemodulator::new(prof);
+            let payload: Vec<u8> = (0..1500).map(|i| ((i * 53 + 11) & 0xFF) as u8).collect();
+            let mut wave = vec![0.0f32; 128];
+            wave.extend_from_slice(&tx.modulate_frame(FLAG_IPV4, &payload));
+            wave.extend(std::iter::repeat_n(0.0f32, 1024));
+            let demod_out = rx.process_samples(&wave);
+            let mid = wave.len() / 2;
+            let slice = &wave[mid.saturating_sub(1024)..(mid + 1024).min(wave.len())];
+            engine.telemetry.push_waveform(0, slice);
+            engine.telemetry.push_waveform(1, slice);
+            engine
+                .telemetry
+                .update_node(false, |n| n.push_constellation(&demod_out.constellation_points));
+            engine
+                .telemetry
+                .update_node(true, |n| n.push_constellation(&demod_out.constellation_points));
+        } else {
+            let spec_low = engine.visual_spec(false);
+            let spec_high = engine.visual_spec(true);
+            let f0 = spec_low.marker_freqs_hz[0];
+            let f1 = spec_high.marker_freqs_hz[0];
+            let mut ch0 = Vec::with_capacity(2048);
+            let mut ch1 = Vec::with_capacity(2048);
+            for n in 0..2048 {
+                let t = n as f32 / SAMPLE_RATE as f32;
+                ch0.push(0.62 * (std::f32::consts::TAU * f0 * t).sin());
+                ch1.push(0.55 * (std::f32::consts::TAU * f1 * t).sin());
             }
+            engine.telemetry.push_waveform(0, &ch0);
+            engine.telemetry.push_waveform(1, &ch1);
+
+            // Populate constellation around ideal targets.
+            let mut pts = Vec::new();
+            for (i, &(tx, ty, _)) in spec_low.constellation_targets.iter().enumerate() {
+                for k in 0..8 {
+                    let jitter = ((i * 7 + k * 13) % 11) as f32 * 0.008 - 0.04;
+                    let jitter2 = ((i * 11 + k * 5) % 11) as f32 * 0.008 - 0.04;
+                    pts.push(ConstellationPoint {
+                        x: tx + jitter,
+                        y: ty + jitter2,
+                        symbol: (i % 4) as u8,
+                        evm: (jitter.hypot(jitter2) * 1.5).min(0.3),
+                    });
+                }
+            }
+            engine
+                .telemetry
+                .update_node(false, |n| n.push_constellation(&pts));
+            engine
+                .telemetry
+                .update_node(true, |n| n.push_constellation(&pts));
         }
-        engine
-            .telemetry
-            .update_node(false, |n| n.push_constellation(&pts));
-        engine
-            .telemetry
-            .update_node(true, |n| n.push_constellation(&pts));
 
         // Populate 40 packet rows so the Packets table scrolls past its viewport.
         for i in 0..40 {
@@ -840,6 +872,7 @@ mod ui_snapshot_tests {
             ("06_v21_24k_fft_zoomout.png", ModemPreset::V21, DuplexMode::FddMono, 1420, 900, false, false, None),
             ("07_vx1_80k_default.png", ModemPreset::Vx1HyperBand, DuplexMode::StereoSplit, 1420, 900, false, false, None),
             ("08_half_duplex_mono_help.png", ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, 1420, 900, false, true, None),
+            ("10_vx2_1024qam_ofdm.png", ModemPreset::Vx2HyperOfdm, DuplexMode::StereoSplit, 1420, 900, false, false, None),
         ];
 
         for &(fname, preset, duplex, w, h, fft_zoom, show_help, layout_override) in cases {

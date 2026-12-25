@@ -632,7 +632,13 @@ fn render_main_menu_bar(
         };
         ui.text_colored(state_col, pill);
         ui.same_line();
-        let rate_str = if engine.config.preset.is_wideband() {
+        let rate_str = if engine.config.preset == ModemPreset::Vx2HyperOfdm {
+            if let Some(prof) = snap.negotiated_vx2_profile {
+                format!(" {}", prof.label())
+            } else {
+                format!(" {} bps [VX2]", engine.config.preset.bitrate_bps())
+            }
+        } else if engine.config.preset == ModemPreset::Vx1HyperBand {
             if let Some(tier) = snap.negotiated_vx1_tier {
                 format!(" {} bps [{}]", tier.bitrate_bps(), tier.code())
             } else {
@@ -721,9 +727,10 @@ fn render_controls_content(
                         preset.label()
                     ));
                 }
-                // Auto-switch FFT span so V.X1 HyperBand's 1.4-19.8 kHz spectrum is immediately visible.
+                // Auto-switch FFT span so V.X1 / V.X2 wideband spectrum is immediately visible.
                 state.fft_voiceband_zoom = !preset.is_wideband();
                 engine.telemetry.set_negotiated_vx1_tier(None);
+                engine.telemetry.set_negotiated_vx2_profile(None);
                 engine.telemetry.clear_constellations();
                 engine
                     .telemetry
@@ -1170,7 +1177,18 @@ fn render_fft_content(
         state.fft_voiceband_zoom = !state.fft_voiceband_zoom;
     }
     ui.same_line();
-    let fft_rate_str = if engine.config.preset.is_wideband() {
+    let fft_rate_str = if engine.config.preset == ModemPreset::Vx2HyperOfdm {
+        if let Some(prof) = snap.negotiated_vx2_profile {
+            format!(
+                "{:.1}k net / {:.1}k raw ({})",
+                prof.net_bitrate_bps() as f32 / 1000.0,
+                prof.raw_bitrate_bps() as f32 / 1000.0,
+                prof.dominant_qam_name()
+            )
+        } else {
+            format!("{} bps (1024-QAM OFDM)", engine.config.preset.bitrate_bps())
+        }
+    } else if engine.config.preset == ModemPreset::Vx1HyperBand {
         if let Some(tier) = snap.negotiated_vx1_tier {
             format!("{} bps ({})", tier.bitrate_bps(), tier.code())
         } else {
@@ -1764,7 +1782,11 @@ fn draw_constellation_plot(
     );
     draw.add_text([cx + 4.0, origin[1] + 3.0], EL_MUTED, spec.axis_y_label);
 
-    // Ideal constellation target reticles (ultra-compact for 32-Cross QAM, compact for 16-QAM, larger for 2/4-point).
+    // Ideal constellation target reticles:
+    // - 256/1024-QAM (`mega_dense`): 1x1px dim micro-grid dots (zero clutter across 32x32 lattice!)
+    // - 32/64-QAM (`ultra_dense`): tiny 3px crosshairs
+    // - 16-QAM (`dense`): 4px crosshairs; 2/4-point: full reticles.
+    let mega_dense = spec.constellation_targets.len() >= 256;
     let ultra_dense = spec.constellation_targets.len() >= 32;
     let dense = spec.constellation_targets.len() >= 16;
     let arm = if ultra_dense {
@@ -1784,32 +1806,43 @@ fn draw_constellation_plot(
     for &(tx, ty, bits_label) in &spec.constellation_targets {
         let px = (cx + tx * radius).floor();
         let py = (cy - ty * radius).floor();
-        let target_col = [
-            1.0,
-            0.90,
-            0.45,
-            if ultra_dense {
-                0.62
-            } else if dense {
-                0.72
-            } else {
-                0.90
-            },
-        ];
-        draw.add_line([px - arm, py], [px + arm, py], target_col)
-            .thickness(1.0)
+        if mega_dense {
+            let dot_col = [1.0, 0.85, 0.35, 0.36];
+            draw.add_rect([px, py], [px + 1.0, py + 1.0], dot_col)
+                .filled(true)
+                .build();
+        } else {
+            let target_col = [
+                1.0,
+                0.90,
+                0.45,
+                if ultra_dense {
+                    0.62
+                } else if dense {
+                    0.72
+                } else {
+                    0.90
+                },
+            ];
+            draw.add_line([px - arm, py], [px + arm, py], target_col)
+                .thickness(1.0)
+                .build();
+            draw.add_line([px, py - arm], [px, py + arm], target_col)
+                .thickness(1.0)
+                .build();
+            draw.add_rect(
+                [px - box_r, py - box_r],
+                [px + box_r + 1.0, py + box_r + 1.0],
+                target_col,
+            )
             .build();
-        draw.add_line([px, py - arm], [px, py + arm], target_col)
-            .thickness(1.0)
-            .build();
-        draw.add_rect([px - box_r, py - box_r], [px + box_r + 1.0, py + box_r + 1.0], target_col)
-            .build();
-        if !bits_label.is_empty() {
-            draw.add_text([px + 5.0, py - 12.0], EL_HOT, bits_label);
+            if !bits_label.is_empty() {
+                draw.add_text([px + 5.0, py - 12.0], EL_HOT, bits_label);
+            }
         }
     }
 
-    // Demodulated symbol dots rendered as crisp 2x2 / 3x3 integer-snapped pixel squares.
+    // Demodulated symbol dots rendered as crisp 1x1 / 2x2 / 3x3 integer-snapped pixel squares.
     let total = points.len().max(1) as f32;
     let sym_palette: [[f32; 4]; 4] = [
         EL_HOT,
@@ -1819,7 +1852,11 @@ fn draw_constellation_plot(
     ];
     for (idx, pt) in points.iter().enumerate() {
         let age = (idx as f32 + 1.0) / total;
-        let alpha = 0.22 + 0.78 * age * age;
+        let alpha = if mega_dense {
+            0.35 + 0.65 * age
+        } else {
+            0.22 + 0.78 * age * age
+        };
         let base_col = if color_by_symbol {
             sym_palette[(pt.symbol as usize) % sym_palette.len()]
         } else if pt.evm < 0.18 {
@@ -1836,10 +1873,17 @@ fn draw_constellation_plot(
         let py = (cy - pt.y * radius)
             .floor()
             .clamp(origin[1] + 2.0, end[1] - 4.0);
-        let sz = if idx + 12 >= points.len() { 3.0 } else { 2.0 };
-        draw.add_rect([px - 1.0, py - 1.0], [px - 1.0 + sz, py - 1.0 + sz], col)
-            .filled(true)
-            .build();
+        if mega_dense {
+            let sz = if idx + 24 >= points.len() { 2.0 } else { 1.0 };
+            draw.add_rect([px, py], [px + sz, py + sz], col)
+                .filled(true)
+                .build();
+        } else {
+            let sz = if idx + 12 >= points.len() { 3.0 } else { 2.0 };
+            draw.add_rect([px - 1.0, py - 1.0], [px - 1.0 + sz, py - 1.0 + sz], col)
+                .filled(true)
+                .build();
+        }
     }
 
     if points.is_empty() {
@@ -2051,8 +2095,15 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
             ui.text_wrapped("2. Run with sudo so macOS permits PF_SYSTEM utun creation:");
             render_copyable_cmd(
                 ui,
+                "mac_vx2",
+                "V.X2",
+                "sudo ./target/release/modem-tun loopback --preset vx2 --mtu 1500 --monitor",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
                 "mac_lb",
-                "Loopback",
+                "V.X1",
                 "sudo ./target/release/modem-tun loopback --preset vx1 --monitor",
                 state,
             );
