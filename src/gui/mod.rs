@@ -213,6 +213,11 @@ struct ModemGuiApp {
 impl ModemGuiApp {
     fn new(engine: ModemEngine) -> Self {
         let mut dashboard = DashboardState::default();
+        dashboard.at = crate::at::AtProcessor::new(
+            &engine.config.dial_number,
+            engine.config.monitor_enabled,
+            engine.config.monitor_volume,
+        );
         if engine.config.preset.is_wideband() {
             dashboard.fft_voiceband_zoom = false;
         }
@@ -912,6 +917,30 @@ mod ui_snapshot_tests {
             1420,
             900,
             &dir_path.join("11_about_window.png"),
+        );
+
+        // Verify AT Terminal + V.42 LAPM/V.42bis EC/DC LED rack rendering.
+        let mut at_engine = build_populated_engine(ModemPreset::Vx1HyperBand, DuplexMode::StereoSplit);
+        at_engine.telemetry.set_v42_mode(true, true);
+        at_engine.telemetry.update_node(false, |n| {
+            n.record_v42_comp_stats(576, 210, true);
+            n.record_v42_retransmit();
+        });
+        at_engine.telemetry.update_node(true, |n| {
+            n.record_v42_comp_stats(576, 224, true);
+        });
+        let mut at_state = DashboardState::default();
+        at_state.fft_voiceband_zoom = false;
+        at_state.show_logs = false; // Show AT Terminal tab foregrounded for clear inspection!
+        at_state.at.execute_line("AT&Q5 %C1", &mut at_engine);
+        at_state.at.execute_line("AT&V", &mut at_engine);
+        at_state.at.execute_line("ATI6", &mut at_engine);
+        render_dashboard_to_png(
+            &mut at_engine,
+            &mut at_state,
+            1420,
+            900,
+            &dir_path.join("12_at_terminal_v42_leds.png"),
         );
     }
 }

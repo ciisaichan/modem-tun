@@ -12,6 +12,7 @@ pub mod qam;
 pub mod rrc;
 pub mod scrambler;
 pub mod spectrum;
+pub mod v42;
 
 /// Fixed internal audio processing sample rate (standard native CoreAudio / BlackHole rate).
 pub const SAMPLE_RATE: u32 = 48_000;

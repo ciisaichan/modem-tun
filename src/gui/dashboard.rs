@@ -10,7 +10,9 @@ use std::time::Instant;
 
 use imgui::{sys, TableColumnFlags, TableFlags, Ui};
 
+use crate::at::{AtLineKind, AtMode, AtProcessor};
 use crate::config::{DuplexMode, HandshakeStyle, ModemPreset};
+use crate::dsp::handshake::DIAL_NUMBER;
 use crate::dsp::modem::ModemVisualSpec;
 use crate::dsp::SAMPLE_RATE;
 use crate::engine::ModemEngine;
@@ -39,6 +41,7 @@ const WIN_NODE_A: &str = "Node A (Caller)";
 const WIN_NODE_B: &str = "Node B (Answerer)";
 const WIN_PACKETS: &str = "Packets";
 const WIN_LOGS: &str = "Event Log";
+const WIN_AT_TERMINAL: &str = "AT Terminal";
 const WIN_HELP: &str = "Help";
 const WIN_ABOUT: &str = "About";
 
@@ -84,9 +87,16 @@ pub struct DashboardState {
     pub show_node_b: bool,
     pub show_packets: bool,
     pub show_logs: bool,
+    pub show_at_terminal: bool,
     pub show_help: bool,
     pub show_about: bool,
     pub copied_hint: Option<(&'static str, Instant)>,
+    // Hayes / V.250 AT command terminal state.
+    pub at: AtProcessor,
+    pub at_input: String,
+    pub at_history_cursor: Option<usize>,
+    pub at_scroll_to_bottom: bool,
+    pub at_refocus_input: bool,
 }
 
 impl Default for DashboardState {
@@ -112,9 +122,15 @@ impl Default for DashboardState {
             show_node_b: true,
             show_packets: true,
             show_logs: true,
+            show_at_terminal: true,
             show_help: false,
             show_about: false,
             copied_hint: None,
+            at: AtProcessor::new(DIAL_NUMBER, false, 0.18),
+            at_input: String::with_capacity(128),
+            at_history_cursor: None,
+            at_scroll_to_bottom: true,
+            at_refocus_input: false,
         }
     }
 }
@@ -217,6 +233,11 @@ pub fn apply_el_amber_theme(style: &mut imgui::Style) {
 /// Render the dockspace host, main menu bar, and all modular dockable windows.
 pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut DashboardState) {
     let snap = engine.telemetry.snapshot();
+    let prev_at_lines = state.at.lines.len();
+    state.at.sync_link_state(engine, &snap);
+    if state.at.lines.len() != prev_at_lines {
+        state.at_scroll_to_bottom = true;
+    }
 
     // 1. Main menu bar at top of viewport.
     render_main_menu_bar(ui, engine, &snap, state);
@@ -244,6 +265,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         state.show_node_b = true;
         state.show_packets = true;
         state.show_logs = true;
+        state.show_at_terminal = true;
         build_dock_layout(dockspace_id, preset, snap.node_b.is_some());
     }
 
@@ -320,6 +342,17 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
             render_logs_content(ui, engine, &snap, state);
         });
         state.show_logs = open;
+    }
+
+    if state.show_at_terminal {
+        let mut open = state.show_at_terminal;
+        ui.window(WIN_AT_TERMINAL)
+            .size([480.0, 280.0], imgui::Condition::FirstUseEver)
+            .opened(&mut open)
+            .build(|| {
+                render_at_terminal_content(ui, engine, state);
+            });
+        state.show_at_terminal = open;
     }
 
     if state.show_help {
@@ -437,6 +470,7 @@ fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset, has_node_
                 dock_window(WIN_FFT, col_fft);
                 dock_window(WIN_CONSTELLATION, col_const);
                 dock_window(WIN_PACKETS, bot_pkts);
+                dock_window(WIN_AT_TERMINAL, bot_logs);
                 dock_window(WIN_LOGS, bot_logs);
 
                 if has_node_b {
@@ -528,6 +562,7 @@ fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset, has_node_
                 dock_window(WIN_FFT, sig_fft);
                 dock_window(WIN_CONSTELLATION, sig_const);
                 dock_window(WIN_PACKETS, bot_tabs);
+                dock_window(WIN_AT_TERMINAL, bot_tabs);
                 dock_window(WIN_LOGS, bot_tabs);
             }
         }
@@ -594,6 +629,7 @@ fn render_main_menu_bar(
             }
             ui.separator();
             ui.checkbox(WIN_PACKETS, &mut state.show_packets);
+            ui.checkbox(WIN_AT_TERMINAL, &mut state.show_at_terminal);
             ui.checkbox(WIN_LOGS, &mut state.show_logs);
             ui.separator();
             if ui.menu_item("Show All Windows") {
@@ -605,6 +641,7 @@ fn render_main_menu_bar(
                 state.show_node_a = true;
                 state.show_node_b = true;
                 state.show_packets = true;
+                state.show_at_terminal = true;
                 state.show_logs = true;
             }
         });
@@ -958,9 +995,19 @@ fn render_controls_content(
     ui.text_colored(EL_HOT, "OPTIONS");
 
     let mut mon_on = engine.audio_params.get_monitor_enabled();
-    if ui.checkbox("Monitor Audio", &mut mon_on) {
+    if ui.checkbox("Monitor", &mut mon_on) {
         engine.config.monitor_enabled = mon_on;
         engine.audio_params.set_monitor_enabled(mon_on);
+    }
+    ui.same_line();
+    let mut filt = engine
+        .filter_multicast
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if ui.checkbox("Filter Mcast", &mut filt) {
+        engine.config.filter_multicast = filt;
+        engine
+            .filter_multicast
+            .store(filt, std::sync::atomic::Ordering::Relaxed);
     }
 
     let mut mon_vol = engine.audio_params.get_monitor_volume() * 100.0;
@@ -989,27 +1036,58 @@ fn render_controls_content(
         }
     }
 
-    let mut filt = engine
-        .filter_multicast
-        .load(std::sync::atomic::Ordering::Relaxed);
-    if ui.checkbox("Filter Multicast", &mut filt) {
-        engine.config.filter_multicast = filt;
+    // Authentic ITU-T V.42 LAPM Error Control & V.42bis Compression toggles (synced with AT&Q / AT%C).
+    let mut v42 = engine.config.v42_enabled;
+    if ui.checkbox("V.42 ARQ", &mut v42) {
+        engine.config.v42_enabled = v42;
         engine
-            .filter_multicast
-            .store(filt, std::sync::atomic::Ordering::Relaxed);
+            .telemetry
+            .set_v42_mode(engine.config.v42_enabled, engine.config.v42bis_enabled);
+        engine.telemetry.push_log(format!(
+            "V.42 LAPM ARQ: {} (takes effect on connect)",
+            if v42 { "ON (&Q5)" } else { "OFF (&Q0)" }
+        ));
     }
+    ui.same_line();
+    let _dis = ui.begin_disabled(!engine.config.v42_enabled);
+    let mut v42bis = engine.config.v42bis_enabled;
+    if ui.checkbox("V.42bis", &mut v42bis) {
+        engine.config.v42bis_enabled = v42bis;
+        engine
+            .telemetry
+            .set_v42_mode(engine.config.v42_enabled, engine.config.v42bis_enabled);
+        engine.telemetry.push_log(format!(
+            "V.42bis Compression: {}",
+            if v42bis { "ON (%C1)" } else { "OFF (%C0)" }
+        ));
+    }
+    drop(_dis);
 
-    if !running {
-        ui.checkbox("Dry-Run (No TUN)", &mut engine.config.no_tun);
+    // Editable DTMF dial number (synced live with ATDT <number>) + Dry-Run toggle.
+    ui.text_colored(EL_MUTED, "Dial#");
+    ui.same_line();
+    let dial_w = if !running {
+        (ui.content_region_avail()[0] - 88.0).max(70.0)
     } else {
-        ui.text_colored(
-            EL_MUTED,
-            if engine.config.no_tun {
-                "TUN: Dry-Run"
-            } else {
-                "TUN: Active"
-            },
-        );
+        -1.0
+    };
+    ui.set_next_item_width(dial_w);
+    if ui
+        .input_text("##dial_num", &mut engine.config.dial_number)
+        .chars_decimal(false)
+        .build()
+    {
+        engine
+            .config
+            .dial_number
+            .retain(|c| c.is_ascii_digit() || c == '*' || c == '#');
+        if !engine.config.dial_number.is_empty() {
+            state.at.last_dialed = engine.config.dial_number.clone();
+        }
+    }
+    if !running {
+        ui.same_line();
+        ui.checkbox("No TUN", &mut engine.config.no_tun);
     }
 }
 
@@ -1034,18 +1112,22 @@ fn render_led_strip_content(ui: &Ui, snap: &TelemetrySnapshot) {
         snap.node_a.carrier_detect && online,
         snap.node_a.is_tx_lit(now),
         snap.node_a.is_rx_lit(now),
+        snap.v42_active && online,
+        snap.node_a.is_ec_flashing(now),
+        snap.v42bis_active && online,
+        snap.node_a.is_dc_lit(now),
         snap.node_a.is_err_lit(now),
     );
 
     if let Some(ref nb) = snap.node_b {
-        x += 26.0;
+        x += 18.0;
         draw.add_line(
-            [x - 14.0, origin[1] + 2.0],
-            [x - 14.0, origin[1] + avail[1].max(22.0) - 2.0],
+            [x - 10.0, origin[1] + 2.0],
+            [x - 10.0, origin[1] + avail[1].max(22.0) - 2.0],
             EL_GRID,
         )
         .build();
-        let _ = draw_led_group(
+        x = draw_led_group(
             &draw,
             x,
             y,
@@ -1055,7 +1137,35 @@ fn render_led_strip_content(ui: &Ui, snap: &TelemetrySnapshot) {
             nb.carrier_detect && online,
             nb.is_tx_lit(now),
             nb.is_rx_lit(now),
+            snap.v42_active && online,
+            nb.is_ec_flashing(now),
+            snap.v42bis_active && online,
+            nb.is_dc_lit(now),
             nb.is_err_lit(now),
+        );
+    }
+
+    // Right-aligned compact protocol badge showing active V.42 LAPM / V.42bis telemetry.
+    let total_retx = snap.node_a.v42_retransmits
+        + snap.node_b.as_ref().map(|b| b.v42_retransmits).unwrap_or(0);
+    let badge = if snap.v42_active && snap.v42bis_active {
+        format!(
+            "V.42 LAPM (Retx:{}) | V.42bis ({:.2}x)",
+            total_retx,
+            snap.node_a.compression_ratio()
+        )
+    } else if snap.v42_active {
+        format!("V.42 LAPM (Retx:{})", total_retx)
+    } else {
+        "DIRECT (NO V.42)".to_string()
+    };
+    let bw = ui.calc_text_size(&badge)[0];
+    let right_x = origin[0] + avail[0] - bw - 8.0;
+    if right_x > x + 12.0 {
+        draw.add_text(
+            [right_x.floor(), (y - 6.0).floor()],
+            if snap.v42_active { EL_BRIGHT } else { EL_MUTED },
+            &badge,
         );
     }
 
@@ -1073,47 +1183,54 @@ fn draw_led_group(
     cd: bool,
     txd: bool,
     rxd: bool,
+    ec_steady: bool,
+    ec_flash: bool,
+    dc_steady: bool,
+    dc_flash: bool,
     err: bool,
 ) -> f32 {
     draw.add_text([x, y - 6.0], EL_HOT, label);
-    x += (label.len() as f32) * 7.2 + 14.0;
+    x += (label.len() as f32) * 7.2 + 12.0;
 
     let leds = [
-        ("PWR", pwr, EL_BRIGHT),
-        ("OH", oh, EL_ORANGE),
-        ("CD", cd, EL_HOT),
-        ("TXD", txd, EL_BRIGHT),
-        ("RXD", rxd, EL_ORANGE),
-        ("ERR", err, EL_CRIT),
+        ("PWR", pwr, false, EL_BRIGHT),
+        ("OH", oh, false, EL_ORANGE),
+        ("CD", cd, false, EL_HOT),
+        ("SD", txd, false, EL_BRIGHT),
+        ("RD", rxd, false, EL_ORANGE),
+        ("EC", ec_steady || ec_flash, ec_flash, EL_BRIGHT),
+        ("DC", dc_steady || dc_flash, dc_flash, EL_ORANGE),
+        ("ERR", err, err, EL_CRIT),
     ];
 
-    for (name, lit, color) in leds {
+    for (name, lit, hot_pulse, color) in leds {
         let bx = x.floor();
         let by = (y - 5.0).floor();
+        let active_col = if hot_pulse { EL_HOT } else { color };
         if lit {
             // Crisp pixel-snapped square EL indicator block (no anti-aliased circles or soft bloom).
-            draw.add_rect([bx, by], [bx + 10.0, by + 10.0], color)
+            draw.add_rect([bx, by], [bx + 9.0, by + 9.0], active_col)
                 .filled(true)
                 .build();
             draw.add_rect([bx + 1.0, by + 1.0], [bx + 4.0, by + 4.0], EL_HOT)
                 .filled(true)
                 .build();
-            draw.add_rect([bx - 1.0, by - 1.0], [bx + 11.0, by + 11.0], EL_HOT)
+            draw.add_rect([bx - 1.0, by - 1.0], [bx + 10.0, by + 10.0], EL_HOT)
                 .build();
         } else {
             let dim = [color[0] * 0.12, color[1] * 0.12, color[2] * 0.12, 1.0];
-            draw.add_rect([bx, by], [bx + 10.0, by + 10.0], dim)
+            draw.add_rect([bx, by], [bx + 9.0, by + 9.0], dim)
                 .filled(true)
                 .build();
-            draw.add_rect([bx, by], [bx + 10.0, by + 10.0], EL_MUTED)
+            draw.add_rect([bx, by], [bx + 9.0, by + 9.0], EL_MUTED)
                 .build();
         }
         draw.add_text(
-            [bx + 14.0, (y - 6.0).floor()],
+            [bx + 12.0, (y - 6.0).floor()],
             if lit { EL_HOT } else { EL_MUTED },
             name,
         );
-        x += 54.0;
+        x += if name.len() >= 3 { 48.0 } else { 42.0 };
     }
     x
 }
@@ -1941,10 +2058,11 @@ fn render_node_content(ui: &Ui, node: &NodeTelemetry, accent: [f32; 4]) {
     };
     let _mid_col = ui.push_style_color(imgui::StyleColor::Text, EL_MID);
     ui.text_wrapped(format!(
-        "Q:{} Sync:{} Drop:{} CRC:{} Hdr:{}{}{}",
+        "Q:{} Sync:{} Retx:{} DC:{:.2}x CRC:{} Hdr:{}{}{}",
         node.tx_queue_depth,
         node.sync_locks,
-        node.tx_drops,
+        node.v42_retransmits,
+        node.compression_ratio(),
         node.crc_errors,
         node.header_errors,
         snr_str,
@@ -2098,10 +2216,29 @@ fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut DashboardState
 
             ui.spacing();
             ui.text_colored(EL_HOT, "3. Status LEDs & Docking");
-            ui.text_wrapped("PWR: Power | OH: Off-Hook | CD: Carrier | TXD/RXD: Data | ERR: CRC");
+            ui.text_wrapped(
+                "PWR: Power | OH: Off-Hook | CD: Carrier | SD/RD: Data | EC: V.42 ARQ | DC: V.42bis | ERR: CRC",
+            );
             ui.text_wrapped(
                 "Drag window titles to dock, tile, or tab. Use Layout -> Default Layout to reset.",
             );
+        }
+
+        if let Some(_t) = ui.tab_item("AT Commands") {
+            ui.text_colored(EL_HOT, "Hayes / ITU-T V.250 AT Command Reference");
+            ui.text_wrapped(
+                "Open the dockable 'AT Terminal' window to control the modem like a real serial DCE. Compound chains (e.g. ATZ E1 V1 M1 L2 &Q5 %C1) are supported.",
+            );
+            ui.spacing();
+            render_copyable_cmd(ui, "at_dial", "Dial", "ATDT 1145141919", state);
+            render_copyable_cmd(ui, "at_vx2", "Set V.X2", "AT+MS=VX2", state);
+            render_copyable_cmd(ui, "at_vx1", "Set V.X1", "AT+MS=VX1", state);
+            render_copyable_cmd(ui, "at_v42", "V.42+DC", "AT&Q5 %C1", state);
+            render_copyable_cmd(ui, "at_diag", "Link Info", "ATI6", state);
+            render_copyable_cmd(ui, "at_prof", "Profile", "AT&V", state);
+            render_copyable_cmd(ui, "at_sreg", "S-Regs", "ATS11=68 S7=15", state);
+            render_copyable_cmd(ui, "at_esc", "Escape", "+++", state);
+            render_copyable_cmd(ui, "at_hup", "Hang Up", "ATH", state);
         }
 
         if let Some(_t) = ui.tab_item("macOS") {
@@ -2443,4 +2580,145 @@ fn render_logs_content(
             ui.set_scroll_here_y();
         }
     });
+}
+
+fn render_at_terminal_content(ui: &Ui, engine: &mut ModemEngine, state: &mut DashboardState) {
+    // Top micro-toolbar: DTE/DCE mode badge + one-click Hayes macros.
+    let mode_col = match state.at.mode {
+        AtMode::Command => EL_BRIGHT,
+        AtMode::OnlineData => EL_HOT,
+        AtMode::OnlineCommand => EL_ORANGE,
+    };
+    ui.text_colored(mode_col, format!("[{}]", state.at.mode.label()));
+
+    let mut run_macro: Option<String> = None;
+    ui.same_line();
+    if ui.small_button("ATDT##at_m1") {
+        run_macro = Some(format!("ATDT {}", engine.config.dial_number));
+    }
+    ui.same_line();
+    if ui.small_button("ATH##at_m2") {
+        if state.at.mode == AtMode::OnlineData {
+            state.at.execute_line("+++", engine);
+        }
+        run_macro = Some("ATH".to_string());
+    }
+    ui.same_line();
+    if ui.small_button("ATI6##at_m3") {
+        if state.at.mode == AtMode::OnlineData {
+            state.at.execute_line("+++", engine);
+        }
+        run_macro = Some("ATI6".to_string());
+    }
+    ui.same_line();
+    if ui.small_button("AT&V##at_m4") {
+        if state.at.mode == AtMode::OnlineData {
+            state.at.execute_line("+++", engine);
+        }
+        run_macro = Some("AT&V".to_string());
+    }
+    ui.same_line();
+    if ui.small_button("+++##at_m5") {
+        run_macro = Some("+++".to_string());
+    }
+    ui.same_line();
+    if ui.small_button("AT?##at_m6") {
+        if state.at.mode == AtMode::OnlineData {
+            state.at.execute_line("+++", engine);
+        }
+        run_macro = Some("AT?".to_string());
+    }
+    ui.same_line();
+    if ui.small_button("Clr##at_clr") {
+        state.at.clear();
+    }
+
+    if let Some(cmd) = run_macro {
+        state.at.execute_line(&cmd, engine);
+        state.at_scroll_to_bottom = true;
+    }
+
+    // Scrollable retro amber serial transcript leaving exact room for the bottom AT> prompt row.
+    let avail = ui.content_region_avail();
+    let footer_h = ui.frame_height_with_spacing() + 4.0;
+    let scroll_h = (avail[1] - footer_h).max(60.0);
+
+    let _bg = ui.push_style_color(imgui::StyleColor::ChildBg, EL_BG_GLASS);
+    ui.child_window("##at_scroll")
+        .size([0.0, scroll_h])
+        .border(true)
+        .build(|| {
+            for line in &state.at.lines {
+                let col = match line.kind {
+                    AtLineKind::Banner => EL_HOT,
+                    AtLineKind::Command => EL_BRIGHT,
+                    AtLineKind::Ok => EL_HOT,
+                    AtLineKind::Info => EL_MID,
+                    AtLineKind::ResultConnect => EL_HOT,
+                    AtLineKind::Error => EL_CRIT,
+                };
+                let _tc = ui.push_style_color(imgui::StyleColor::Text, col);
+                ui.text_wrapped(&line.text);
+            }
+            if state.at_scroll_to_bottom {
+                ui.set_scroll_here_y_with_ratio(1.0);
+                state.at_scroll_to_bottom = false;
+            }
+        });
+    drop(_bg);
+
+    // Bottom DTE prompt input line with Enter-to-send & Up/Down history recall.
+    let prompt = match state.at.mode {
+        AtMode::OnlineData => "TX>",
+        _ => "AT>",
+    };
+    ui.text_colored(EL_HOT, prompt);
+    ui.same_line();
+    let send_w = 48.0;
+    let input_w = (ui.content_region_avail()[0] - send_w - 6.0).max(80.0);
+    if state.at_refocus_input {
+        ui.set_keyboard_focus_here();
+        state.at_refocus_input = false;
+    }
+    ui.set_next_item_width(input_w);
+    let submitted = ui
+        .input_text("##at_cmd_input", &mut state.at_input)
+        .enter_returns_true(true)
+        .hint("ATDT 1145141919 | ATI6 | AT&V | +++")
+        .build();
+
+    // Up / Down arrow command history recall when the AT input box is focused.
+    if ui.is_item_active() && !state.at.history.is_empty() {
+        if ui.is_key_pressed(imgui::Key::UpArrow) {
+            let next_idx = match state.at_history_cursor {
+                None => state.at.history.len() - 1,
+                Some(0) => 0,
+                Some(i) => i - 1,
+            };
+            state.at_history_cursor = Some(next_idx);
+            state.at_input = state.at.history[next_idx].clone();
+        } else if ui.is_key_pressed(imgui::Key::DownArrow) {
+            match state.at_history_cursor {
+                Some(i) if i + 1 < state.at.history.len() => {
+                    state.at_history_cursor = Some(i + 1);
+                    state.at_input = state.at.history[i + 1].clone();
+                }
+                Some(_) => {
+                    state.at_history_cursor = None;
+                    state.at_input.clear();
+                }
+                None => {}
+            }
+        }
+    }
+
+    ui.same_line();
+    let clicked_send = ui.button_with_size("Send##at_send", [send_w, 0.0]);
+    if (submitted || clicked_send) && !state.at_input.trim().is_empty() {
+        let cmd = std::mem::take(&mut state.at_input);
+        state.at_history_cursor = None;
+        state.at.execute_line(&cmd, engine);
+        state.at_scroll_to_bottom = true;
+        state.at_refocus_input = true;
+    }
 }

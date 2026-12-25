@@ -106,6 +106,18 @@ pub struct CliArgs {
     /// Automatically dial and connect immediately on startup.
     #[arg(long, default_value_t = false, global = true)]
     pub auto_connect: bool,
+
+    /// Phone number dialed during the DTMF handshake (configurable live via `ATDT <num>`).
+    #[arg(long, default_value = "1145141919", global = true)]
+    pub dial_number: String,
+
+    /// Disable ITU-T V.42 LAPM link-layer ARQ error control (equivalent to `AT&Q0`).
+    #[arg(long, default_value_t = false, global = true)]
+    pub no_v42: bool,
+
+    /// Disable ITU-T V.42bis link-layer LZ77 data compression (equivalent to `AT%C0`).
+    #[arg(long, default_value_t = false, global = true)]
+    pub no_v42bis: bool,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -758,6 +770,16 @@ pub struct AppConfig {
     pub fallback_font: Option<PathBuf>,
     pub system_font_fallback: bool,
     pub auto_connect: bool,
+    /// Phone number dialed via ITU-T Q.23 DTMF (default `1145141919`, editable via `ATDT`).
+    pub dial_number: String,
+    /// Hayes S11 register: DTMF tone duration in milliseconds (`40..=200`, default `68`).
+    pub dtmf_duration_ms: u32,
+    /// Hayes S7 register: wait time for carrier after dialing in seconds (`3..=90`, default `15`).
+    pub carrier_wait_secs: u32,
+    /// Enable ITU-T V.42 LAPM link-layer sliding-window ARQ error control (`AT&Q5`).
+    pub v42_enabled: bool,
+    /// Enable ITU-T V.42bis sliding-window LZ77 data compression (`AT%C1`).
+    pub v42bis_enabled: bool,
 }
 
 impl AppConfig {
@@ -823,6 +845,11 @@ impl AppConfig {
             fallback_font: cli.fallback_font,
             system_font_fallback: !cli.no_system_font_fallback || cli.system_font_fallback,
             auto_connect: cli.auto_connect || cli.headless,
+            dial_number: cli.dial_number,
+            dtmf_duration_ms: 68,
+            carrier_wait_secs: 15,
+            v42_enabled: !cli.no_v42,
+            v42bis_enabled: !cli.no_v42bis,
         }
     }
 }

@@ -3,7 +3,7 @@
 
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,15 +16,38 @@ use crate::audio::{ActiveAudioHandle, LiveAudioParams};
 use crate::config::{
     AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole, Vx1Tier, Vx2Profile,
 };
-use crate::dsp::framing::{summarize_packet, FLAG_IPV4, FLAG_TEST};
-use crate::dsp::handshake::{run_answerer_handshake, run_caller_handshake};
+use crate::dsp::framing::{summarize_packet, FLAG_IPV4, FLAG_TEST, FLAG_V42_I, FLAG_V42_S};
+use crate::dsp::handshake::{run_answerer_handshake, run_caller_handshake, DIAL_NUMBER};
 use crate::dsp::modem::{
     build_tx_rx_modems_for_session, visual_spec_for_session, ModemDemodulator, ModemModulator,
     ModemVisualSpec,
 };
+use crate::dsp::v42::{V42Link, V42_I_HDR_LEN};
 use crate::net::nat::LoopbackNatRule;
 use crate::net::utun::UtunDevice;
 use crate::telemetry::{LinkState, NodeTelemetry, SharedTelemetry};
+
+/// Per-session link-layer options passed to node worker threads (Hayes S-registers + V.42/V.42bis).
+#[derive(Clone, Debug)]
+struct LinkOptions {
+    dial_number: String,
+    dtmf_duration_ms: u32,
+    carrier_wait_secs: u32,
+    v42_enabled: bool,
+    v42bis_enabled: bool,
+}
+
+impl Default for LinkOptions {
+    fn default() -> Self {
+        Self {
+            dial_number: DIAL_NUMBER.to_string(),
+            dtmf_duration_ms: 68,
+            carrier_wait_secs: 15,
+            v42_enabled: true,
+            v42bis_enabled: true,
+        }
+    }
+}
 
 /// Outbound packet item queued for modulation.
 #[derive(Clone, Debug)]
@@ -213,6 +236,8 @@ impl ModemEngine {
         };
 
         self.telemetry.reset_nodes(node_a_tel, node_b_tel);
+        self.telemetry
+            .set_v42_mode(self.config.v42_enabled, self.config.v42bis_enabled);
         self.telemetry.set_negotiated_vx1_tier(
             if self.config.preset == ModemPreset::Vx1HyperBand
                 && self.config.handshake_style == HandshakeStyle::Off
@@ -279,6 +304,13 @@ impl ModemEngine {
         let mut workers = Vec::new();
         let preset = self.config.preset;
         let duplex = self.config.duplex;
+        let link_opts = LinkOptions {
+            dial_number: self.config.dial_number.clone(),
+            dtmf_duration_ms: self.config.dtmf_duration_ms,
+            carrier_wait_secs: self.config.carrier_wait_secs,
+            v42_enabled: self.config.v42_enabled,
+            v42bis_enabled: self.config.v42bis_enabled,
+        };
 
         // 3. Spawn per-node lifecycle workers (Handshake -> Online TX/RX).
         if self.config.is_loopback {
@@ -286,7 +318,7 @@ impl ModemEngine {
             let failed_flag = Arc::new(AtomicBool::new(false));
 
             // Node A (Caller): TX=Ch0, RX=Ch1
-            workers.push(spawn_node_lifecycle(
+            workers.push(spawn_node_lifecycle_with_options(
                 "node-a-lifecycle",
                 false,
                 NodeRole::Caller,
@@ -307,10 +339,11 @@ impl ModemEngine {
                 self.audio_params.clone(),
                 self.telemetry.clone(),
                 stop.clone(),
+                link_opts.clone(),
             ));
 
             // Node B (Answerer): TX=Ch1, RX=Ch0
-            workers.push(spawn_node_lifecycle(
+            workers.push(spawn_node_lifecycle_with_options(
                 "node-b-lifecycle",
                 true,
                 NodeRole::Answerer,
@@ -331,6 +364,7 @@ impl ModemEngine {
                 self.audio_params.clone(),
                 self.telemetry.clone(),
                 stop.clone(),
+                link_opts,
             ));
 
             if let Some(ua) = utun_a {
@@ -365,7 +399,7 @@ impl ModemEngine {
             let ready_count = Arc::new(AtomicUsize::new(0));
             let failed_flag = Arc::new(AtomicBool::new(false));
 
-            workers.push(spawn_node_lifecycle(
+            workers.push(spawn_node_lifecycle_with_options(
                 "node-lifecycle",
                 false,
                 role,
@@ -386,6 +420,7 @@ impl ModemEngine {
                 self.audio_params.clone(),
                 self.telemetry.clone(),
                 stop.clone(),
+                link_opts,
             ));
 
             if let Some(ua) = utun_a {
@@ -479,6 +514,25 @@ impl ModemEngine {
         });
     }
 
+    /// Transmit an arbitrary text string as a live `FLAG_TEST` frame (used by Online AT Terminal).
+    pub fn send_custom_test_frame(&mut self, from_node_b: bool, text: &str) {
+        let Some(ref sess) = self.session else {
+            return;
+        };
+        if self.telemetry.snapshot().link_state != LinkState::Online {
+            return;
+        }
+        let target = if from_node_b {
+            sess.tx_b_sender.as_ref().unwrap_or(&sess.tx_a_sender)
+        } else {
+            &sess.tx_a_sender
+        };
+        let _ = target.try_send(TxPacket {
+            flags: FLAG_TEST,
+            payload: text.as_bytes().to_vec(),
+        });
+    }
+
     /// Send a burst of test frames in both directions (great for filling the constellation diagram).
     pub fn send_constellation_burst(&mut self) {
         let is_loopback = self.config.is_loopback;
@@ -520,8 +574,56 @@ fn build_initial_node_telemetry(config: &AppConfig) -> (NodeTelemetry, Option<No
 }
 
 /// Runs the complete node lifecycle: live over-audio handshake -> seamless transition to TX/RX data workers.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn spawn_node_lifecycle(
+    thread_name: &'static str,
+    is_node_b: bool,
+    role: NodeRole,
+    rx_channel_idx: usize,
+    direction_label: &'static str,
+    preset: ModemPreset,
+    duplex: DuplexMode,
+    handshake_style: HandshakeStyle,
+    is_loopback: bool,
+    audio_tx: ringbuf::HeapProd<f32>,
+    audio_rx: ringbuf::HeapCons<f32>,
+    rx_packets: Receiver<TxPacket>,
+    utun: Option<Arc<UtunDevice>>,
+    nat_rule: Option<LoopbackNatRule>,
+    ready_count: Arc<AtomicUsize>,
+    expected_ready: usize,
+    failed_flag: Arc<AtomicBool>,
+    audio_params: LiveAudioParams,
+    telemetry: SharedTelemetry,
+    stop: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    spawn_node_lifecycle_with_options(
+        thread_name,
+        is_node_b,
+        role,
+        rx_channel_idx,
+        direction_label,
+        preset,
+        duplex,
+        handshake_style,
+        is_loopback,
+        audio_tx,
+        audio_rx,
+        rx_packets,
+        utun,
+        nat_rule,
+        ready_count,
+        expected_ready,
+        failed_flag,
+        audio_params,
+        telemetry,
+        stop,
+        LinkOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_node_lifecycle_with_options(
     thread_name: &'static str,
     is_node_b: bool,
     role: NodeRole,
@@ -542,6 +644,7 @@ fn spawn_node_lifecycle(
     audio_params: LiveAudioParams,
     telemetry: SharedTelemetry,
     stop: Arc<AtomicBool>,
+    options: LinkOptions,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name(thread_name.to_string())
@@ -573,14 +676,16 @@ fn spawn_node_lifecycle(
 
             if handshake_style != HandshakeStyle::Off {
                 let wait_timeout = if is_loopback {
-                    Duration::from_secs(5)
+                    Duration::from_secs(options.carrier_wait_secs.clamp(3, 10) as u64)
                 } else {
-                    Duration::from_secs(15)
+                    Duration::from_secs(options.carrier_wait_secs.clamp(3, 90) as u64)
                 };
                 let hs_res = match role {
                     NodeRole::Caller => run_caller_handshake(
                         preset,
                         handshake_style,
+                        &options.dial_number,
+                        options.dtmf_duration_ms,
                         hs_echo_blank_ms,
                         &mut audio_tx,
                         &mut audio_rx,
@@ -656,6 +761,24 @@ fn spawn_node_lifecycle(
             let rx_carrier_active = Arc::new(AtomicBool::new(false));
             let last_rx_activity_ms = Arc::new(AtomicU64::new(0));
 
+            let effective_bps = if let Some(p) = negotiated_vx2_profile {
+                p.net_bitrate_bps()
+            } else if let Some(t) = negotiated_vx1_tier {
+                t.bitrate_bps()
+            } else {
+                preset.bitrate_bps()
+            };
+            let v42_link = if options.v42_enabled {
+                Some(Arc::new(Mutex::new(V42Link::new(
+                    effective_bps,
+                    half_duplex,
+                    audio_params.get_echo_blank_ms(),
+                    options.v42bis_enabled,
+                ))))
+            } else {
+                None
+            };
+
             let (modulator, demodulator) = build_tx_rx_modems_for_session(
                 preset,
                 role,
@@ -675,6 +798,7 @@ fn spawn_node_lifecycle(
                 tx_blanking.clone(),
                 rx_carrier_active.clone(),
                 last_rx_activity_ms.clone(),
+                v42_link.clone(),
                 telemetry.clone(),
                 stop.clone(),
             );
@@ -697,7 +821,17 @@ fn spawn_node_lifecycle(
                     } else {
                         preset.label().to_string()
                     };
-                    telemetry.push_log(format!("CARRIER LOCKED - Link ONLINE ({})", mode_desc));
+                    let v42_tag = if options.v42_enabled && options.v42bis_enabled {
+                        " | V.42 LAPM + V.42bis"
+                    } else if options.v42_enabled {
+                        " | V.42 LAPM"
+                    } else {
+                        ""
+                    };
+                    telemetry.push_log(format!(
+                        "CARRIER LOCKED - Link ONLINE ({}{})",
+                        mode_desc, v42_tag
+                    ));
                 }
             }
 
@@ -712,6 +846,7 @@ fn spawn_node_lifecycle(
                 tx_blanking,
                 rx_carrier_active,
                 last_rx_activity_ms,
+                v42_link,
                 audio_params,
                 telemetry,
                 stop,
@@ -780,6 +915,7 @@ fn run_tx_data_loop(
     tx_blanking: Arc<AtomicBool>,
     rx_carrier_active: Arc<AtomicBool>,
     last_rx_activity_ms: Arc<AtomicU64>,
+    v42_link: Option<Arc<Mutex<V42Link>>>,
     audio_params: LiveAudioParams,
     telemetry: SharedTelemetry,
     stop: Arc<AtomicBool>,
@@ -787,92 +923,191 @@ fn run_tx_data_loop(
     let gap = vec![0.0f32; 480];
     let mut last_tx_end: Option<Instant> = None;
 
-    while !stop.load(Ordering::Relaxed) {
-        match rx_packets.recv_timeout(Duration::from_millis(30)) {
-            Ok(pkt) => {
-                // Half-Duplex Mono MAC (CSMA + Symmetric Echo-Turnaround Guard + Post-TX Yield):
-                // 1. Defer while the peer's carrier is active on the shared mono channel.
-                // 2. After RX activity, wait `echo_blank_ms + 45 ms` so the peer is guaranteed
-                //    to have exited its post-TX echo-blanking window before our reply hits the wire
-                //    (fixes instant kernel ICMP/TCP replies getting swallowed by the sender's blanking!).
-                // 3. After our own TX + echo blanking, listen briefly (`190 ms`) before starting
-                //    a back-to-back TX so the peer gets a collision-free turn to reply/ACK.
-                if half_duplex {
-                    let echo_blank_ms = audio_params.get_echo_blank_ms() as u64;
-                    let rx_turnaround_ms = echo_blank_ms + 45;
-                    const POST_TX_YIELD_MS: u64 = 190;
-                    const IDLE_ANSWERER_STAGGER_MS: u64 = 60;
+    // Helper: transmit one framed payload over audio with Half-Duplex CSMA/echo-blanking protection.
+    let transmit_wire = |flags: u8,
+                         payload: &[u8],
+                         modulator: &mut Box<dyn ModemModulator>,
+                         audio_tx: &mut ringbuf::HeapProd<f32>,
+                         last_tx_end: &mut Option<Instant>| {
+        if half_duplex {
+            let echo_blank_ms = audio_params.get_echo_blank_ms() as u64;
+            let rx_turnaround_ms = echo_blank_ms + 45;
+            const POST_TX_YIELD_MS: u64 = 190;
+            const IDLE_ANSWERER_STAGGER_MS: u64 = 60;
 
-                    let gate_start = Instant::now();
-                    let gate_deadline = gate_start + Duration::from_secs(6);
-                    let mut idle_stagger_done = role != NodeRole::Answerer;
+            let gate_start = Instant::now();
+            let gate_deadline = gate_start + Duration::from_secs(6);
+            let mut idle_stagger_done = role != NodeRole::Answerer;
 
-                    while Instant::now() < gate_deadline && !stop.load(Ordering::Relaxed) {
-                        if rx_carrier_active.load(Ordering::Acquire) {
-                            thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-
-                        let now_ms = session_epoch.elapsed().as_millis() as u64;
-                        let last_rx_ms = last_rx_activity_ms.load(Ordering::Acquire);
-                        if last_rx_ms > 0 && now_ms.saturating_sub(last_rx_ms) < rx_turnaround_ms {
-                            idle_stagger_done = true;
-                            thread::sleep(Duration::from_millis(5));
-                            continue;
-                        }
-
-                        if let Some(tx_end) = last_tx_end {
-                            if tx_end.elapsed() < Duration::from_millis(POST_TX_YIELD_MS) {
-                                thread::sleep(Duration::from_millis(5));
-                                continue;
-                            }
-                        }
-
-                        if !idle_stagger_done {
-                            if gate_start.elapsed() < Duration::from_millis(IDLE_ANSWERER_STAGGER_MS)
-                            {
-                                thread::sleep(Duration::from_millis(5));
-                                continue;
-                            }
-                            idle_stagger_done = true;
-                            continue;
-                        }
-
-                        break;
-                    }
-                    tx_blanking.store(true, Ordering::SeqCst);
+            while Instant::now() < gate_deadline && !stop.load(Ordering::Relaxed) {
+                if rx_carrier_active.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
 
+                let now_ms = session_epoch.elapsed().as_millis() as u64;
+                let last_rx_ms = last_rx_activity_ms.load(Ordering::Acquire);
+                if last_rx_ms > 0 && now_ms.saturating_sub(last_rx_ms) < rx_turnaround_ms {
+                    idle_stagger_done = true;
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+
+                if let Some(tx_end) = *last_tx_end {
+                    if tx_end.elapsed() < Duration::from_millis(POST_TX_YIELD_MS) {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                }
+
+                if !idle_stagger_done {
+                    if gate_start.elapsed() < Duration::from_millis(IDLE_ANSWERER_STAGGER_MS) {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    idle_stagger_done = true;
+                    continue;
+                }
+
+                break;
+            }
+            tx_blanking.store(true, Ordering::SeqCst);
+        }
+
+        let samples = modulator.modulate_frame(flags, payload);
+        push_samples_blocking(audio_tx, &samples, &stop);
+        push_samples_blocking(audio_tx, &gap, &stop);
+
+        if half_duplex {
+            let drain_deadline = Instant::now() + Duration::from_secs(4);
+            while !audio_tx.is_empty()
+                && Instant::now() < drain_deadline
+                && !stop.load(Ordering::Relaxed)
+            {
+                thread::sleep(Duration::from_millis(4));
+            }
+            let tail_ms = audio_params.get_echo_blank_ms() as u64;
+            let tail_deadline = Instant::now() + Duration::from_millis(tail_ms);
+            while Instant::now() < tail_deadline && !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(4));
+            }
+            tx_blanking.store(false, Ordering::SeqCst);
+            *last_tx_end = Some(Instant::now());
+        }
+    };
+
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(ref v42_arc) = v42_link {
+            let now = Instant::now();
+
+            // Priority 1: V.42 LAPM fast-retransmit (`REJ`) or `T401` timeout retransmission.
+            let retx = v42_arc.lock().ok().and_then(|mut g| g.poll_retransmit(now));
+            if let Some(wf) = retx {
+                telemetry.update_node(is_node_b, |n| n.record_v42_retransmit());
+                transmit_wire(
+                    wf.flags,
+                    &wf.payload,
+                    &mut modulator,
+                    &mut audio_tx,
+                    &mut last_tx_end,
+                );
+                continue;
+            }
+
+            // Priority 2: Dequeue a new packet when sliding window has space.
+            let can_send = v42_arc.lock().map(|g| g.can_send_new()).unwrap_or(true);
+            let next_pkt = if can_send {
+                rx_packets.try_recv().ok()
+            } else {
+                None
+            };
+            if let Some(pkt) = next_pkt {
+                let wf = v42_arc
+                    .lock()
+                    .unwrap()
+                    .enqueue_new_i_frame(pkt.flags, &pkt.payload, now);
                 let depth = rx_packets.len();
+                let wire_body_len = wf.payload.len().saturating_sub(V42_I_HDR_LEN);
                 telemetry.update_node(is_node_b, |n| {
                     n.tx_queue_depth = depth;
-                    n.record_tx(pkt.payload.len());
+                    n.record_tx(wf.raw_len);
+                    n.record_v42_comp_stats(wf.raw_len, wire_body_len, wf.compressed);
                 });
-
-                let samples = modulator.modulate_frame(pkt.flags, &pkt.payload);
-                push_samples_blocking(&mut audio_tx, &samples, &stop);
-                push_samples_blocking(&mut audio_tx, &gap, &stop);
-
-                if half_duplex {
-                    // Wait until TX audio finishes playing out of speaker + acoustic room echo tail.
-                    let drain_deadline = Instant::now() + Duration::from_secs(4);
-                    while !audio_tx.is_empty()
-                        && Instant::now() < drain_deadline
-                        && !stop.load(Ordering::Relaxed)
-                    {
-                        thread::sleep(Duration::from_millis(4));
-                    }
-                    let tail_ms = audio_params.get_echo_blank_ms() as u64;
-                    let tail_deadline = Instant::now() + Duration::from_millis(tail_ms);
-                    while Instant::now() < tail_deadline && !stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(4));
-                    }
-                    tx_blanking.store(false, Ordering::SeqCst);
-                    last_tx_end = Some(Instant::now());
-                }
+                transmit_wire(
+                    wf.flags,
+                    &wf.payload,
+                    &mut modulator,
+                    &mut audio_tx,
+                    &mut last_tx_end,
+                );
+                continue;
             }
-            Err(_) => {
-                telemetry.update_node(is_node_b, |n| n.tx_queue_depth = 0);
+
+            // Priority 3: Standalone V.42 Supervisory `REJ` / `RR` ACK frame.
+            let sup = v42_arc.lock().ok().and_then(|mut g| g.poll_supervisory(now));
+            if let Some(wf) = sup {
+                telemetry.update_node(is_node_b, |n| {
+                    n.tx_led_until = Some(Instant::now() + Duration::from_millis(160));
+                });
+                transmit_wire(
+                    wf.flags,
+                    &wf.payload,
+                    &mut modulator,
+                    &mut audio_tx,
+                    &mut last_tx_end,
+                );
+                continue;
+            }
+
+            // Idle wait: sleep briefly or wake immediately when a new outbound packet arrives.
+            if can_send {
+                if let Ok(pkt) = rx_packets.recv_timeout(Duration::from_millis(12)) {
+                    let wf = v42_arc.lock().unwrap().enqueue_new_i_frame(
+                        pkt.flags,
+                        &pkt.payload,
+                        Instant::now(),
+                    );
+                    let depth = rx_packets.len();
+                    let wire_body_len = wf.payload.len().saturating_sub(V42_I_HDR_LEN);
+                    telemetry.update_node(is_node_b, |n| {
+                        n.tx_queue_depth = depth;
+                        n.record_tx(wf.raw_len);
+                        n.record_v42_comp_stats(wf.raw_len, wire_body_len, wf.compressed);
+                    });
+                    transmit_wire(
+                        wf.flags,
+                        &wf.payload,
+                        &mut modulator,
+                        &mut audio_tx,
+                        &mut last_tx_end,
+                    );
+                } else {
+                    telemetry.update_node(is_node_b, |n| n.tx_queue_depth = rx_packets.len());
+                }
+            } else {
+                telemetry.update_node(is_node_b, |n| n.tx_queue_depth = rx_packets.len());
+                thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            // Direct unbuffered mode (`AT&Q0` / `--no-v42`): transmit raw frames identically to legacy mode.
+            match rx_packets.recv_timeout(Duration::from_millis(30)) {
+                Ok(pkt) => {
+                    let depth = rx_packets.len();
+                    telemetry.update_node(is_node_b, |n| {
+                        n.tx_queue_depth = depth;
+                        n.record_tx(pkt.payload.len());
+                    });
+                    transmit_wire(
+                        pkt.flags,
+                        &pkt.payload,
+                        &mut modulator,
+                        &mut audio_tx,
+                        &mut last_tx_end,
+                    );
+                }
+                Err(_) => {
+                    telemetry.update_node(is_node_b, |n| n.tx_queue_depth = 0);
+                }
             }
         }
     }
@@ -893,6 +1128,7 @@ fn spawn_rx_data_worker(
     tx_blanking: Arc<AtomicBool>,
     rx_carrier_active: Arc<AtomicBool>,
     last_rx_activity_ms: Arc<AtomicU64>,
+    v42_link: Option<Arc<Mutex<V42Link>>>,
     telemetry: SharedTelemetry,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -951,41 +1187,139 @@ fn spawn_rx_data_worker(
 
                 for mut frame in out.frames {
                     if frame.crc_ok {
-                        let (proto, summary) = summarize_packet(frame.flags, &frame.payload);
-                        telemetry.update_node(is_node_b, |n| n.record_rx_ok(frame.payload.len()));
-                        telemetry.record_packet(
-                            direction_label,
-                            proto,
-                            summary,
-                            frame.payload.len(),
-                            frame.airtime_ms,
-                            true,
-                        );
-
-                        if frame.flags == FLAG_IPV4 {
-                            if let Some(ref rule) = nat_rule {
-                                rule.apply(&mut frame.payload);
-                            }
-                        }
-
-                        if frame.flags != FLAG_TEST && frame.flags != crate::dsp::framing::FLAG_CTRL
+                        if (frame.flags == FLAG_V42_I || frame.flags == FLAG_V42_S)
+                            && v42_link.is_some()
                         {
-                            if let Some(ref dev) = utun {
-                                if let Err(e) = dev.write_packet(frame.flags, &frame.payload) {
-                                    telemetry.push_log(format!(
-                                        "utun write error on {}: {}",
-                                        dev.name(),
-                                        e
+                            let v42_arc = v42_link.as_ref().unwrap();
+                            let outcome = v42_arc.lock().unwrap().on_rx_frame(
+                                frame.flags,
+                                &frame.payload,
+                                Instant::now(),
+                            );
+                            if outcome.acked_frames > 0 {
+                                telemetry.update_node(is_node_b, |n| {
+                                    n.record_v42_ack(outcome.acked_frames);
+                                });
+                            }
+                            if outcome.is_supervisory {
+                                telemetry.update_node(is_node_b, |n| {
+                                    n.rx_led_until = Some(Instant::now() + Duration::from_millis(140));
+                                });
+                                if let Some(ref s) = outcome.s_summary {
+                                    if s.contains("REJ") {
+                                        telemetry.record_packet(
+                                            direction_label,
+                                            "V.42",
+                                            s.clone(),
+                                            frame.payload.len(),
+                                            frame.airtime_ms,
+                                            true,
+                                        );
+                                    }
+                                }
+                                continue;
+                            }
+
+                            for mut pkt in outcome.delivered {
+                                let (proto, mut summary) =
+                                    summarize_packet(pkt.inner_flags, &pkt.payload);
+                                if pkt.compressed {
+                                    summary.push_str(&format!(
+                                        " [V.42bis {}->{}B]",
+                                        pkt.raw_len, pkt.wire_len
                                     ));
+                                }
+                                telemetry.update_node(is_node_b, |n| {
+                                    n.record_rx_ok(pkt.raw_len);
+                                    n.record_v42_comp_stats(
+                                        pkt.raw_len,
+                                        pkt.wire_len,
+                                        pkt.compressed,
+                                    );
+                                });
+                                telemetry.record_packet(
+                                    direction_label,
+                                    proto,
+                                    summary,
+                                    pkt.raw_len,
+                                    frame.airtime_ms,
+                                    true,
+                                );
+
+                                if pkt.inner_flags == FLAG_IPV4 {
+                                    if let Some(ref rule) = nat_rule {
+                                        rule.apply(&mut pkt.payload);
+                                    }
+                                }
+
+                                if pkt.inner_flags != FLAG_TEST
+                                    && pkt.inner_flags != crate::dsp::framing::FLAG_CTRL
+                                {
+                                    if let Some(ref dev) = utun {
+                                        if let Err(e) =
+                                            dev.write_packet(pkt.inner_flags, &pkt.payload)
+                                        {
+                                            telemetry.push_log(format!(
+                                                "utun write error on {}: {}",
+                                                dev.name(),
+                                                e
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            // Unbuffered direct frame (`AT&Q0`).
+                            let (proto, summary) = summarize_packet(frame.flags, &frame.payload);
+                            telemetry
+                                .update_node(is_node_b, |n| n.record_rx_ok(frame.payload.len()));
+                            telemetry.record_packet(
+                                direction_label,
+                                proto,
+                                summary,
+                                frame.payload.len(),
+                                frame.airtime_ms,
+                                true,
+                            );
+
+                            if frame.flags == FLAG_IPV4 {
+                                if let Some(ref rule) = nat_rule {
+                                    rule.apply(&mut frame.payload);
+                                }
+                            }
+
+                            if frame.flags != FLAG_TEST
+                                && frame.flags != crate::dsp::framing::FLAG_CTRL
+                            {
+                                if let Some(ref dev) = utun {
+                                    if let Err(e) = dev.write_packet(frame.flags, &frame.payload) {
+                                        telemetry.push_log(format!(
+                                            "utun write error on {}: {}",
+                                            dev.name(),
+                                            e
+                                        ));
+                                    }
                                 }
                             }
                         }
                     } else {
                         telemetry.update_node(is_node_b, |n| n.record_crc_error());
+                        if let Some(ref v42_arc) = v42_link {
+                            if let Ok(mut g) = v42_arc.lock() {
+                                g.on_rx_corrupt();
+                            }
+                        }
                         telemetry.record_packet(
                             direction_label,
                             "CRC-ERR",
-                            format!("Corrupted frame ({} bytes dropped)", frame.payload.len()),
+                            if v42_link.is_some() {
+                                format!(
+                                    "Corrupted frame ({}B -> V.42 REJ requested)",
+                                    frame.payload.len()
+                                )
+                            } else {
+                                format!("Corrupted frame ({} bytes dropped)", frame.payload.len())
+                            },
                             frame.payload.len(),
                             frame.airtime_ms,
                             false,
@@ -2860,5 +3194,159 @@ mod tests {
         assert_eq!(b_crc, 0, "B CRC errors on live hardware");
 
         drop(ca);
+    }
+
+    #[test]
+    fn v42_lapm_arq_recovers_forced_noise_corruption_and_compresses_text() {
+        // End-to-end live test: inject a severe 0 dB noise burst during transmission on V.X1
+        // so at least one physical frame gets corrupted (CRC-ERR), then restore SNR and verify
+        // V.42 LAPM automatically retransmits & delivers 100% of all 6 compressible frames!
+        let params = LiveAudioParams::new(false, 0.0, 55.0, false);
+        let (vw, eps) = start_virtual_wire(DuplexMode::StereoSplit, params.clone(), false);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let tel = SharedTelemetry::new(
+            NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+            Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+        );
+        tel.set_link_state(LinkState::Online);
+        tel.set_v42_mode(true, true);
+
+        let (tx_a_s, tx_a_r) = bounded(16);
+        let (_tx_b_s, tx_b_r) = bounded(16);
+
+        let opts = LinkOptions {
+            v42_enabled: true,
+            v42bis_enabled: true,
+            ..LinkOptions::default()
+        };
+
+        let ha = spawn_node_lifecycle_with_options(
+            "v42-a",
+            false,
+            NodeRole::Caller,
+            1,
+            "B->A",
+            ModemPreset::Vx1HyperBand,
+            DuplexMode::StereoSplit,
+            HandshakeStyle::Off,
+            true,
+            eps.tx_ch0,
+            eps.rx_ch1,
+            tx_a_r,
+            None,
+            None,
+            ready.clone(),
+            2,
+            failed.clone(),
+            params.clone(),
+            tel.clone(),
+            stop.clone(),
+            opts.clone(),
+        );
+        let hb = spawn_node_lifecycle_with_options(
+            "v42-b",
+            true,
+            NodeRole::Answerer,
+            0,
+            "A->B",
+            ModemPreset::Vx1HyperBand,
+            DuplexMode::StereoSplit,
+            HandshakeStyle::Off,
+            true,
+            eps.tx_ch1,
+            eps.rx_ch0,
+            tx_b_r,
+            None,
+            None,
+            ready,
+            2,
+            failed,
+            params.clone(),
+            tel.clone(),
+            stop.clone(),
+            opts,
+        );
+
+        thread::sleep(Duration::from_millis(80));
+
+        // Send 6 highly compressible 512B text frames; jam the line for 120 ms mid-burst!
+        for k in 0..6usize {
+            let mut text = format!("V.42-FRAME #{:02} ", k).into_bytes();
+            while text.len() < 512 {
+                text.extend_from_slice(b"MODEM-TUN V.42 LAPM + V.42bis COMPRESSION TEST ");
+            }
+            text.truncate(512);
+            tx_a_s
+                .send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload: text,
+                })
+                .unwrap();
+            if k == 1 {
+                // Jam channel briefly to force a real physical CRC-ERR / lost frame!
+                params.set_snr_db(0.0);
+                thread::sleep(Duration::from_millis(120));
+                params.set_snr_db(55.0);
+            } else {
+                thread::sleep(Duration::from_millis(35));
+            }
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snap = tel.snapshot();
+            let delivered = snap
+                .packets
+                .iter()
+                .filter(|p| p.direction == "A->B" && p.crc_ok && p.size_bytes == 512)
+                .count();
+            if delivered >= 6 {
+                break;
+            }
+            if Instant::now() > deadline {
+                stop.store(true, Ordering::Relaxed);
+                let _ = ha.join();
+                let _ = hb.join();
+                panic!(
+                    "V.42 ARQ did not recover all 6 frames (got {}/6): retx={} crc_err={} pkts={:?}",
+                    delivered,
+                    snap.node_a.v42_retransmits,
+                    snap.node_b.as_ref().unwrap().crc_errors,
+                    snap.packets
+                );
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let snap = tel.snapshot();
+        let delivered = snap
+            .packets
+            .iter()
+            .filter(|p| p.direction == "A->B" && p.crc_ok && p.size_bytes == 512)
+            .count();
+        let ratio = snap.node_a.compression_ratio();
+        let retx = snap.node_a.v42_retransmits;
+        println!(
+            "V.42 ARQ + V.42bis E2E: delivered={}/6 retx={} crc_err={} comp_ratio={:.2}x",
+            delivered,
+            retx,
+            snap.node_b.as_ref().unwrap().crc_errors,
+            ratio
+        );
+        assert_eq!(delivered, 6, "all 6 frames must be delivered cleanly");
+        assert!(retx >= 1, "expected at least 1 V.42 ARQ retransmission after 0 dB jam");
+        assert!(
+            ratio >= 2.0,
+            "expected >=2.0x V.42bis compression ratio on text, got {:.2}x",
+            ratio
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = ha.join();
+        let _ = hb.join();
+        drop(vw);
     }
 }

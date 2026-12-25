@@ -1,5 +1,6 @@
 //! `modem-tun`: IP-over-Audio acoustic/virtual dial-up modem demo for macOS.
 
+mod at;
 mod audio;
 mod config;
 mod dsp;

@@ -467,7 +467,8 @@ pub fn analyze_vx2_sounder(samples: &[f32]) -> Option<Vx2LineProbeResult> {
         dot.abs() / (sig_e * ref_e).sqrt().max(1e-9)
     };
 
-    // Search for the earliest correlation peak belonging to LTS copy #0 (skip initial STS).
+    // Search at 1-sample resolution for the earliest correlation peak belonging to LTS copy #0
+    // (a 21 kHz wideband LTS autocorrelation peak is only ~2 samples wide, so coarser steps can skip it).
     let mut first_strong: Option<usize> = None;
     let mut pos = 0usize;
     while pos < max_search {
@@ -476,7 +477,7 @@ pub fn analyze_vx2_sounder(samples: &[f32]) -> Option<Vx2LineProbeResult> {
             first_strong = Some(pos);
             break;
         }
-        pos += 4;
+        pos += 1;
     }
     let search_lo = first_strong?.saturating_sub(16);
     let search_hi = (search_lo + 64).min(max_search);

@@ -9,6 +9,10 @@ pub const FLAG_IPV4: u8 = 0x01;
 pub const FLAG_IPV6: u8 = 0x02;
 pub const FLAG_TEST: u8 = 0x03;
 pub const FLAG_CTRL: u8 = 0x04;
+/// ITU-T V.42 LAPM Information frame (reliable ARQ sequence + optional V.42bis compression).
+pub const FLAG_V42_I: u8 = 0x05;
+/// ITU-T V.42 LAPM Supervisory frame (`RR` acknowledgement / `REJ` immediate retransmit request).
+pub const FLAG_V42_S: u8 = 0x06;
 
 /// Fixed header size: `[flags(1), len_hi(1), len_lo(1), hdr_crc8(1)]`.
 pub const HEADER_LEN: usize = 4;
@@ -78,7 +82,10 @@ pub fn parse_header(hdr: &[u8; HEADER_LEN]) -> Option<FrameHeader> {
         return None;
     }
     let flags = hdr[0];
-    if flags != FLAG_IPV4 && flags != FLAG_IPV6 && flags != FLAG_TEST && flags != FLAG_CTRL {
+    if !matches!(
+        flags,
+        FLAG_IPV4 | FLAG_IPV6 | FLAG_TEST | FLAG_CTRL | FLAG_V42_I | FLAG_V42_S
+    ) {
         return None;
     }
     let payload_len = u16::from_be_bytes([hdr[1], hdr[2]]) as usize;

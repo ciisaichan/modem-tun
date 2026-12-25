@@ -153,15 +153,24 @@ fn dtmf_freqs(digit: char) -> Option<(f32, f32)> {
     }
 }
 
+#[allow(dead_code)]
 pub fn gen_dial_tone_and_dtmf(number: &str) -> Vec<f32> {
+    gen_dial_tone_and_dtmf_with_duration(number, 68)
+}
+
+/// Generate ITU-T Q.23 dial tone (`350 + 440 Hz`) followed by DTMF digits with configurable
+/// tone duration `dtmf_ms` (Hayes `S11` register, `40..=200 ms`).
+pub fn gen_dial_tone_and_dtmf_with_duration(number: &str, dtmf_ms: u32) -> Vec<f32> {
     let sr = SAMPLE_RATE as f32;
+    let tone_secs = (dtmf_ms.clamp(40, 200) as f32) / 1000.0;
+    let gap_secs = (tone_secs * 0.52).clamp(0.028, 0.080);
     let mut out = Vec::with_capacity(SAMPLE_RATE as usize * 2);
     append_dual_tone(&mut out, 350.0, 440.0, 0.28, 0.42, sr);
     append_silence(&mut out, 0.06, sr);
     for ch in number.chars() {
         if let Some((f1, f2)) = dtmf_freqs(ch) {
-            append_dual_tone(&mut out, f1, f2, 0.068, 0.46, sr);
-            append_silence(&mut out, 0.036, sr);
+            append_dual_tone(&mut out, f1, f2, tone_secs, 0.46, sr);
+            append_silence(&mut out, gap_secs, sr);
         }
     }
     append_silence(&mut out, 0.10, sr);
@@ -1056,6 +1065,8 @@ impl<'a> HandshakeIo<'a> {
 pub fn run_caller_handshake(
     preset: ModemPreset,
     style: HandshakeStyle,
+    dial_number: &str,
+    dtmf_duration_ms: u32,
     echo_blank_ms: u64,
     tx: &mut ringbuf::HeapProd<f32>,
     rx: &mut ringbuf::HeapCons<f32>,
@@ -1075,15 +1086,20 @@ pub fn run_caller_handshake(
         stop,
     };
 
-    // Step 0: Dial tone + DTMF 1145141919.
-    telemetry.set_handshake_stage(format!("DTMF {}", DIAL_NUMBER));
+    // Step 0: Dial tone + DTMF digits (default 1145141919, customizable live via ATDT).
+    let effective_num = if dial_number.trim().is_empty() {
+        DIAL_NUMBER
+    } else {
+        dial_number.trim()
+    };
+    telemetry.set_handshake_stage(format!("DTMF {}", effective_num));
     telemetry.push_log(format!(
         "Caller: Dialing {} ({:?} handshake for {})...",
-        DIAL_NUMBER,
+        effective_num,
         mode,
         preset.label()
     ));
-    let dtmf = gen_dial_tone_and_dtmf(DIAL_NUMBER);
+    let dtmf = gen_dial_tone_and_dtmf_with_duration(effective_num, dtmf_duration_ms);
     if !io.tx_and_drain(&dtmf) {
         return Err("Aborted during dialing".to_string());
     }

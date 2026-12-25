@@ -79,6 +79,14 @@ pub struct NodeTelemetry {
     pub tx_led_until: Option<Instant>,
     pub rx_led_until: Option<Instant>,
     pub err_led_until: Option<Instant>,
+    /// Pulses hot when V.42 LAPM ARQ rescues a frame via retransmission.
+    pub ec_flash_until: Option<Instant>,
+    /// Pulses bright when V.42bis compression compresses/decompresses a frame.
+    pub dc_led_until: Option<Instant>,
+    pub v42_retransmits: u64,
+    pub v42_acks: u64,
+    pub v42_raw_bytes: u64,
+    pub v42_wire_bytes: u64,
     pub evm_rms_percent: f32,
     /// Real acoustic line SNR (dB) measured during V.34 / V.X1 comb probing (when available).
     pub measured_snr_db: Option<f32>,
@@ -113,6 +121,12 @@ impl NodeTelemetry {
             tx_led_until: None,
             rx_led_until: None,
             err_led_until: None,
+            ec_flash_until: None,
+            dc_led_until: None,
+            v42_retransmits: 0,
+            v42_acks: 0,
+            v42_raw_bytes: 0,
+            v42_wire_bytes: 0,
             evm_rms_percent: 0.0,
             measured_snr_db: None,
             measured_fmax_hz: None,
@@ -133,6 +147,41 @@ impl NodeTelemetry {
 
     pub fn is_err_lit(&self, now: Instant) -> bool {
         self.err_led_until.map(|t| now < t).unwrap_or(false)
+    }
+
+    pub fn is_ec_flashing(&self, now: Instant) -> bool {
+        self.ec_flash_until.map(|t| now < t).unwrap_or(false)
+    }
+
+    pub fn is_dc_lit(&self, now: Instant) -> bool {
+        self.dc_led_until.map(|t| now < t).unwrap_or(false)
+    }
+
+    pub fn record_v42_retransmit(&mut self) {
+        self.v42_retransmits += 1;
+        let until = Instant::now() + Duration::from_millis(550);
+        self.ec_flash_until = Some(until);
+        self.tx_led_until = Some(Instant::now() + Duration::from_millis(220));
+    }
+
+    pub fn record_v42_ack(&mut self, count: u64) {
+        self.v42_acks += count;
+    }
+
+    pub fn record_v42_comp_stats(&mut self, raw_bytes: usize, wire_bytes: usize, compressed: bool) {
+        self.v42_raw_bytes += raw_bytes as u64;
+        self.v42_wire_bytes += wire_bytes as u64;
+        if compressed {
+            self.dc_led_until = Some(Instant::now() + Duration::from_millis(450));
+        }
+    }
+
+    pub fn compression_ratio(&self) -> f32 {
+        if self.v42_raw_bytes == 0 || self.v42_wire_bytes == 0 {
+            1.0
+        } else {
+            (self.v42_raw_bytes as f32 / self.v42_wire_bytes as f32).clamp(1.0, 9.9)
+        }
     }
 
     pub fn record_tx(&mut self, bytes: usize) {
@@ -208,6 +257,8 @@ pub struct TelemetrySnapshot {
     pub active_backend: String,
     pub negotiated_vx1_tier: Option<Vx1Tier>,
     pub negotiated_vx2_profile: Option<Vx2Profile>,
+    pub v42_active: bool,
+    pub v42bis_active: bool,
     pub node_a: NodeTelemetry,
     pub node_b: Option<NodeTelemetry>,
     pub wave_ch0: Vec<f32>,
@@ -225,6 +276,8 @@ struct TelemetryInner {
     active_backend: String,
     negotiated_vx1_tier: Option<Vx1Tier>,
     negotiated_vx2_profile: Option<Vx2Profile>,
+    v42_active: bool,
+    v42bis_active: bool,
     node_a: NodeTelemetry,
     node_b: Option<NodeTelemetry>,
     wave_ch0: VecDeque<f32>,
@@ -253,6 +306,8 @@ impl SharedTelemetry {
             active_backend: "Disconnected".to_string(),
             negotiated_vx1_tier: None,
             negotiated_vx2_profile: None,
+            v42_active: true,
+            v42bis_active: true,
             node_a,
             node_b,
             wave_ch0: VecDeque::from(vec![0.0; WAVEFORM_CAPACITY]),
@@ -309,6 +364,13 @@ impl SharedTelemetry {
 
     pub fn negotiated_vx2_profile(&self) -> Option<Vx2Profile> {
         self.inner.lock().ok().and_then(|g| g.negotiated_vx2_profile)
+    }
+
+    pub fn set_v42_mode(&self, v42: bool, v42bis: bool) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.v42_active = v42;
+            g.v42bis_active = v42 && v42bis;
+        }
     }
 
     pub fn reset_nodes(&self, node_a: NodeTelemetry, node_b: Option<NodeTelemetry>) {
@@ -434,6 +496,8 @@ impl SharedTelemetry {
             active_backend: g.active_backend.clone(),
             negotiated_vx1_tier: g.negotiated_vx1_tier,
             negotiated_vx2_profile: g.negotiated_vx2_profile,
+            v42_active: g.v42_active,
+            v42bis_active: g.v42bis_active,
             node_a: g.node_a.clone(),
             node_b: g.node_b.clone(),
             wave_ch0: g.wave_ch0.iter().copied().collect(),
