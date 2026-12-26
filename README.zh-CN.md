@@ -4,8 +4,11 @@
 
 使用 Rust 编写的实时 **IP-over-Audio** 拨号与宽带调制解调器：将真实 IPv4 数据包（`ping`、HTTP、`nc`、SSH）通过虚拟 TUN 网卡与声卡调制成音频信号传输，内置 8 种经典 Bell / ITU-T 历史标准与自研宽带协议 `V.X1` / `V.X2`，提供复古琥珀 EL 风格 Dear ImGui 停靠界面与完整 Headless 命令行模式。
 
-<!-- 演示视频：在 GitHub 网页编辑器中可直接拖拽上传 .mp4 视频到此处 -->
-> **演示视频** *（待上传占位）*
+
+
+https://github.com/user-attachments/assets/32371018-92c3-4cb0-a819-8c5d0ffc76bc
+
+
 
 ![modem-tun 主界面](docs/cockpit-vx2.png)
 
