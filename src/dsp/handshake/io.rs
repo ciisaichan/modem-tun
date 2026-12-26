@@ -111,15 +111,7 @@ impl<'a> HandshakeIo<'a> {
 
     /// Pull up to `buf.len()` samples from RX, updating live oscilloscope & FFT.
     pub(super) fn read_rx_chunk(&mut self, buf: &mut [f32]) -> usize {
-        let mut n = 0;
-        while n < buf.len() {
-            if let Some(s) = self.rx.try_pop() {
-                buf[n] = s;
-                n += 1;
-            } else {
-                break;
-            }
-        }
+        let n = self.rx.pop_slice(buf);
         if n > 0 {
             self.telemetry.push_waveform(self.rx_channel_idx, &buf[..n]);
         }

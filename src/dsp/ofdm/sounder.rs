@@ -1,5 +1,7 @@
 //! `V.X2-HS v2.0` 8-symbol 228-tone wideband OFDM channel sounder and per-subband SNR/rolloff analyzer.
 
+use std::sync::OnceLock;
+
 use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 
@@ -7,6 +9,37 @@ use crate::config::{Vx2Profile, VX2_SUBBANDS};
 use crate::dsp::SAMPLE_RATE;
 
 use super::{build_lts_base, build_sts_base, push_with_cp, LTS_CP, OFDM_FFT_LEN, STS_CP, STS_TOTAL_LEN};
+
+/// Cached full-band (`k = 4..=231`) 512-sample LTS waveform and its energy `(lts_ref, ref_e)`
+/// so repeated sounder scans during handshake never rebuild `FftPlanner` or IFFT `lts_ref`.
+fn cached_sounder_lts() -> &'static (Vec<f32>, f32) {
+    static CACHE: OnceLock<(Vec<f32>, f32)> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut planner = FftPlanner::<f32>::new();
+        let ifft = planner.plan_fft_inverse(OFDM_FFT_LEN);
+        let full_bins: Vec<usize> = (4..=231).collect();
+        let lts_ref = build_lts_base(&ifft, &full_bins);
+        let ref_e: f32 = lts_ref.iter().map(|&v| v * v).sum::<f32>().max(1e-9);
+        (lts_ref, ref_e)
+    })
+}
+
+#[inline]
+fn dot_512(a: &[f32], b: &[f32]) -> f32 {
+    let mut s0 = 0.0f32;
+    let mut s1 = 0.0f32;
+    let mut s2 = 0.0f32;
+    let mut s3 = 0.0f32;
+    let mut k = 0usize;
+    while k < OFDM_FFT_LEN {
+        s0 += a[k] * b[k];
+        s1 += a[k + 1] * b[k + 1];
+        s2 += a[k + 2] * b[k + 2];
+        s3 += a[k + 3] * b[k + 3];
+        k += 4;
+    }
+    (s0 + s1) + (s2 + s3)
+}
 
 /// Synthesize the full-band 8-symbol repeated OFDM Channel Sounder (`STS + CP + 8 × LTS`, `k = 4..=231`)
 /// used during the `V.X2-HS v2.0` handshake to measure exact per-subband SNR and frequency rolloff.
@@ -67,32 +100,36 @@ pub fn analyze_vx2_sounder(samples: &[f32]) -> Option<Vx2LineProbeResult> {
     if samples.len() < MIN_LEN {
         return None;
     }
-    let mut planner = FftPlanner::<f32>::new();
-    let ifft = planner.plan_fft_inverse(OFDM_FFT_LEN);
-    let fft = planner.plan_fft_forward(OFDM_FFT_LEN);
-    let full_bins: Vec<usize> = (4..=231).collect();
-    let lts_ref = build_lts_base(&ifft, &full_bins);
-
-    // 1. Find the first strong LTS correlation peak (coarse step 4, then refine ±6).
     let max_search = samples.len().saturating_sub(OFDM_FFT_LEN * 8);
     if max_search < 32 {
         return None;
     }
-    let ref_e: f32 = lts_ref.iter().map(|&v| v * v).sum::<f32>().max(1e-9);
+
+    // O(N) prefix energy table: skip silent regions in O(1) without allocating FFT planners
+    // or running 2.5M MACs on silent handshake polls!
+    const MIN_SIG_E: f32 = 0.0002 * OFDM_FFT_LEN as f32;
+    let mut prefix_e = Vec::with_capacity(samples.len() + 1);
+    let mut acc_e = 0.0f32;
+    prefix_e.push(0.0);
+    for &s in samples {
+        acc_e += s * s;
+        prefix_e.push(acc_e);
+    }
+    if acc_e < MIN_SIG_E * 2.0 {
+        return None;
+    }
+
+    let (lts_ref, ref_e) = cached_sounder_lts();
+    let ref_e = *ref_e;
     let mut best_pos = 0usize;
     let mut best_norm = 0.0f32;
 
     let eval_corr = |pos: usize| -> f32 {
-        let mut dot = 0.0f32;
-        let mut sig_e = 0.0f32;
-        for i in 0..OFDM_FFT_LEN {
-            let s = samples[pos + i];
-            dot += s * lts_ref[i];
-            sig_e += s * s;
-        }
-        if sig_e < 0.0002 * OFDM_FFT_LEN as f32 {
+        let sig_e = prefix_e[pos + OFDM_FFT_LEN] - prefix_e[pos];
+        if sig_e < MIN_SIG_E {
             return 0.0;
         }
+        let dot = dot_512(&samples[pos..pos + OFDM_FFT_LEN], lts_ref);
         dot.abs() / (sig_e * ref_e).sqrt().max(1e-9)
     };
 
@@ -128,6 +165,9 @@ pub fn analyze_vx2_sounder(samples: &[f32]) -> Option<Vx2LineProbeResult> {
     if base_start + OFDM_FFT_LEN * 6 > samples.len() {
         return None;
     }
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(OFDM_FFT_LEN);
 
     let mut spectra = [[Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN / 2]; 6];
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN];
