@@ -12,7 +12,7 @@ use std::f64::consts::TAU;
 use crate::config::ModemPreset;
 use crate::dsp::framing::{decode_body, encode_frame, parse_header, FrameHeader, CRC32_LEN, HEADER_LEN};
 use crate::dsp::modem::{DecodedFrame, DemodOutput, ModemDemodulator, ModemModulator};
-use crate::dsp::rrc::design_lowpass_fir;
+use crate::dsp::rrc::{design_lowpass_fir, dot_complex_real_fir};
 use crate::dsp::scrambler::ScramblerKind;
 use crate::dsp::{SAMPLE_RATE, SYNC_WORD};
 use crate::telemetry::ConstellationPoint;
@@ -649,32 +649,6 @@ impl ModemDemodulator for FskDemodulator {
             channel_diag: None,
         }
     }
-}
-
-#[inline]
-fn dot_complex_real_fir(re: &[f32], im: &[f32], taps: &[f32]) -> (f32, f32) {
-    let mut r = [0.0f32; 8];
-    let mut i = [0.0f32; 8];
-    let rc = re.chunks_exact(8);
-    let ic = im.chunks_exact(8);
-    let tc = taps.chunks_exact(8);
-    let r_rem = rc.remainder();
-    let i_rem = ic.remainder();
-    let t_rem = tc.remainder();
-    for ((rb, ib), tb) in rc.zip(ic).zip(tc) {
-        for k in 0..8 {
-            let t = tb[k];
-            r[k] += rb[k] * t;
-            i[k] += ib[k] * t;
-        }
-    }
-    let mut z_re = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-    let mut z_im = ((i[0] + i[1]) + (i[2] + i[3])) + ((i[4] + i[5]) + (i[6] + i[7]));
-    for ((&rv, &iv), &tv) in r_rem.iter().zip(i_rem.iter()).zip(t_rem.iter()) {
-        z_re += rv * tv;
-        z_im += iv * tv;
-    }
-    (z_re, z_im)
 }
 
 fn bits_to_bytes(bits: &[u8]) -> Vec<u8> {

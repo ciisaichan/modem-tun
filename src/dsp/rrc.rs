@@ -155,9 +155,200 @@ impl PstnLineFilter {
     }
 }
 
+/// SIMD-accelerated complex-input × real-tap FIR dot product returning `(sum(re*taps), sum(im*taps))`.
+///
+/// Uses 4×4-wide NEON FMA (`vfmaq_f32`) on `aarch64`, runtime-dispatched 2×8-wide AVX2+FMA
+/// (`_mm256_fmadd_ps`) or 2×4-wide SSE on `x86_64`, and a portable fallback elsewhere.
+#[inline]
+pub fn dot_complex_real_fir(re: &[f32], im: &[f32], taps: &[f32]) -> (f32, f32) {
+    let n = re.len().min(im.len()).min(taps.len());
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: `aarch64` guarantees NEON (`vfmaq_f32`); all loads stay strictly within `0..n`.
+        unsafe { dot_complex_real_fir_neon(re.as_ptr(), im.as_ptr(), taps.as_ptr(), n) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA checked above; all loads stay strictly within `0..n`.
+            unsafe { dot_complex_real_fir_avx2(re.as_ptr(), im.as_ptr(), taps.as_ptr(), n) }
+        } else {
+            // SAFETY: SSE is mandatory on x86_64; all loads stay strictly within `0..n`.
+            unsafe { dot_complex_real_fir_sse(re.as_ptr(), im.as_ptr(), taps.as_ptr(), n) }
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        dot_complex_real_fir_scalar(&re[..n], &im[..n], &taps[..n])
+    }
+}
+
+#[cfg(any(test, not(any(target_arch = "aarch64", target_arch = "x86_64"))))]
+fn dot_complex_real_fir_scalar(re: &[f32], im: &[f32], taps: &[f32]) -> (f32, f32) {
+    let mut z_re = 0.0f32;
+    let mut z_im = 0.0f32;
+    for ((&r, &i), &t) in re.iter().zip(im.iter()).zip(taps.iter()) {
+        z_re += r * t;
+        z_im += i * t;
+    }
+    (z_re, z_im)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn dot_complex_real_fir_neon(
+    re: *const f32,
+    im: *const f32,
+    taps: *const f32,
+    n: usize,
+) -> (f32, f32) {
+    use std::arch::aarch64::*;
+    let mut r0 = vdupq_n_f32(0.0);
+    let mut r1 = vdupq_n_f32(0.0);
+    let mut i0 = vdupq_n_f32(0.0);
+    let mut i1 = vdupq_n_f32(0.0);
+    let mut k = 0usize;
+    while k + 8 <= n {
+        let t0 = vld1q_f32(taps.add(k));
+        let t1 = vld1q_f32(taps.add(k + 4));
+        r0 = vfmaq_f32(r0, vld1q_f32(re.add(k)), t0);
+        i0 = vfmaq_f32(i0, vld1q_f32(im.add(k)), t0);
+        r1 = vfmaq_f32(r1, vld1q_f32(re.add(k + 4)), t1);
+        i1 = vfmaq_f32(i1, vld1q_f32(im.add(k + 4)), t1);
+        k += 8;
+    }
+    if k + 4 <= n {
+        let t0 = vld1q_f32(taps.add(k));
+        r0 = vfmaq_f32(r0, vld1q_f32(re.add(k)), t0);
+        i0 = vfmaq_f32(i0, vld1q_f32(im.add(k)), t0);
+        k += 4;
+    }
+    let mut z_re = vaddvq_f32(vaddq_f32(r0, r1));
+    let mut z_im = vaddvq_f32(vaddq_f32(i0, i1));
+    while k < n {
+        let t = *taps.add(k);
+        z_re += *re.add(k) * t;
+        z_im += *im.add(k) * t;
+        k += 1;
+    }
+    (z_re, z_im)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_complex_real_fir_avx2(
+    re: *const f32,
+    im: *const f32,
+    taps: *const f32,
+    n: usize,
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mut r0 = _mm256_setzero_ps();
+    let mut r1 = _mm256_setzero_ps();
+    let mut i0 = _mm256_setzero_ps();
+    let mut i1 = _mm256_setzero_ps();
+    let mut k = 0usize;
+    while k + 16 <= n {
+        let t0 = _mm256_loadu_ps(taps.add(k));
+        let t1 = _mm256_loadu_ps(taps.add(k + 8));
+        r0 = _mm256_fmadd_ps(_mm256_loadu_ps(re.add(k)), t0, r0);
+        i0 = _mm256_fmadd_ps(_mm256_loadu_ps(im.add(k)), t0, i0);
+        r1 = _mm256_fmadd_ps(_mm256_loadu_ps(re.add(k + 8)), t1, r1);
+        i1 = _mm256_fmadd_ps(_mm256_loadu_ps(im.add(k + 8)), t1, i1);
+        k += 16;
+    }
+    if k + 8 <= n {
+        let t0 = _mm256_loadu_ps(taps.add(k));
+        r0 = _mm256_fmadd_ps(_mm256_loadu_ps(re.add(k)), t0, r0);
+        i0 = _mm256_fmadd_ps(_mm256_loadu_ps(im.add(k)), t0, i0);
+        k += 8;
+    }
+    let r_sum = _mm256_add_ps(r0, r1);
+    let i_sum = _mm256_add_ps(i0, i1);
+    let mut r_arr = [0.0f32; 8];
+    let mut i_arr = [0.0f32; 8];
+    _mm256_storeu_ps(r_arr.as_mut_ptr(), r_sum);
+    _mm256_storeu_ps(i_arr.as_mut_ptr(), i_sum);
+    let mut z_re =
+        ((r_arr[0] + r_arr[1]) + (r_arr[2] + r_arr[3])) + ((r_arr[4] + r_arr[5]) + (r_arr[6] + r_arr[7]));
+    let mut z_im =
+        ((i_arr[0] + i_arr[1]) + (i_arr[2] + i_arr[3])) + ((i_arr[4] + i_arr[5]) + (i_arr[6] + i_arr[7]));
+    while k < n {
+        let t = *taps.add(k);
+        z_re += *re.add(k) * t;
+        z_im += *im.add(k) * t;
+        k += 1;
+    }
+    (z_re, z_im)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse")]
+unsafe fn dot_complex_real_fir_sse(
+    re: *const f32,
+    im: *const f32,
+    taps: *const f32,
+    n: usize,
+) -> (f32, f32) {
+    use std::arch::x86_64::*;
+    let mut r0 = _mm_setzero_ps();
+    let mut r1 = _mm_setzero_ps();
+    let mut i0 = _mm_setzero_ps();
+    let mut i1 = _mm_setzero_ps();
+    let mut k = 0usize;
+    while k + 8 <= n {
+        let t0 = _mm_loadu_ps(taps.add(k));
+        let t1 = _mm_loadu_ps(taps.add(k + 4));
+        r0 = _mm_add_ps(r0, _mm_mul_ps(_mm_loadu_ps(re.add(k)), t0));
+        i0 = _mm_add_ps(i0, _mm_mul_ps(_mm_loadu_ps(im.add(k)), t0));
+        r1 = _mm_add_ps(r1, _mm_mul_ps(_mm_loadu_ps(re.add(k + 4)), t1));
+        i1 = _mm_add_ps(i1, _mm_mul_ps(_mm_loadu_ps(im.add(k + 4)), t1));
+        k += 8;
+    }
+    if k + 4 <= n {
+        let t0 = _mm_loadu_ps(taps.add(k));
+        r0 = _mm_add_ps(r0, _mm_mul_ps(_mm_loadu_ps(re.add(k)), t0));
+        i0 = _mm_add_ps(i0, _mm_mul_ps(_mm_loadu_ps(im.add(k)), t0));
+        k += 4;
+    }
+    let mut r_arr = [0.0f32; 4];
+    let mut i_arr = [0.0f32; 4];
+    _mm_storeu_ps(r_arr.as_mut_ptr(), _mm_add_ps(r0, r1));
+    _mm_storeu_ps(i_arr.as_mut_ptr(), _mm_add_ps(i0, i1));
+    let mut z_re = (r_arr[0] + r_arr[1]) + (r_arr[2] + r_arr[3]);
+    let mut z_im = (i_arr[0] + i_arr[1]) + (i_arr[2] + i_arr[3]);
+    while k < n {
+        let t = *taps.add(k);
+        z_re += *re.add(k) * t;
+        z_im += *im.add(k) * t;
+        k += 1;
+    }
+    (z_re, z_im)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simd_complex_real_fir_matches_scalar_across_lengths() {
+        for &len in &[0usize, 1, 3, 4, 7, 8, 15, 16, 17, 65, 73, 161, 181, 321, 481] {
+            let re: Vec<f32> = (0..len).map(|k| (k as f32 * 0.37).sin()).collect();
+            let im: Vec<f32> = (0..len).map(|k| (k as f32 * 0.53).cos()).collect();
+            let taps: Vec<f32> = (0..len).map(|k| (k as f32 * 0.19).sin() * 0.1).collect();
+            let (sr, si) = dot_complex_real_fir_scalar(&re, &im, &taps);
+            let (vr, vi) = dot_complex_real_fir(&re, &im, &taps);
+            assert!(
+                (sr - vr).abs() < 1e-4 && (si - vi).abs() < 1e-4,
+                "len={} scalar=({},{}) simd=({},{})",
+                len,
+                sr,
+                si,
+                vr,
+                vi
+            );
+        }
+    }
 
     #[test]
     fn rrc_matched_filter_has_zero_isi() {
