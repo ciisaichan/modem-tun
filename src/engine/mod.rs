@@ -573,6 +573,7 @@ impl ModemEngine {
     }
 
     /// Return visual specification for rendering FFT markers and Constellation targets.
+    #[allow(dead_code)]
     pub fn visual_spec(&self, use_high_band: bool) -> ModemVisualSpec {
         let tier = self.telemetry.negotiated_vx1_tier();
         let vx2 = self.telemetry.negotiated_vx2_profile();

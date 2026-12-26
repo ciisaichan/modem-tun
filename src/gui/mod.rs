@@ -13,7 +13,7 @@ mod ui_snapshot_tests;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use imgui::{ConfigFlags, Context};
 use imgui_wgpu::{Renderer, RendererConfig};
@@ -45,6 +45,9 @@ struct ModemGuiApp {
     engine: ModemEngine,
     dashboard: DashboardState,
     gpu: Option<GpuImGuiState>,
+    last_input_at: Instant,
+    next_redraw_at: Instant,
+    needs_immediate_redraw: bool,
 }
 
 impl ModemGuiApp {
@@ -58,10 +61,14 @@ impl ModemGuiApp {
         if engine.config.preset.is_wideband() {
             dashboard.fft_voiceband_zoom = false;
         }
+        let now = Instant::now();
         Self {
             engine,
             dashboard,
             gpu: None,
+            last_input_at: now,
+            next_redraw_at: now,
+            needs_immediate_redraw: true,
         }
     }
 
@@ -84,7 +91,7 @@ impl ModemGuiApp {
             .expect("Failed to create Metal wgpu surface");
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
+            power_preference: wgpu::PowerPreference::LowPower,
             compatible_surface: Some(&surface),
             force_fallback_adapter: false,
         }))
@@ -167,6 +174,9 @@ impl ModemGuiApp {
             ..Default::default()
         };
         let renderer = Renderer::new(&mut imgui, &device, &queue, renderer_config);
+        // Free the 6-53 MB raw TTF input copy immediately after GPU atlas upload (`imgui-wgpu`
+        // clears CPU pixels via `clear_tex_data`, but retains source TTF bytes unless cleared here).
+        imgui.fonts().clear_input_data();
 
         if self.engine.config.auto_connect {
             if let Err(e) = self.engine.connect() {
@@ -259,6 +269,25 @@ impl ModemGuiApp {
 
         gpu.queue.submit(Some(encoder.finish()));
         frame.present();
+        self.needs_immediate_redraw = false;
+    }
+
+    /// Adaptive frame cadence:
+    /// - 60 FPS (`16.67 ms`) when modem is active/online or user interacted within 500 ms.
+    /// - 4 FPS (`250 ms`) when completely idle/disconnected (wakes in 0 ms on any input event).
+    fn target_frame_interval(&self, now: Instant) -> Duration {
+        let recently_active = now.saturating_duration_since(self.last_input_at)
+            < Duration::from_millis(500);
+        let has_toast = self
+            .dashboard
+            .copied_hint
+            .map(|(_, until)| now < until)
+            .unwrap_or(false);
+        if self.engine.is_running() || recently_active || has_toast {
+            Duration::from_micros(16_667) // 60 FPS cap (eliminates 120 Hz & uncapped spin)
+        } else {
+            Duration::from_millis(250) // 4 FPS quiescent idle
+        }
     }
 }
 
@@ -294,26 +323,54 @@ impl ApplicationHandler for ModemGuiApp {
                         gpu.surface_config.height = new_size.height;
                         gpu.surface.configure(&gpu.device, &gpu.surface_config);
                     }
+                    self.last_input_at = Instant::now();
+                    self.needs_immediate_redraw = true;
                 }
                 WindowEvent::RedrawRequested => {
+                    let now = Instant::now();
                     self.render_frame();
+                    self.next_redraw_at = now + self.target_frame_interval(now);
+                }
+                WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::ModifiersChanged(_)
+                | WindowEvent::Focused(_) => {
+                    self.last_input_at = Instant::now();
+                    self.needs_immediate_redraw = true;
                 }
                 _ => {}
             }
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(gpu) = self.gpu.as_ref() {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let now = Instant::now();
+        let interval = self.target_frame_interval(now);
+        // If we just became active from idle, clamp `next_redraw_at` so wakeup is instant.
+        if self.next_redraw_at > now + interval {
+            self.next_redraw_at = now + interval;
+        }
+        if self.needs_immediate_redraw || now >= self.next_redraw_at {
             gpu.window.request_redraw();
+            // Schedule next wake in case the OS throttles or coalesces redraws.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + interval));
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_redraw_at));
         }
     }
 }
 
-/// Launch the Dear ImGui Metal window loop on the main thread.
+/// Launch the Dear ImGui GPU window loop on the main thread with adaptive WaitUntil pacing.
 pub fn run_gui(engine: ModemEngine) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("Failed to create event loop: {}", e))?;
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::WaitUntil(
+        Instant::now() + Duration::from_millis(16),
+    ));
     let mut app = ModemGuiApp::new(engine);
     event_loop
         .run_app(&mut app)

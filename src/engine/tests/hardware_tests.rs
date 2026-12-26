@@ -840,7 +840,7 @@ fn hw_aec_full_duplex_mono_and_vx2_sra_loopback() {
             s.node_a.sra_switches,
             s.node_b.as_ref().unwrap().sra_switches,
         );
-        for line in &s.logs {
+        for line in s.logs.iter() {
             if line.contains("AEC") || line.contains("SRA") || line.contains("ONLINE") {
                 println!("  LOG: {}", line);
             }

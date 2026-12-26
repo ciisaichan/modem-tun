@@ -11,31 +11,37 @@ use imgui::{Context, FontConfig, FontGlyphRanges, FontSource};
 
 #[cfg(target_os = "macos")]
 const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[
+    // Prefer pixel-native GNU Unifont (like ImHex) if installed via Homebrew, then verified
+    // macOS CJK TTF/TTC fonts (`clear_input_data()` frees raw TTF bytes right after GPU upload).
+    "/opt/homebrew/share/fonts/unifont.otf",
+    "/usr/local/share/fonts/unifont.otf",
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-    "/System/Library/Fonts/STHeiti Medium.ttc",
     "/System/Library/Fonts/Hiragino Sans GB.ttc",
-    "/System/Library/Fonts/PingFang.ttc",
     "/System/Library/Fonts/STHeiti Light.ttc",
-    "/System/Library/Fonts/Supplemental/NISC18030.ttf",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
 ];
 
 #[cfg(target_os = "windows")]
 const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[
+    r"C:\Windows\Fonts\simsun.ttc",
+    r"C:\Windows\Fonts\simhei.ttf",
     r"C:\Windows\Fonts\msyh.ttc",
     r"C:\Windows\Fonts\msyh.ttf",
-    r"C:\Windows\Fonts\simhei.ttf",
-    r"C:\Windows\Fonts\simsun.ttc",
     r"C:\Windows\Fonts\segoeui.ttf",
     r"C:\Windows\Fonts\arial.ttf",
 ];
 
 #[cfg(target_os = "linux")]
 const SYSTEM_FALLBACK_FONT_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/gnu-free/unifont.otf",
+    "/usr/share/fonts/TTF/unifont.ttf",
+    "/usr/share/fonts/unifont/unifont.otf",
+    "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
-    "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
-    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
     "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
 ];

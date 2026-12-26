@@ -115,8 +115,11 @@ pub(super) fn render_fft_content(
     ui.text_colored(EL_MUTED, fft_rate_str);
 
     let avail = ui.content_region_avail();
-    let spec_low = engine.visual_spec(false);
-    let spec_high = engine.visual_spec(true);
+    let (spec_low, spec_high) = state.cached_visual_specs(
+        engine.config.preset,
+        snap.negotiated_vx1_tier,
+        snap.negotiated_vx2_profile,
+    );
     draw_fft_plot(
         ui,
         &snap.fft_ch0,
@@ -124,8 +127,8 @@ pub(super) fn render_fft_content(
         avail[0].floor().max(80.0),
         avail[1].floor().max(60.0),
         max_hz,
-        &spec_low,
-        &spec_high,
+        spec_low,
+        spec_high,
         engine.config.preset.supports_fdd_mono(),
     );
 }
@@ -188,17 +191,22 @@ pub(super) fn render_constellation_content(
         }
     };
 
-    let spec = engine.visual_spec(false);
+    let color_by_sym = state.constellation_color_by_symbol;
+    let (spec, _) = state.cached_visual_specs(
+        engine.config.preset,
+        snap.negotiated_vx1_tier,
+        snap.negotiated_vx2_profile,
+    );
     let avail = ui.content_region_avail();
     let footer_h = ui.text_line_height_with_spacing().ceil();
     let plot_h = (avail[1] - footer_h).floor().max(60.0);
     draw_constellation_plot(
         ui,
         &pts,
-        &spec,
+        spec,
         avail[0].floor().max(80.0),
         plot_h,
-        state.constellation_color_by_symbol,
+        color_by_sym,
     );
 
     let (qual_txt, qual_col) = if pts.is_empty() {
@@ -632,24 +640,35 @@ fn draw_spectrum_step(
     height: f32,
     color: [f32; 4],
 ) {
-    if bins.len() < 2 {
+    if bins.len() < 2 || width < 4.0 {
         return;
     }
-    let step_x = width / (bins.len() - 1) as f32;
     let bottom = origin[1] + height - 1.0;
     let map_y = |db: f32| (bottom - ((db.clamp(-90.0, 0.0) + 90.0) / 90.0) * (height - 6.0)).floor();
 
-    let mut prev = [origin[0], map_y(bins[0])];
-    for (i, &db) in bins.iter().enumerate().skip(1) {
-        let x = (origin[0] + i as f32 * step_x).floor();
-        let y = map_y(db);
+    // Downsample to at most 1 peak step per 2px column so wideband 0-24k plots (1024 bins)
+    // emit ~160 crisp orthogonal segments instead of >2,000 overlapping sub-pixel line draws.
+    let cols = ((width * 0.5).floor() as usize).clamp(2, bins.len());
+    let step_x = width / (cols - 1).max(1) as f32;
+    let peak_for_col = |c: usize| -> f32 {
+        let s0 = (c * bins.len()) / cols;
+        let s1 = (((c + 1) * bins.len()) / cols).max(s0 + 1).min(bins.len());
+        bins[s0..s1].iter().copied().fold(-90.0f32, f32::max)
+    };
+
+    let mut prev = [origin[0].floor(), map_y(peak_for_col(0))];
+    for c in 1..cols {
+        let x = (origin[0] + c as f32 * step_x).floor();
+        let y = map_y(peak_for_col(c));
         // Staircase orthogonal step segments (no diagonal anti-aliased slopes).
         draw.add_line(prev, [x, prev[1]], color)
             .thickness(1.0)
             .build();
-        draw.add_line([x, prev[1]], [x, y], color)
-            .thickness(1.0)
-            .build();
+        if (y - prev[1]).abs() >= 0.5 {
+            draw.add_line([x, prev[1]], [x, y], color)
+                .thickness(1.0)
+                .build();
+        }
         prev = [x, y];
     }
 }

@@ -274,6 +274,110 @@ impl NodeTelemetry {
         self.constellation.clear();
         self.evm_rms_percent = 0.0;
     }
+
+    /// Copy all fields from `src` into `self` while reusing existing heap allocations (`Vec` / `VecDeque` / `String`).
+    pub fn copy_from_reusing(&mut self, src: &NodeTelemetry) {
+        if self.name != src.name {
+            self.name.clone_from(&src.name);
+        }
+        if self.interface_name != src.interface_name {
+            self.interface_name.clone_from(&src.interface_name);
+        }
+        if self.local_ip != src.local_ip {
+            self.local_ip.clone_from(&src.local_ip);
+        }
+        if self.peer_ip != src.peer_ip {
+            self.peer_ip.clone_from(&src.peer_ip);
+        }
+        self.tx_packets = src.tx_packets;
+        self.rx_packets = src.rx_packets;
+        self.tx_bytes = src.tx_bytes;
+        self.rx_bytes = src.rx_bytes;
+        self.crc_errors = src.crc_errors;
+        self.header_errors = src.header_errors;
+        self.tx_drops = src.tx_drops;
+        self.sync_locks = src.sync_locks;
+        self.tx_queue_depth = src.tx_queue_depth;
+        self.tx_bps = src.tx_bps;
+        self.rx_bps = src.rx_bps;
+        self.carrier_detect = src.carrier_detect;
+        self.tx_led_until = src.tx_led_until;
+        self.rx_led_until = src.rx_led_until;
+        self.err_led_until = src.err_led_until;
+        self.ec_flash_until = src.ec_flash_until;
+        self.dc_led_until = src.dc_led_until;
+        self.v42_retransmits = src.v42_retransmits;
+        self.v42_acks = src.v42_acks;
+        self.v42_raw_bytes = src.v42_raw_bytes;
+        self.v42_wire_bytes = src.v42_wire_bytes;
+        self.sra_switches = src.sra_switches;
+        self.rx_vx2_profile = src.rx_vx2_profile;
+        self.tx_vx2_profile = src.tx_vx2_profile;
+        self.subband_snr_db = src.subband_snr_db;
+        self.subband_atten_db = src.subband_atten_db;
+        self.bin_snr_db.clear();
+        self.bin_snr_db.extend_from_slice(&src.bin_snr_db);
+        self.aec_erle_db = src.aec_erle_db;
+        self.aec_delay_ms = src.aec_delay_ms;
+        self.aec_ir_preview.clear();
+        self.aec_ir_preview.extend_from_slice(&src.aec_ir_preview);
+        self.evm_rms_percent = src.evm_rms_percent;
+        self.measured_snr_db = src.measured_snr_db;
+        self.measured_fmax_hz = src.measured_fmax_hz;
+        self.constellation.clear();
+        let (s1, s2) = src.constellation.as_slices();
+        self.constellation.extend(s1.iter().copied());
+        self.constellation.extend(s2.iter().copied());
+        self.last_rate_tick = src.last_rate_tick;
+        self.bytes_tx_window = src.bytes_tx_window;
+        self.bytes_rx_window = src.bytes_rx_window;
+    }
+}
+
+/// Fixed-capacity circular waveform ring storing the most recent `WAVEFORM_CAPACITY` samples
+/// with bulk slice writes (zero per-sample deque overhead).
+struct WaveRing {
+    buf: [f32; WAVEFORM_CAPACITY],
+    write_pos: usize,
+    version: u64,
+}
+
+impl WaveRing {
+    fn new() -> Self {
+        Self {
+            buf: [0.0; WAVEFORM_CAPACITY],
+            write_pos: 0,
+            version: 0,
+        }
+    }
+
+    fn push_slice(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let n = samples.len();
+        if n >= WAVEFORM_CAPACITY {
+            self.buf
+                .copy_from_slice(&samples[n - WAVEFORM_CAPACITY..n]);
+            self.write_pos = 0;
+        } else {
+            let first = (WAVEFORM_CAPACITY - self.write_pos).min(n);
+            self.buf[self.write_pos..self.write_pos + first].copy_from_slice(&samples[..first]);
+            let rem = n - first;
+            if rem > 0 {
+                self.buf[..rem].copy_from_slice(&samples[first..]);
+            }
+            self.write_pos = (self.write_pos + n) % WAVEFORM_CAPACITY;
+        }
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn copy_chronological_into(&self, dst: &mut Vec<f32>) {
+        dst.clear();
+        dst.reserve(WAVEFORM_CAPACITY);
+        dst.extend_from_slice(&self.buf[self.write_pos..]);
+        dst.extend_from_slice(&self.buf[..self.write_pos]);
+    }
 }
 
 /// Complete telemetry snapshot used by the Dear ImGui frontend to render one frame.
@@ -292,8 +396,31 @@ pub struct TelemetrySnapshot {
     pub wave_ch1: Vec<f32>,
     pub fft_ch0: Vec<f32>,
     pub fft_ch1: Vec<f32>,
-    pub packets: Vec<PacketRecord>,
-    pub logs: Vec<String>,
+    pub packets: Arc<Vec<Arc<PacketRecord>>>,
+    pub logs: Arc<Vec<Arc<str>>>,
+}
+
+impl TelemetrySnapshot {
+    /// Pre-allocate an empty reusable snapshot buffer for zero-allocation per-frame GUI updates.
+    pub fn empty() -> Self {
+        Self {
+            link_state: LinkState::Idle,
+            handshake_stage: String::new(),
+            active_backend: String::new(),
+            negotiated_vx1_tier: None,
+            negotiated_vx2_profile: None,
+            v42_active: true,
+            v42bis_active: true,
+            node_a: NodeTelemetry::new("", "", ""),
+            node_b: None,
+            wave_ch0: vec![0.0; WAVEFORM_CAPACITY],
+            wave_ch1: vec![0.0; WAVEFORM_CAPACITY],
+            fft_ch0: vec![-90.0; FFT_BINS],
+            fft_ch1: vec![-90.0; FFT_BINS],
+            packets: Arc::new(Vec::new()),
+            logs: Arc::new(Vec::new()),
+        }
+    }
 }
 
 struct TelemetryInner {
@@ -307,15 +434,14 @@ struct TelemetryInner {
     v42bis_active: bool,
     node_a: NodeTelemetry,
     node_b: Option<NodeTelemetry>,
-    wave_ch0: VecDeque<f32>,
-    wave_ch1: VecDeque<f32>,
-    fft_ch0: Vec<f32>,
-    fft_ch1: Vec<f32>,
-    fft_analyzer: SpectrumAnalyzer,
-    samples_since_fft_ch0: usize,
-    samples_since_fft_ch1: usize,
-    packets: VecDeque<PacketRecord>,
-    logs: VecDeque<String>,
+    wave_ch0: WaveRing,
+    wave_ch1: WaveRing,
+    packets: VecDeque<Arc<PacketRecord>>,
+    packets_cache: Arc<Vec<Arc<PacketRecord>>>,
+    packets_dirty: bool,
+    logs: VecDeque<Arc<str>>,
+    logs_cache: Arc<Vec<Arc<str>>>,
+    logs_dirty: bool,
 }
 
 /// Thread-safe handle to shared modem telemetry.
@@ -337,15 +463,14 @@ impl SharedTelemetry {
             v42bis_active: true,
             node_a,
             node_b,
-            wave_ch0: VecDeque::from(vec![0.0; WAVEFORM_CAPACITY]),
-            wave_ch1: VecDeque::from(vec![0.0; WAVEFORM_CAPACITY]),
-            fft_ch0: vec![-90.0; FFT_BINS],
-            fft_ch1: vec![-90.0; FFT_BINS],
-            fft_analyzer: SpectrumAnalyzer::new(),
-            samples_since_fft_ch0: 0,
-            samples_since_fft_ch1: 0,
+            wave_ch0: WaveRing::new(),
+            wave_ch1: WaveRing::new(),
             packets: VecDeque::with_capacity(PACKET_HISTORY_CAPACITY),
+            packets_cache: Arc::new(Vec::new()),
+            packets_dirty: false,
             logs: VecDeque::with_capacity(LOG_HISTORY_CAPACITY),
+            logs_cache: Arc::new(Vec::new()),
+            logs_dirty: false,
         };
         Self {
             inner: Arc::new(Mutex::new(inner)),
@@ -419,34 +544,17 @@ impl SharedTelemetry {
         }
     }
 
+    /// Append incoming audio samples to the per-channel waveform ring (O(N) memcpy, zero FFT work
+    /// on DSP worker threads — FFTs are computed lazily on the GUI thread only when visible).
     pub fn push_waveform(&self, channel: usize, samples: &[f32]) {
         if samples.is_empty() {
             return;
         }
         if let Ok(mut guard) = self.inner.lock() {
-            let g = &mut *guard;
-            let (buf, counter) = if channel == 0 {
-                (&mut g.wave_ch0, &mut g.samples_since_fft_ch0)
+            if channel == 0 {
+                guard.wave_ch0.push_slice(samples);
             } else {
-                (&mut g.wave_ch1, &mut g.samples_since_fft_ch1)
-            };
-            for &s in samples {
-                if buf.len() >= WAVEFORM_CAPACITY {
-                    buf.pop_front();
-                }
-                buf.push_back(s);
-            }
-            *counter += samples.len();
-            if *counter >= 512 {
-                *counter = 0;
-                // Extract the latest 2048 samples for high-resolution 23.4 Hz/bin spectrum analysis.
-                let tail: Vec<f32> = buf.iter().copied().collect();
-                let bins = g.fft_analyzer.compute_db(&tail);
-                if channel == 0 {
-                    g.fft_ch0 = bins;
-                } else {
-                    g.fft_ch1 = bins;
-                }
+                guard.wave_ch1.push_slice(samples);
             }
         }
     }
@@ -465,7 +573,7 @@ impl SharedTelemetry {
             if g.packets.len() >= PACKET_HISTORY_CAPACITY {
                 g.packets.pop_front();
             }
-            g.packets.push_back(PacketRecord {
+            g.packets.push_back(Arc::new(PacketRecord {
                 timestamp_sec: ts,
                 direction: direction.into(),
                 protocol: protocol.into(),
@@ -473,7 +581,8 @@ impl SharedTelemetry {
                 size_bytes,
                 airtime_ms,
                 crc_ok,
-            });
+            }));
+            g.packets_dirty = true;
         }
     }
 
@@ -485,7 +594,9 @@ impl SharedTelemetry {
             if g.logs.len() >= LOG_HISTORY_CAPACITY {
                 g.logs.pop_front();
             }
-            g.logs.push_back(format!("[{:7.2}s] {}", ts, msg));
+            let formatted: Arc<str> = Arc::from(format!("[{:7.2}s] {}", ts, msg));
+            g.logs.push_back(formatted);
+            g.logs_dirty = true;
         }
     }
 
@@ -501,38 +612,85 @@ impl SharedTelemetry {
     pub fn clear_logs(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.logs.clear();
+            g.logs_dirty = true;
         }
     }
 
     pub fn clear_packets(&self) {
         if let Ok(mut g) = self.inner.lock() {
             g.packets.clear();
+            g.packets_dirty = true;
+        }
+    }
+
+    /// Populate reusable `dst` in place (zero per-frame heap allocations for waveforms/nodes/packets/logs),
+    /// then compute 2048-point FFTs **outside** the mutex ONLY when `fft_analyzer` is provided and new
+    /// audio samples have arrived since `last_wave_ver`.
+    pub fn snapshot_into(
+        &self,
+        dst: &mut TelemetrySnapshot,
+        fft_analyzer: Option<&mut SpectrumAnalyzer>,
+        last_wave_ver: &mut [u64; 2],
+    ) {
+        let (ver0, ver1) = {
+            let mut g = self.inner.lock().unwrap();
+            let now = Instant::now();
+            g.node_a.tick_rates(now);
+            if let Some(ref mut nb) = g.node_b {
+                nb.tick_rates(now);
+            }
+
+            if g.packets_dirty {
+                g.packets_cache = Arc::new(g.packets.iter().cloned().collect());
+                g.packets_dirty = false;
+            }
+            if g.logs_dirty {
+                g.logs_cache = Arc::new(g.logs.iter().cloned().collect());
+                g.logs_dirty = false;
+            }
+
+            dst.link_state = g.link_state;
+            if dst.handshake_stage != g.handshake_stage {
+                dst.handshake_stage.clone_from(&g.handshake_stage);
+            }
+            if dst.active_backend != g.active_backend {
+                dst.active_backend.clone_from(&g.active_backend);
+            }
+            dst.negotiated_vx1_tier = g.negotiated_vx1_tier;
+            dst.negotiated_vx2_profile = g.negotiated_vx2_profile;
+            dst.v42_active = g.v42_active;
+            dst.v42bis_active = g.v42bis_active;
+            dst.node_a.copy_from_reusing(&g.node_a);
+            match (&mut dst.node_b, &g.node_b) {
+                (Some(db), Some(sb)) => db.copy_from_reusing(sb),
+                (None, Some(sb)) => dst.node_b = Some(sb.clone()),
+                (Some(_), None) => dst.node_b = None,
+                (None, None) => {}
+            }
+            g.wave_ch0.copy_chronological_into(&mut dst.wave_ch0);
+            g.wave_ch1.copy_chronological_into(&mut dst.wave_ch1);
+            dst.packets = Arc::clone(&g.packets_cache);
+            dst.logs = Arc::clone(&g.logs_cache);
+
+            (g.wave_ch0.version, g.wave_ch1.version)
+        };
+
+        if let Some(analyzer) = fft_analyzer {
+            if ver0 != last_wave_ver[0] || dst.fft_ch0.len() != FFT_BINS {
+                analyzer.compute_db_into(&dst.wave_ch0, &mut dst.fft_ch0);
+                last_wave_ver[0] = ver0;
+            }
+            if ver1 != last_wave_ver[1] || dst.fft_ch1.len() != FFT_BINS {
+                analyzer.compute_db_into(&dst.wave_ch1, &mut dst.fft_ch1);
+                last_wave_ver[1] = ver1;
+            }
         }
     }
 
     pub fn snapshot(&self) -> TelemetrySnapshot {
-        let mut g = self.inner.lock().unwrap();
-        let now = Instant::now();
-        g.node_a.tick_rates(now);
-        if let Some(ref mut nb) = g.node_b {
-            nb.tick_rates(now);
-        }
-        TelemetrySnapshot {
-            link_state: g.link_state,
-            handshake_stage: g.handshake_stage.clone(),
-            active_backend: g.active_backend.clone(),
-            negotiated_vx1_tier: g.negotiated_vx1_tier,
-            negotiated_vx2_profile: g.negotiated_vx2_profile,
-            v42_active: g.v42_active,
-            v42bis_active: g.v42bis_active,
-            node_a: g.node_a.clone(),
-            node_b: g.node_b.clone(),
-            wave_ch0: g.wave_ch0.iter().copied().collect(),
-            wave_ch1: g.wave_ch1.iter().copied().collect(),
-            fft_ch0: g.fft_ch0.clone(),
-            fft_ch1: g.fft_ch1.clone(),
-            packets: g.packets.iter().cloned().collect(),
-            logs: g.logs.iter().cloned().collect(),
-        }
+        let mut snap = TelemetrySnapshot::empty();
+        let mut ver = [u64::MAX; 2];
+        self.snapshot_into(&mut snap, None, &mut ver);
+        snap
     }
 }

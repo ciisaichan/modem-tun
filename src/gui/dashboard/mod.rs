@@ -18,8 +18,12 @@ use std::time::Instant;
 use imgui::{sys, Ui};
 
 use crate::at::AtProcessor;
+use crate::config::{ModemPreset, Vx1Tier, Vx2Profile};
 use crate::dsp::handshake::DIAL_NUMBER;
+use crate::dsp::modem::{visual_spec_for_session, ModemVisualSpec};
+use crate::dsp::spectrum::SpectrumAnalyzer;
 use crate::engine::ModemEngine;
+use crate::telemetry::TelemetrySnapshot;
 
 pub use self::layout::LayoutPreset;
 pub use self::theme::apply_el_amber_theme;
@@ -54,7 +58,15 @@ pub enum TriggerSlope {
     Falling,
 }
 
-/// Persistent interactive UI state across frames, including window open flags and dock triggers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VisualSpecKey {
+    preset: ModemPreset,
+    vx1_tier: Option<Vx1Tier>,
+    vx2_profile: Option<Vx2Profile>,
+}
+
+/// Persistent interactive UI state across frames, including window open flags, dock triggers,
+/// reusable snapshot/FFT buffers, and cached visual specs to avoid per-frame heap churn.
 pub struct DashboardState {
     pub constellation_source: ConstellationSource,
     pub constellation_color_by_symbol: bool,
@@ -89,6 +101,11 @@ pub struct DashboardState {
     pub at_history_cursor: Option<usize>,
     pub at_scroll_to_bottom: bool,
     pub at_refocus_input: bool,
+    // Zero-allocation per-frame GUI caches (reused across frames).
+    snapshot_buf: TelemetrySnapshot,
+    fft_analyzer: SpectrumAnalyzer,
+    last_wave_ver: [u64; 2],
+    visual_spec_cache: Option<(VisualSpecKey, ModemVisualSpec, ModemVisualSpec)>,
     /// Per-window `(title, scroll_max_x, scroll_max_y)` captured in tests to audit scrollbars.
     #[cfg(test)]
     pub test_window_scroll_max: Vec<(&'static str, f32, f32)>,
@@ -128,9 +145,42 @@ impl Default for DashboardState {
             at_history_cursor: None,
             at_scroll_to_bottom: true,
             at_refocus_input: false,
+            snapshot_buf: TelemetrySnapshot::empty(),
+            fft_analyzer: SpectrumAnalyzer::new(),
+            last_wave_ver: [u64::MAX; 2],
+            visual_spec_cache: None,
             #[cfg(test)]
             test_window_scroll_max: Vec::new(),
         }
+    }
+}
+
+impl DashboardState {
+    /// Return cached `(low_band_spec, high_band_spec)` for the active preset/tier/profile,
+    /// avoiding rebuilding 1024-QAM target grids on every GUI frame.
+    pub(super) fn cached_visual_specs(
+        &mut self,
+        preset: ModemPreset,
+        vx1_tier: Option<Vx1Tier>,
+        vx2_profile: Option<Vx2Profile>,
+    ) -> (&ModemVisualSpec, &ModemVisualSpec) {
+        let key = VisualSpecKey {
+            preset,
+            vx1_tier,
+            vx2_profile,
+        };
+        let needs_rebuild = self
+            .visual_spec_cache
+            .as_ref()
+            .map(|(k, _, _)| *k != key)
+            .unwrap_or(true);
+        if needs_rebuild {
+            let low = visual_spec_for_session(preset, false, vx1_tier, vx2_profile);
+            let high = visual_spec_for_session(preset, true, vx1_tier, vx2_profile);
+            self.visual_spec_cache = Some((key, low, high));
+        }
+        let (_, ref low, ref high) = self.visual_spec_cache.as_ref().unwrap();
+        (low, high)
     }
 }
 
@@ -148,7 +198,19 @@ fn record_test_scroll(_ui: &Ui, _state: &mut DashboardState, _title: &'static st
 pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut DashboardState) {
     #[cfg(test)]
     state.test_window_scroll_max.clear();
-    let snap = engine.telemetry.snapshot();
+
+    // Reuse pre-allocated snapshot buffer & compute FFT lazily ONLY when FFT Spectrum is visible.
+    let mut snap = std::mem::replace(&mut state.snapshot_buf, TelemetrySnapshot::empty());
+    let need_fft = state.show_fft;
+    engine.telemetry.snapshot_into(
+        &mut snap,
+        if need_fft {
+            Some(&mut state.fft_analyzer)
+        } else {
+            None
+        },
+        &mut state.last_wave_ver,
+    );
     let prev_at_lines = state.at.lines.len();
     state.at.sync_link_state(engine, &snap);
     if state.at.lines.len() != prev_at_lines {
@@ -318,4 +380,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
             });
         state.show_about = open && !close_clicked;
     }
+
+    // Return the pre-allocated snapshot buffer back to `state` for zero-alloc reuse next frame.
+    state.snapshot_buf = snap;
 }

@@ -111,7 +111,7 @@ pub(super) fn render_packets_content(
         });
         ui.table_headers_row();
 
-        for pkt in &snap.packets {
+        for pkt in snap.packets.iter() {
             ui.table_next_row();
             ui.table_next_column();
             ui.text_colored(EL_MUTED, format!("{:6.2}s", pkt.timestamp_sec));
@@ -154,8 +154,8 @@ pub(super) fn render_logs_content(
     ui.text_colored(EL_MUTED, format!("{} entries", snap.logs.len()));
 
     ui.child_window("##log_scroll").border(true).build(|| {
-        for line in &snap.logs {
-            ui.text_wrapped(line);
+        for line in snap.logs.iter() {
+            ui.text_wrapped(line.as_ref());
         }
         if state.auto_scroll_logs && ui.scroll_y() >= ui.scroll_max_y() - 20.0 {
             ui.set_scroll_here_y();
