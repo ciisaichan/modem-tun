@@ -4,8 +4,9 @@ English | [简体中文](README.zh-CN.md)
 
 A real-time Rust **IP-over-Audio** dial-up & wideband modem that routes live IPv4 packets (`ping`, HTTP, `nc`, SSH) through virtual TUN interfaces and soundcards — supporting 8 authentic Bell / ITU-T historical standards plus custom wideband `V.X1` / `V.X2` protocols, with a retro Amber EL Dear ImGui cockpit and a headless CLI mode.
 
-<!-- Demo Video: drag and drop your recorded .mp4 directly here in GitHub's editor -->
-> **Demo Video** *(Placeholder — coming soon)*
+
+https://github.com/user-attachments/assets/32371018-92c3-4cb0-a819-8c5d0ffc76bc
+
 
 ![modem-tun Cockpit](docs/cockpit-vx2.png)
 
