@@ -200,6 +200,9 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
     state.test_window_scroll_max.clear();
 
     // Reuse pre-allocated snapshot buffer & compute FFT lazily ONLY when FFT Spectrum is visible.
+    engine
+        .audio_params
+        .set_aec_ir_preview_requested(state.show_channel_diag);
     let mut snap = std::mem::replace(&mut state.snapshot_buf, TelemetrySnapshot::empty());
     let need_fft = state.show_fft;
     engine.telemetry.snapshot_into(

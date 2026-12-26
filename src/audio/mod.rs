@@ -49,6 +49,8 @@ pub struct LiveAudioParams {
     pub room_echo_enabled: Arc<AtomicBool>,
     /// Simulated room bulk echo delay in milliseconds (`0..=80 ms`, default `22 ms`).
     pub room_echo_delay_ms: Arc<AtomicU32>,
+    /// True only while the GUI `Channel Diag` window is open and displaying AEC impulse response.
+    pub aec_ir_preview_requested: Arc<AtomicBool>,
 }
 
 impl LiveAudioParams {
@@ -70,6 +72,7 @@ impl LiveAudioParams {
             rx_rms_ch1_bits: Arc::new(AtomicU32::new(0.0f32.to_bits())),
             room_echo_enabled: Arc::new(AtomicBool::new(false)),
             room_echo_delay_ms: Arc::new(AtomicU32::new(22)),
+            aec_ir_preview_requested: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -165,6 +168,14 @@ impl LiveAudioParams {
     pub fn set_room_echo_delay_ms(&self, ms: u32) {
         self.room_echo_delay_ms
             .store(ms.clamp(0, 80), Ordering::Relaxed);
+    }
+
+    pub fn get_aec_ir_preview_requested(&self) -> bool {
+        self.aec_ir_preview_requested.load(Ordering::Relaxed)
+    }
+
+    pub fn set_aec_ir_preview_requested(&self, v: bool) {
+        self.aec_ir_preview_requested.store(v, Ordering::Relaxed);
     }
 }
 

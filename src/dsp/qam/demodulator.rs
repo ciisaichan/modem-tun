@@ -55,14 +55,22 @@ enum QamRxState {
 /// adaptive FFE/DFE equalizer, 2nd-order Costas PLL, and Mueller-Müller timing recovery.
 pub struct QamDemodulator {
     profile: QamProfile,
-    lo_phase: f64,
-    lo_dphi: f64,
-    rrc: Vec<f32>,
+    /// Unit-phasor complex local oscillator (`cos(phase), sin(phase)`) — avoids per-sample trig.
+    lo_re: f64,
+    lo_im: f64,
+    lo_step_re: f64,
+    lo_step_im: f64,
+    lo_renorm_cnt: u32,
+    /// Time-reversed RRC taps for contiguous SIMD-vectorized dot products.
+    rrc_rev: Vec<f32>,
     train_syms: Vec<(f32, f32)>,
     sinc_lut: [[f32; 8]; 65],
+    /// Mirrored double-length complex delay lines (`2 * taps`) eliminating circular wrap branches.
     hist_re: Vec<f32>,
     hist_im: Vec<f32>,
     hist_pos: usize,
+    /// Remaining non-zero FIR flush samples (`0` means delay line is identically zero).
+    active_tail: usize,
     /// RRC-matched complex baseband buffer.
     bb_re: Vec<f32>,
     bb_im: Vec<f32>,
@@ -75,27 +83,33 @@ pub struct QamDemodulator {
 
 impl QamDemodulator {
     pub fn new(profile: QamProfile) -> Self {
-        let rrc = design_rrc(
+        let mut rrc_rev = design_rrc(
             profile.samples_per_symbol,
             profile.rrc_alpha,
             profile.rrc_half_span,
         );
+        rrc_rev.reverse();
         let train_syms = build_eq_train_syms(&profile);
         let sinc_lut = build_sinc8_lut();
-        let taps = rrc.len();
+        let taps = rrc_rev.len();
         let search_step = if profile.samples_per_symbol >= 60 { 2 } else { 1 };
         let sr = profile.sample_rate as f64;
+        let lo_dphi = TAU * (profile.carrier_hz as f64) / sr;
 
         Self {
-            lo_dphi: TAU * (profile.carrier_hz as f64) / sr,
             profile,
-            lo_phase: 0.0,
-            rrc,
+            lo_re: 1.0,
+            lo_im: 0.0,
+            lo_step_re: lo_dphi.cos(),
+            lo_step_im: lo_dphi.sin(),
+            lo_renorm_cnt: 0,
+            rrc_rev,
             train_syms,
             sinc_lut,
-            hist_re: vec![0.0; taps],
-            hist_im: vec![0.0; taps],
+            hist_re: vec![0.0; taps * 2],
+            hist_im: vec![0.0; taps * 2],
             hist_pos: 0,
+            active_tail: 0,
             bb_re: Vec::with_capacity(16_384),
             bb_im: Vec::with_capacity(16_384),
             read_pos: 0,
@@ -108,30 +122,65 @@ impl QamDemodulator {
 
     /// Downconvert incoming audio by `-fc` and run the RRC matched filter.
     fn push_and_match_filter(&mut self, samples: &[f32]) {
-        let taps = self.rrc.len();
+        if self.active_tail == 0 && samples.iter().all(|&x| x.abs() <= 1e-12) {
+            self.bb_re.resize(self.bb_re.len() + samples.len(), 0.0);
+            self.bb_im.resize(self.bb_im.len() + samples.len(), 0.0);
+            return;
+        }
+
+        let taps = self.rrc_rev.len();
+        self.bb_re.reserve(samples.len());
+        self.bb_im.reserve(samples.len());
+
+        let mut lo_re = self.lo_re;
+        let mut lo_im = self.lo_im;
+        let step_re = self.lo_step_re;
+        let step_im = self.lo_step_im;
+        let mut renorm_cnt = self.lo_renorm_cnt;
+
         for &x in samples {
-            let c = self.lo_phase.cos() as f32;
-            let s = self.lo_phase.sin() as f32;
-            self.lo_phase += self.lo_dphi;
-            if self.lo_phase >= TAU {
-                self.lo_phase -= TAU;
-            }
-
-            self.hist_re[self.hist_pos] = 2.0 * x * c;
-            self.hist_im[self.hist_pos] = -2.0 * x * s;
-
-            let mut z_re = 0.0f32;
-            let mut z_im = 0.0f32;
-            let mut idx = self.hist_pos;
-            for &h in &self.rrc {
-                z_re += self.hist_re[idx] * h;
-                z_im += self.hist_im[idx] * h;
-                if idx == 0 {
-                    idx = taps - 1;
-                } else {
-                    idx -= 1;
+            if x.abs() <= 1e-12 {
+                if self.active_tail == 0 {
+                    self.bb_re.push(0.0);
+                    self.bb_im.push(0.0);
+                    continue;
                 }
+                self.active_tail -= 1;
+                let pos = self.hist_pos;
+                self.hist_re[pos] = 0.0;
+                self.hist_re[pos + taps] = 0.0;
+                self.hist_im[pos] = 0.0;
+                self.hist_im[pos + taps] = 0.0;
+            } else {
+                self.active_tail = taps;
+                let c = lo_re as f32;
+                let s = lo_im as f32;
+                let pos = self.hist_pos;
+                let xr = 2.0 * x * c;
+                let xi = -2.0 * x * s;
+                self.hist_re[pos] = xr;
+                self.hist_re[pos + taps] = xr;
+                self.hist_im[pos] = xi;
+                self.hist_im[pos + taps] = xi;
             }
+
+            let nr = lo_re * step_re - lo_im * step_im;
+            let ni = lo_re * step_im + lo_im * step_re;
+            lo_re = nr;
+            lo_im = ni;
+            renorm_cnt = (renorm_cnt + 1) & 1023;
+            if renorm_cnt == 0 {
+                let inv = 1.5 - 0.5 * (lo_re * lo_re + lo_im * lo_im);
+                lo_re *= inv;
+                lo_im *= inv;
+            }
+
+            let start = self.hist_pos + 1;
+            let (z_re, z_im) = dot_complex_real_fir(
+                &self.hist_re[start..start + taps],
+                &self.hist_im[start..start + taps],
+                &self.rrc_rev,
+            );
 
             self.hist_pos += 1;
             if self.hist_pos >= taps {
@@ -141,6 +190,10 @@ impl QamDemodulator {
             self.bb_re.push(z_re);
             self.bb_im.push(z_im);
         }
+
+        self.lo_re = lo_re;
+        self.lo_im = lo_im;
+        self.lo_renorm_cnt = renorm_cnt;
     }
 
     /// 8-tap 64-phase Hamming-windowed sinc interpolation of complex baseband at fractional `pos`.
@@ -1184,6 +1237,32 @@ impl ModemDemodulator for QamDemodulator {
             channel_diag: None,
         }
     }
+}
+
+#[inline]
+fn dot_complex_real_fir(re: &[f32], im: &[f32], taps: &[f32]) -> (f32, f32) {
+    let mut r = [0.0f32; 8];
+    let mut i = [0.0f32; 8];
+    let rc = re.chunks_exact(8);
+    let ic = im.chunks_exact(8);
+    let tc = taps.chunks_exact(8);
+    let r_rem = rc.remainder();
+    let i_rem = ic.remainder();
+    let t_rem = tc.remainder();
+    for ((rb, ib), tb) in rc.zip(ic).zip(tc) {
+        for k in 0..8 {
+            let t = tb[k];
+            r[k] += rb[k] * t;
+            i[k] += ib[k] * t;
+        }
+    }
+    let mut z_re = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    let mut z_im = ((i[0] + i[1]) + (i[2] + i[3])) + ((i[4] + i[5]) + (i[6] + i[7]));
+    for ((&rv, &iv), &tv) in r_rem.iter().zip(i_rem.iter()).zip(t_rem.iter()) {
+        z_re += rv * tv;
+        z_im += iv * tv;
+    }
+    (z_re, z_im)
 }
 
 #[inline]

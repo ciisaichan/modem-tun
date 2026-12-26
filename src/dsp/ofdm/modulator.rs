@@ -13,7 +13,7 @@ use crate::dsp::scrambler::ScramblerKind;
 use crate::dsp::MAX_FRAME_PAYLOAD;
 
 use super::{
-    apply_quad_rot, build_lts_base, build_sts_base, crc16_ccitt, ifft_real_symbol,
+    apply_quad_rot, build_lts_base, build_sts_base, crc16_ccitt, ifft_real_symbol_into,
     is_wideband_profile, map_gray_qam, pilot_polarity, push_with_cp, symbol_phase_mask,
     ActiveLayout, LTS_CP, LTS_TOTAL_LEN, OFDM_FFT_LEN, SIG_BITS, SIG_BYTES, SIG_CP, SIG_MAGIC_SRA,
     STS_CP, STS_TOTAL_LEN,
@@ -27,6 +27,9 @@ pub struct OfdmModulator {
     sig_profile: Vx2Profile,
     sig_layout: ActiveLayout,
     ifft: Arc<dyn Fft<f32>>,
+    freq_buf: Vec<Complex<f32>>,
+    ifft_work: Vec<Complex<f32>>,
+    ifft_scratch: Vec<Complex<f32>>,
     sts_base: Vec<f32>,
     lts_base: Vec<f32>,
 }
@@ -45,6 +48,7 @@ impl OfdmModulator {
 
         let mut planner = FftPlanner::<f32>::new();
         let ifft = planner.plan_fft_inverse(OFDM_FFT_LEN);
+        let scratch_len = ifft.get_inplace_scratch_len();
         let sts_base = build_sts_base(&ifft, &sig_layout.all_bins);
         let lts_base = build_lts_base(&ifft, &lts_bins);
         Self {
@@ -53,6 +57,9 @@ impl OfdmModulator {
             sig_profile,
             sig_layout,
             ifft,
+            freq_buf: vec![Complex::new(0.0, 0.0); OFDM_FFT_LEN / 2],
+            ifft_work: vec![Complex::new(0.0, 0.0); OFDM_FFT_LEN],
+            ifft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             sts_base,
             lts_base,
         }
@@ -131,31 +138,38 @@ impl ModemModulator for OfdmModulator {
         out.extend_from_slice(&self.lts_base);
 
         // SIG OFDM symbol(s): robust QPSK repetition across `sig_layout` with fixed `SIG_CP = 64`.
-        let mut freq = vec![Complex::new(0.0, 0.0); OFDM_FFT_LEN / 2];
+        let mut time_buf = [0.0f32; OFDM_FFT_LEN];
         let mut sig_bit_cursor = 0usize;
         for s_idx in 0..self.sig_layout.sig_syms {
-            freq.fill(Complex::new(0.0, 0.0));
+            self.freq_buf.fill(Complex::new(0.0, 0.0));
             for &p_bin in &self.sig_layout.pilot_bins {
-                freq[p_bin] = Complex::new(pilot_polarity(s_idx, p_bin), 0.0);
+                self.freq_buf[p_bin] = Complex::new(pilot_polarity(s_idx, p_bin), 0.0);
             }
             for &(bin, _) in &self.sig_layout.data_bins {
                 let b0 = sig_bits[sig_bit_cursor % SIG_BITS];
                 let b1 = sig_bits[(sig_bit_cursor + 1) % SIG_BITS];
                 sig_bit_cursor += 2;
                 let sym = map_gray_qam(&[b0, b1], 2);
-                freq[bin] = apply_quad_rot(sym, symbol_phase_mask(s_idx, bin));
+                self.freq_buf[bin] = apply_quad_rot(sym, symbol_phase_mask(s_idx, bin));
             }
-            let time = ifft_real_symbol(&self.ifft, &freq, self.sig_layout.all_bins.len());
-            push_with_cp(&mut out, &time, SIG_CP);
+            ifft_real_symbol_into(
+                &self.ifft,
+                &self.freq_buf,
+                self.sig_layout.all_bins.len(),
+                &mut self.ifft_work,
+                &mut self.ifft_scratch,
+                &mut time_buf,
+            );
+            push_with_cp(&mut out, &time_buf, SIG_CP);
         }
 
         // DATA OFDM symbols: dynamic per-frame 8-subband bit-loaded Gray QAM + comb pilots.
         let mut bit_cursor = 0usize;
         for d_idx in 0..data_syms {
             let sym_num = self.sig_layout.sig_syms + d_idx;
-            freq.fill(Complex::new(0.0, 0.0));
+            self.freq_buf.fill(Complex::new(0.0, 0.0));
             for &p_bin in &frame_layout.pilot_bins {
-                freq[p_bin] = Complex::new(pilot_polarity(sym_num, p_bin), 0.0);
+                self.freq_buf[p_bin] = Complex::new(pilot_polarity(sym_num, p_bin), 0.0);
             }
             for &(bin, b_sc) in &frame_layout.data_bins {
                 let b_usize = b_sc as usize;
@@ -169,10 +183,17 @@ impl ModemModulator for OfdmModulator {
                 }
                 bit_cursor += b_usize;
                 let sym = map_gray_qam(&tmp[..b_usize], b_sc);
-                freq[bin] = apply_quad_rot(sym, symbol_phase_mask(sym_num, bin));
+                self.freq_buf[bin] = apply_quad_rot(sym, symbol_phase_mask(sym_num, bin));
             }
-            let time = ifft_real_symbol(&self.ifft, &freq, frame_layout.all_bins.len());
-            push_with_cp(&mut out, &time, frame_profile.cp_len);
+            ifft_real_symbol_into(
+                &self.ifft,
+                &self.freq_buf,
+                frame_layout.all_bins.len(),
+                &mut self.ifft_work,
+                &mut self.ifft_scratch,
+                &mut time_buf,
+            );
+            push_with_cp(&mut out, &time_buf, frame_profile.cp_len);
         }
 
         // Trailing silence guard.

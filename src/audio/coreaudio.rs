@@ -286,7 +286,8 @@ pub fn start_coreaudio(
                         params_in.set_rx_rms(0, rms0);
                         params_in.set_rx_rms(1, rms1);
                         if vu_tick.is_multiple_of(4096) {
-                            let export_ir = vu_tick.is_multiple_of(12_288);
+                            let export_ir = vu_tick.is_multiple_of(12_288)
+                                && params_in.get_aec_ir_preview_requested();
                             if let (Some(ctrl), Some(dsp)) = (&aec_caller_ctrl, &mut aec_caller) {
                                 ctrl.publish_metrics(&dsp.metrics());
                                 if export_ir {

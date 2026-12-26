@@ -207,13 +207,20 @@ enum RxState {
 /// Complex baseband FM-discriminator FSK demodulator for Bell 103, ITU-T V.21, and Bell 202.
 pub struct FskDemodulator {
     profile: FskProfile,
-    lo_phase: f64,
-    lo_dphi: f64,
-    lpf: Vec<f32>,
-    /// Delay lines for real and imaginary baseband FIR filtering.
+    /// Unit-phasor complex local oscillator (`cos(phase), sin(phase)`).
+    lo_re: f64,
+    lo_im: f64,
+    lo_step_re: f64,
+    lo_step_im: f64,
+    lo_renorm_cnt: u32,
+    /// Time-reversed LPF taps for contiguous SIMD-vectorized dot products.
+    lpf_rev: Vec<f32>,
+    /// Mirrored double-length complex delay lines (`2 * taps`) eliminating circular wrap branches.
     hist_re: Vec<f32>,
     hist_im: Vec<f32>,
     hist_pos: usize,
+    /// Remaining non-zero FIR flush samples (`0` means delay line is identically zero).
+    active_tail: usize,
     prev_z_re: f32,
     prev_z_im: f32,
     /// Normalized signed frequency discriminator output (`+1.0` = Mark, `-1.0` = Space).
@@ -231,20 +238,26 @@ pub struct FskDemodulator {
 impl FskDemodulator {
     pub fn new(profile: FskProfile) -> Self {
         let sr = profile.sample_rate as f64;
-        let lpf = design_lowpass_fir(profile.lpf_cutoff_hz, sr, profile.lpf_taps);
-        let taps = lpf.len();
+        let mut lpf_rev = design_lowpass_fir(profile.lpf_cutoff_hz, sr, profile.lpf_taps);
+        lpf_rev.reverse();
+        let taps = lpf_rev.len();
         let n = profile.samples_per_symbol;
         let search_step = if n >= 120 { 2 } else { 1 };
         let num_slots = n / search_step;
+        let lo_dphi = TAU * profile.center_hz() / sr;
 
         Self {
-            lo_dphi: TAU * profile.center_hz() / sr,
             profile,
-            lo_phase: 0.0,
-            lpf,
-            hist_re: vec![0.0; taps],
-            hist_im: vec![0.0; taps],
+            lo_re: 1.0,
+            lo_im: 0.0,
+            lo_step_re: lo_dphi.cos(),
+            lo_step_im: lo_dphi.sin(),
+            lo_renorm_cnt: 0,
+            lpf_rev,
+            hist_re: vec![0.0; taps * 2],
+            hist_im: vec![0.0; taps * 2],
             hist_pos: 0,
+            active_tail: 0,
             prev_z_re: 0.0,
             prev_z_im: 0.0,
             disc_buf: Vec::with_capacity(8192),
@@ -260,46 +273,89 @@ impl FskDemodulator {
 
     /// Downconvert incoming real audio into complex baseband, low-pass filter, and run FM discriminator.
     fn push_and_discriminate(&mut self, samples: &[f32]) {
-        let taps = self.lpf.len();
+        if self.active_tail == 0 && samples.iter().all(|&x| x.abs() <= 1e-12) {
+            self.prev_z_re = 0.0;
+            self.prev_z_im = 0.0;
+            self.disc_buf.resize(self.disc_buf.len() + samples.len(), 0.0);
+            self.env_buf.resize(self.env_buf.len() + samples.len(), 0.0);
+            return;
+        }
+
+        let taps = self.lpf_rev.len();
         let inv_half_dev = (self.profile.sample_rate as f64
             / (TAU * self.profile.signed_half_dev_hz())) as f32;
+        self.disc_buf.reserve(samples.len());
+        self.env_buf.reserve(samples.len());
+
+        let mut lo_re = self.lo_re;
+        let mut lo_im = self.lo_im;
+        let step_re = self.lo_step_re;
+        let step_im = self.lo_step_im;
+        let mut renorm_cnt = self.lo_renorm_cnt;
 
         for &x in samples {
-            let cos_lo = self.lo_phase.cos() as f32;
-            let sin_lo = self.lo_phase.sin() as f32;
-            self.lo_phase += self.lo_dphi;
-            if self.lo_phase >= TAU {
-                self.lo_phase -= TAU;
-            }
-
-            // Complex downconversion `2 * x * exp(-j * lo_phase)`.
-            self.hist_re[self.hist_pos] = 2.0 * x * cos_lo;
-            self.hist_im[self.hist_pos] = -2.0 * x * sin_lo;
-
-            // Linear-phase FIR low-pass filter.
-            let mut z_re = 0.0f32;
-            let mut z_im = 0.0f32;
-            let mut idx = self.hist_pos;
-            for &c in &self.lpf {
-                z_re += self.hist_re[idx] * c;
-                z_im += self.hist_im[idx] * c;
-                if idx == 0 {
-                    idx = taps - 1;
-                } else {
-                    idx -= 1;
+            if x.abs() <= 1e-12 {
+                if self.active_tail == 0 {
+                    self.prev_z_re = 0.0;
+                    self.prev_z_im = 0.0;
+                    self.disc_buf.push(0.0);
+                    self.env_buf.push(0.0);
+                    continue;
                 }
+                self.active_tail -= 1;
+                let pos = self.hist_pos;
+                self.hist_re[pos] = 0.0;
+                self.hist_re[pos + taps] = 0.0;
+                self.hist_im[pos] = 0.0;
+                self.hist_im[pos + taps] = 0.0;
+            } else {
+                self.active_tail = taps;
+                let cos_lo = lo_re as f32;
+                let sin_lo = lo_im as f32;
+                // Complex downconversion `2 * x * exp(-j * lo_phase)`.
+                let pos = self.hist_pos;
+                let xr = 2.0 * x * cos_lo;
+                let xi = -2.0 * x * sin_lo;
+                self.hist_re[pos] = xr;
+                self.hist_re[pos + taps] = xr;
+                self.hist_im[pos] = xi;
+                self.hist_im[pos + taps] = xi;
             }
+
+            let nr = lo_re * step_re - lo_im * step_im;
+            let ni = lo_re * step_im + lo_im * step_re;
+            lo_re = nr;
+            lo_im = ni;
+            renorm_cnt = (renorm_cnt + 1) & 1023;
+            if renorm_cnt == 0 {
+                let inv = 1.5 - 0.5 * (lo_re * lo_re + lo_im * lo_im);
+                lo_re *= inv;
+                lo_im *= inv;
+            }
+
+            // Contiguous 8-lane SIMD-friendly linear-phase FIR low-pass filter.
+            let start = self.hist_pos + 1;
+            let (z_re, z_im) = dot_complex_real_fir(
+                &self.hist_re[start..start + taps],
+                &self.hist_im[start..start + taps],
+                &self.lpf_rev,
+            );
 
             self.hist_pos += 1;
             if self.hist_pos >= taps {
                 self.hist_pos = 0;
             }
 
-            let env = z_re.hypot(z_im);
-            let dot = z_re * self.prev_z_re + z_im * self.prev_z_im;
-            let cross = z_im * self.prev_z_re - z_re * self.prev_z_im;
-            let dphi = cross.atan2(dot);
-            let disc = (dphi * inv_half_dev).clamp(-2.5, 2.5);
+            let env_sq = z_re * z_re + z_im * z_im;
+            let (disc, env) = if env_sq <= 1e-24 {
+                (0.0, 0.0)
+            } else {
+                let env = env_sq.sqrt();
+                let dot = z_re * self.prev_z_re + z_im * self.prev_z_im;
+                let cross = z_im * self.prev_z_re - z_re * self.prev_z_im;
+                let dphi = cross.atan2(dot);
+                ((dphi * inv_half_dev).clamp(-2.5, 2.5), env)
+            };
 
             self.prev_z_re = z_re;
             self.prev_z_im = z_im;
@@ -307,6 +363,10 @@ impl FskDemodulator {
             self.disc_buf.push(disc);
             self.env_buf.push(env);
         }
+
+        self.lo_re = lo_re;
+        self.lo_im = lo_im;
+        self.lo_renorm_cnt = renorm_cnt;
     }
 
     /// Evaluate one symbol window `[pos .. pos + N]` using the settled center ~66% of the symbol.
@@ -589,6 +649,32 @@ impl ModemDemodulator for FskDemodulator {
             channel_diag: None,
         }
     }
+}
+
+#[inline]
+fn dot_complex_real_fir(re: &[f32], im: &[f32], taps: &[f32]) -> (f32, f32) {
+    let mut r = [0.0f32; 8];
+    let mut i = [0.0f32; 8];
+    let rc = re.chunks_exact(8);
+    let ic = im.chunks_exact(8);
+    let tc = taps.chunks_exact(8);
+    let r_rem = rc.remainder();
+    let i_rem = ic.remainder();
+    let t_rem = tc.remainder();
+    for ((rb, ib), tb) in rc.zip(ic).zip(tc) {
+        for k in 0..8 {
+            let t = tb[k];
+            r[k] += rb[k] * t;
+            i[k] += ib[k] * t;
+        }
+    }
+    let mut z_re = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
+    let mut z_im = ((i[0] + i[1]) + (i[2] + i[3])) + ((i[4] + i[5]) + (i[6] + i[7]));
+    for ((&rv, &iv), &tv) in r_rem.iter().zip(i_rem.iter()).zip(t_rem.iter()) {
+        z_re += rv * tv;
+        z_im += iv * tv;
+    }
+    (z_re, z_im)
 }
 
 fn bits_to_bytes(bits: &[u8]) -> Vec<u8> {

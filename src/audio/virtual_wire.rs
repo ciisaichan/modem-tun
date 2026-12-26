@@ -257,7 +257,8 @@ pub fn start_virtual_wire(
                 if use_aec {
                     aec_pub_tick = aec_pub_tick.wrapping_add(1);
                     if aec_pub_tick.is_multiple_of(20) {
-                        let export_ir = aec_pub_tick.is_multiple_of(60);
+                        let export_ir = aec_pub_tick.is_multiple_of(60)
+                            && params.get_aec_ir_preview_requested();
                         if let (Some(ctrl), Some(dsp)) = (&aec_caller_ctrl, &mut aec_caller) {
                             ctrl.publish_metrics(&dsp.metrics());
                             if export_ir {

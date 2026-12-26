@@ -13,6 +13,9 @@ use super::{
     DELAY_LINE_CAP, DELAY_LINE_MASK,
 };
 
+/// Number of unique Hermitian frequency bins (`0..=N/2 = 129`) for real 256-pt FFTs.
+const AEC_HALF_SPEC: usize = AEC_FFT_SIZE / 2 + 1;
+
 /// Partitioned Block Frequency-Domain Adaptive Filter (PBFDAF / MDF) with Foreground/Background
 /// Shadow Filter double-talk protection and integrated FFT bulk-delay auto-calibration.
 pub struct AcousticEchoCanceller {
@@ -34,14 +37,16 @@ pub struct AcousticEchoCanceller {
 
     // Overlap-save previous delayed-TX half-block.
     x_prev: [f32; AEC_BLOCK_SIZE],
-    // Ring of P partition spectra `X_0 .. X_{P-1}`.
+    /// Remaining active blocks before `x_prev` and all `x_hist` partitions are identically zero.
+    tx_active_blocks: usize,
+    // Ring of P Hermitian half-spectra `X_0 .. X_{P-1}` (`0..=128`).
     x_hist: Vec<Vec<Complex<f32>>>,
     x_hist_head: usize,
 
-    // Foreground (active demodulator path) and Background (adapting shadow) frequency weights.
+    // Foreground (active demodulator path) and Background (adapting shadow) half-spectra (`0..=128`).
     w_fg: Vec<Vec<Complex<f32>>>,
     w_bg: Vec<Vec<Complex<f32>>>,
-    // Smoothed per-bin total partition power `S[k]`.
+    // Smoothed per-bin total partition power `S[k]` (`0..=128`).
     power_smooth: Vec<f32>,
 
     // Scratch complex buffers reused per block (zero allocations in audio callback!).
@@ -87,6 +92,7 @@ impl AcousticEchoCanceller {
             .max(fft_inv.get_inplace_scratch_len());
 
         let zero_spec = vec![Complex::new(0.0, 0.0); AEC_FFT_SIZE];
+        let zero_half = vec![Complex::new(0.0, 0.0); AEC_HALF_SPEC];
         Self {
             config: cfg,
             fft_fwd,
@@ -100,11 +106,12 @@ impl AcousticEchoCanceller {
             out_block: [0.0; AEC_BLOCK_SIZE],
             block_pos: 0,
             x_prev: [0.0; AEC_BLOCK_SIZE],
-            x_hist: vec![zero_spec.clone(); partitions],
+            tx_active_blocks: 0,
+            x_hist: vec![zero_half.clone(); partitions],
             x_hist_head: 0,
-            w_fg: vec![zero_spec.clone(); partitions],
-            w_bg: vec![zero_spec.clone(); partitions],
-            power_smooth: vec![1e-4; AEC_FFT_SIZE],
+            w_fg: vec![zero_half.clone(); partitions],
+            w_bg: vec![zero_half; partitions],
+            power_smooth: vec![1e-4; AEC_HALF_SPEC],
             buf_x: zero_spec.clone(),
             buf_y_fg: zero_spec.clone(),
             buf_y_bg: zero_spec.clone(),
@@ -132,6 +139,7 @@ impl AcousticEchoCanceller {
     /// Reset adaptive filter weights while preserving the current `bulk_delay` setting.
     pub fn reset_filters(&mut self) {
         self.x_prev = [0.0; AEC_BLOCK_SIZE];
+        self.tx_active_blocks = 0;
         self.x_hist_head = 0;
         for p in 0..self.config.partitions {
             self.x_hist[p].fill(Complex::new(0.0, 0.0));
@@ -221,7 +229,10 @@ impl AcousticEchoCanceller {
         let inv_n = 1.0 / AEC_FFT_SIZE as f32;
 
         for p in 0..self.config.partitions {
-            self.buf_grad.copy_from_slice(&self.w_fg[p]);
+            self.buf_grad[..AEC_HALF_SPEC].copy_from_slice(&self.w_fg[p]);
+            for k in 1..(AEC_FFT_SIZE / 2) {
+                self.buf_grad[AEC_FFT_SIZE - k] = self.buf_grad[k].conj();
+            }
             self.fft_inv
                 .process_with_scratch(&mut self.buf_grad, &mut self.fft_scratch);
             let base = p * AEC_BLOCK_SIZE;
@@ -339,8 +350,9 @@ impl AcousticEchoCanceller {
             self.fft_fwd
                 .process_with_scratch(&mut self.buf_x, &mut self.fft_scratch);
             let hist_slot = (self.x_hist_head + p) % self.config.partitions;
-            self.x_hist[hist_slot].copy_from_slice(&self.buf_x);
+            self.x_hist[hist_slot].copy_from_slice(&self.buf_x[..AEC_HALF_SPEC]);
         }
+        self.tx_active_blocks = self.config.partitions + 2;
         for i in 0..AEC_BLOCK_SIZE {
             let back = 2 * AEC_BLOCK_SIZE - i;
             let idx = self
@@ -372,39 +384,67 @@ impl AcousticEchoCanceller {
         out_blk: &mut [f32; AEC_BLOCK_SIZE],
     ) {
         let p_count = self.config.partitions;
+        let half = AEC_FFT_SIZE / 2;
         let inv_n = 1.0 / AEC_FFT_SIZE as f32;
 
-        // 1. Build 50% overlap-save frame `[x_prev | tx_blk]` -> FFT -> store into `x_hist`.
-        for i in 0..AEC_BLOCK_SIZE {
-            self.buf_x[i] = Complex::new(self.x_prev[i], 0.0);
-            self.buf_x[AEC_BLOCK_SIZE + i] = Complex::new(tx_blk[i], 0.0);
+        // Fast TX-silence bypass: when local TX has been silent across the full `x_prev + P`
+        // partition window, exact linear echo is identically 0 -> zero FFTs, zero MACs!
+        let mut p_x = 0.0f32;
+        for &x in tx_blk {
+            p_x += x * x;
         }
-        self.x_prev.copy_from_slice(tx_blk);
+        if p_x > 1e-18 {
+            self.tx_active_blocks = p_count + 1;
+        } else if self.tx_active_blocks == 0 && !self.calibrating {
+            out_blk.copy_from_slice(rx_blk);
+            return;
+        } else {
+            self.tx_active_blocks = self.tx_active_blocks.saturating_sub(1);
+        }
 
-        self.fft_fwd
-            .process_with_scratch(&mut self.buf_x, &mut self.fft_scratch);
-
+        // 1. Build 50% overlap-save frame `[x_prev | tx_blk]` -> FFT -> store half-spectrum `0..=128`.
+        let prev_silent = p_x <= 1e-18 && self.x_prev.iter().all(|&v| v.abs() <= 1e-9);
         self.x_hist_head = if self.x_hist_head == 0 {
             p_count - 1
         } else {
             self.x_hist_head - 1
         };
-        self.x_hist[self.x_hist_head].copy_from_slice(&self.buf_x);
+        if prev_silent {
+            self.x_prev = [0.0; AEC_BLOCK_SIZE];
+            self.x_hist[self.x_hist_head].fill(Complex::new(0.0, 0.0));
+        } else {
+            for i in 0..AEC_BLOCK_SIZE {
+                self.buf_x[i] = Complex::new(self.x_prev[i], 0.0);
+                self.buf_x[AEC_BLOCK_SIZE + i] = Complex::new(tx_blk[i], 0.0);
+            }
+            self.x_prev.copy_from_slice(tx_blk);
 
-        // 2. Partitioned frequency-domain convolution for BOTH Foreground and Background filters.
-        self.buf_y_fg.fill(Complex::new(0.0, 0.0));
-        self.buf_y_bg.fill(Complex::new(0.0, 0.0));
+            self.fft_fwd
+                .process_with_scratch(&mut self.buf_x, &mut self.fft_scratch);
+            self.x_hist[self.x_hist_head].copy_from_slice(&self.buf_x[..AEC_HALF_SPEC]);
+        }
+
+        // 2. Partitioned frequency-domain convolution over Hermitian half-spectrum `0..=128`
+        //    (halves MAC count for real signals; conjugate-mirror `129..256` once before IFFT).
+        for k in 0..AEC_HALF_SPEC {
+            self.buf_y_fg[k] = Complex::new(0.0, 0.0);
+            self.buf_y_bg[k] = Complex::new(0.0, 0.0);
+        }
 
         for p in 0..p_count {
             let x_idx = (self.x_hist_head + p) % p_count;
             let x_spec = &self.x_hist[x_idx];
             let wf = &self.w_fg[p];
             let wb = &self.w_bg[p];
-            for k in 0..AEC_FFT_SIZE {
+            for k in 0..AEC_HALF_SPEC {
                 let xk = x_spec[k];
                 self.buf_y_fg[k] += wf[k] * xk;
                 self.buf_y_bg[k] += wb[k] * xk;
             }
+        }
+        for k in 1..half {
+            self.buf_y_fg[AEC_FFT_SIZE - k] = self.buf_y_fg[k].conj();
+            self.buf_y_bg[AEC_FFT_SIZE - k] = self.buf_y_bg[k].conj();
         }
 
         self.fft_inv
@@ -414,7 +454,6 @@ impl AcousticEchoCanceller {
 
         // 3. Extract valid upper half `[128..256]` (exact linear convolution!) and form errors.
         let mut p_d = 0.0f32;
-        let mut p_x = 0.0f32;
         let mut p_fg = 0.0f32;
         let mut p_bg = 0.0f32;
         let mut p_y_fg = 0.0f32;
@@ -422,7 +461,6 @@ impl AcousticEchoCanceller {
 
         for i in 0..AEC_BLOCK_SIZE {
             let d = rx_blk[i];
-            let x = tx_blk[i];
             let yf = self.buf_y_fg[AEC_BLOCK_SIZE + i].re * inv_n;
             let yb = self.buf_y_bg[AEC_BLOCK_SIZE + i].re * inv_n;
             let ef = d - yf;
@@ -433,7 +471,6 @@ impl AcousticEchoCanceller {
             self.buf_e_bg[AEC_BLOCK_SIZE + i] = Complex::new(eb, 0.0);
 
             p_d += d * d;
-            p_x += x * x;
             p_fg += ef * ef;
             p_bg += eb * eb;
             p_y_fg += yf * yf;
@@ -445,9 +482,9 @@ impl AcousticEchoCanceller {
             return;
         }
 
-        // 4. Update per-bin smoothed total partition power `S[k]`.
+        // 4. Update per-bin smoothed total partition power `S[k]` on half-spectrum `0..=128`.
         let mut mean_bin_pow = 0.0f32;
-        for k in 0..AEC_FFT_SIZE {
+        for k in 0..AEC_HALF_SPEC {
             let mut sum_p = 0.0f32;
             for p in 0..p_count {
                 sum_p += self.x_hist[p][k].norm_sqr();
@@ -459,7 +496,8 @@ impl AcousticEchoCanceller {
                 0.08
             };
             self.power_smooth[k] = (1.0 - alpha) * self.power_smooth[k] + alpha * sum_p;
-            mean_bin_pow += self.power_smooth[k];
+            let mult = if k == 0 || k == half { 1.0 } else { 2.0 };
+            mean_bin_pow += self.power_smooth[k] * mult;
         }
         mean_bin_pow /= AEC_FFT_SIZE as f32;
 
@@ -524,9 +562,12 @@ impl AcousticEchoCanceller {
             for p in 0..p_count {
                 let x_idx = (self.x_hist_head + p) % p_count;
                 let x_spec = &self.x_hist[x_idx];
-                for k in 0..AEC_FFT_SIZE {
+                for k in 0..AEC_HALF_SPEC {
                     let scale = mu / (self.power_smooth[k] + reg);
                     self.buf_grad[k] = x_spec[k].conj() * self.buf_e_bg[k] * scale;
+                }
+                for k in 1..half {
+                    self.buf_grad[AEC_FFT_SIZE - k] = self.buf_grad[k].conj();
                 }
                 // Exact time-domain gradient constraint: zero upper 128 taps so circular aliasing is 0!
                 self.fft_inv
@@ -541,7 +582,7 @@ impl AcousticEchoCanceller {
                     .process_with_scratch(&mut self.buf_grad, &mut self.fft_scratch);
 
                 let wb = &mut self.w_bg[p];
-                for k in 0..AEC_FFT_SIZE {
+                for k in 0..AEC_HALF_SPEC {
                     wb[k] = wb[k] * leak + self.buf_grad[k];
                 }
             }

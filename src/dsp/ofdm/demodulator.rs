@@ -73,13 +73,52 @@ pub struct OfdmDemodulator {
     sig_layout: ActiveLayout,
     lts_bins: Vec<usize>,
     fft: Arc<dyn Fft<f32>>,
+    /// Reusable FFT work & scratch buffers (zero heap allocations per OFDM symbol).
+    fft_work: Vec<Complex<f32>>,
+    fft_scratch: Vec<Complex<f32>>,
+    /// Precomputed 64-phase 32-tap Hamming-windowed sinc polyphase LUT for SCO resampling.
+    sinc32_lut: Vec<[f32; 32]>,
     lts_ref: Vec<f32>,
     lts_ref_energy: f32,
     buf: Vec<f32>,
     read_pos: usize,
+    /// Consecutive sub-squelch silent samples observed while `Searching` for O(1) idle skip.
+    silent_run: usize,
     state: OfdmRxState,
     carrier_detect: bool,
     squelch_power: f32,
+}
+
+fn build_ofdm_sinc32_lut() -> Vec<[f32; 32]> {
+    const TAPS: usize = 32;
+    const PHASES: usize = 64;
+    let mut table = Vec::with_capacity(PHASES + 1);
+    for ph in 0..=PHASES {
+        let frac = ph as f64 / PHASES as f64;
+        let mut taps = [0.0f32; TAPS];
+        let mut wsum = 0.0f64;
+        for ti in 0..TAPS {
+            let k = ti as isize - 15; // -15..=16
+            let x = k as f64 - frac;
+            let sinc = if x.abs() < 1e-9 {
+                1.0
+            } else {
+                let arg = std::f64::consts::PI * x;
+                arg.sin() / arg
+            };
+            let u = ((x + 16.0) / 32.0).clamp(0.0, 1.0);
+            let win = 0.54 - 0.46 * (std::f64::consts::TAU * u).cos();
+            let w = sinc * win;
+            taps[ti] = w as f32;
+            wsum += w;
+        }
+        let inv = (1.0 / wsum.max(1e-9)) as f32;
+        for w in &mut taps {
+            *w *= inv;
+        }
+        table.push(taps);
+    }
+    table
 }
 
 impl OfdmDemodulator {
@@ -95,6 +134,7 @@ impl OfdmDemodulator {
         let mut planner = FftPlanner::<f32>::new();
         let ifft = planner.plan_fft_inverse(OFDM_FFT_LEN);
         let fft = planner.plan_fft_forward(OFDM_FFT_LEN);
+        let scratch_len = fft.get_inplace_scratch_len();
         let lts_ref = build_lts_base(&ifft, &lts_bins);
         let lts_ref_energy = lts_ref.iter().map(|&v| v * v).sum::<f32>().max(1e-9);
 
@@ -103,10 +143,14 @@ impl OfdmDemodulator {
             sig_layout,
             lts_bins,
             fft,
+            fft_work: vec![Complex::new(0.0, 0.0); OFDM_FFT_LEN],
+            fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
+            sinc32_lut: build_ofdm_sinc32_lut(),
             lts_ref,
             lts_ref_energy,
             buf: Vec::with_capacity(8192),
             read_pos: 0,
+            silent_run: 0,
             state: OfdmRxState::Searching,
             carrier_detect: false,
             squelch_power: 0.00003,
@@ -158,22 +202,23 @@ impl OfdmDemodulator {
     }
 
     /// Compute 512-pt FFT of `&self.buf[start .. start + 512]` and return positive bins `0..256`.
-    fn fft_window(&self, start: usize) -> [Complex<f32>; OFDM_FFT_LEN / 2] {
-        let mut work = [Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN];
+    fn fft_window(&mut self, start: usize) -> [Complex<f32>; OFDM_FFT_LEN / 2] {
+        let src = &self.buf[start..start + OFDM_FFT_LEN];
         for i in 0..OFDM_FFT_LEN {
-            work[i].re = self.buf[start + i];
+            self.fft_work[i] = Complex::new(src[i], 0.0);
         }
-        self.fft.process(&mut work);
+        self.fft
+            .process_with_scratch(&mut self.fft_work, &mut self.fft_scratch);
         let mut pos = [Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN / 2];
-        pos.copy_from_slice(&work[..OFDM_FFT_LEN / 2]);
+        pos.copy_from_slice(&self.fft_work[..OFDM_FFT_LEN / 2]);
         pos
     }
 
     /// Fractional-rate time-domain resampled 512-pt FFT (`pos_i = start_f + i * sample_step`)
-    /// using 8-tap Blackman-windowed sinc interpolation when clock offset `|step - 1.0| > 2e-6`.
+    /// using our precomputed 64-phase 32-tap Hamming-windowed sinc polyphase LUT (zero trig calls!).
     /// Eliminates 100% of Sampling Clock Offset Inter-Carrier Interference (ICI) on 1024-QAM even at ±150 ppm!
     fn fft_window_resampled(
-        &self,
+        &mut self,
         start_f: f64,
         sample_step: f64,
     ) -> [Complex<f32>; OFDM_FFT_LEN / 2] {
@@ -181,45 +226,59 @@ impl OfdmDemodulator {
             return self.fft_window(start_f.round() as usize);
         }
         let max_idx = self.buf.len().saturating_sub(1);
-        let mut work = [Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN];
         for i in 0..OFDM_FFT_LEN {
             let p = start_f + (i as f64) * sample_step;
             let idx = p.floor().max(0.0) as isize;
-            let frac = p - idx as f64;
-            // 32-tap Hamming-windowed sinc interpolation (flat passband to 22.5 kHz, >43 dB stopband).
-            let mut acc = 0.0f64;
-            let mut wsum = 0.0f64;
-            for k in -15isize..=16isize {
-                let s_idx = (idx + k).clamp(0, max_idx as isize) as usize;
-                let x = k as f64 - frac;
-                let sinc = if x.abs() < 1e-9 {
-                    1.0
-                } else {
-                    let arg = std::f64::consts::PI * x;
-                    arg.sin() / arg
-                };
-                let u = ((x + 16.0) / 32.0).clamp(0.0, 1.0);
-                let win = 0.54 - 0.46 * (std::f64::consts::TAU * u).cos();
-                let w = sinc * win;
-                acc += self.buf[s_idx] as f64 * w;
-                wsum += w;
-            }
-            work[i].re = (acc / wsum.max(1e-9)) as f32;
+            let frac = (p - idx as f64).clamp(0.0, 0.999999) as f32;
+            let scaled = frac * 64.0;
+            let p0 = (scaled as usize).min(63);
+            let alpha = scaled - p0 as f32;
+            let t0 = &self.sinc32_lut[p0];
+            let t1 = &self.sinc32_lut[p0 + 1];
+
+            let sample = if idx >= 15 && (idx as usize) + 16 <= max_idx {
+                let base = (idx - 15) as usize;
+                let s = &self.buf[base..base + 32];
+                let mut a0 = [0.0f32; 8];
+                let mut a1 = [0.0f32; 8];
+                for blk in 0..4 {
+                    let o = blk * 8;
+                    for k in 0..8 {
+                        let sv = s[o + k];
+                        a0[k] += sv * t0[o + k];
+                        a1[k] += sv * t1[o + k];
+                    }
+                }
+                let s0 = ((a0[0] + a0[1]) + (a0[2] + a0[3])) + ((a0[4] + a0[5]) + (a0[6] + a0[7]));
+                let s1 = ((a1[0] + a1[1]) + (a1[2] + a1[3])) + ((a1[4] + a1[5]) + (a1[6] + a1[7]));
+                s0 + (s1 - s0) * alpha
+            } else {
+                let mut acc0 = 0.0f32;
+                let mut acc1 = 0.0f32;
+                for ti in 0..32 {
+                    let s_idx = (idx + ti as isize - 15).clamp(0, max_idx as isize) as usize;
+                    let sv = self.buf[s_idx];
+                    acc0 += sv * t0[ti];
+                    acc1 += sv * t1[ti];
+                }
+                acc0 + (acc1 - acc0) * alpha
+            };
+            self.fft_work[i] = Complex::new(sample, 0.0);
         }
-        self.fft.process(&mut work);
+        self.fft
+            .process_with_scratch(&mut self.fft_work, &mut self.fft_scratch);
         let mut pos = [Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN / 2];
-        pos.copy_from_slice(&work[..OFDM_FFT_LEN / 2]);
+        pos.copy_from_slice(&self.fft_work[..OFDM_FFT_LEN / 2]);
         pos
     }
 
-    /// Equalize one OFDM symbol using `layout` & `sym_cp_len`, track comb pilots (CPE + fine SCO +
-    /// smooth amplitude), and update `sample_step` slightly if any residual clock-drift slope remains.
+    /// Equalize one OFDM symbol from FFT bins `y` using `layout` & `sym_cp_len`, track comb pilots
+    /// (CPE + fine SCO + smooth amplitude), and update `sample_step` slightly if drift remains.
     #[allow(clippy::too_many_arguments)]
     fn equalize_and_track_symbol(
-        &self,
+        y: &[Complex<f32>; OFDM_FFT_LEN / 2],
         layout: &ActiveLayout,
         sym_cp_len: usize,
-        fft_start_f: f64,
         sample_step: &mut f64,
         sym_num: usize,
         h_est: &[Complex<f32>],
@@ -228,7 +287,6 @@ impl OfdmDemodulator {
         sco_slope: &mut f32,
         pilot_gain: &mut f32,
     ) -> [Complex<f32>; OFDM_FFT_LEN / 2] {
-        let y = self.fft_window_resampled(fft_start_f, *sample_step);
         let mut z_eq = [Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN / 2];
 
         // 1. Unbiased Zero-Forcing 1-tap equalization per active bin (preserves exact 1024-QAM
@@ -393,6 +451,34 @@ impl OfdmDemodulator {
 
 impl ModemDemodulator for OfdmDemodulator {
     fn process_samples(&mut self, samples: &[f32]) -> DemodOutput {
+        const SILENT_FLUSH_SAMPLES: usize = STS_TOTAL_LEN + LTS_TOTAL_LEN + 256;
+        const SC_WIN_PAD: usize = STS_PERIOD * 3;
+        let silent_thresh = self.squelch_power.sqrt() * 0.25;
+        let chunk_silent = samples.iter().all(|&s| s.abs() < silent_thresh);
+
+        if chunk_silent {
+            if matches!(self.state, OfdmRxState::Searching) && self.silent_run >= SILENT_FLUSH_SAMPLES
+            {
+                if self.buf.len() > SC_WIN_PAD {
+                    self.buf.clear();
+                    self.buf.resize(SC_WIN_PAD, 0.0);
+                    self.read_pos = SC_WIN_PAD;
+                }
+                self.carrier_detect = false;
+                return DemodOutput {
+                    frames: Vec::new(),
+                    constellation_points: Vec::new(),
+                    carrier_detect: false,
+                    new_sync_locks: 0,
+                    new_header_errors: 0,
+                    channel_diag: None,
+                };
+            }
+            self.silent_run = self.silent_run.saturating_add(samples.len());
+        } else {
+            self.silent_run = 0;
+        }
+
         self.buf.extend_from_slice(samples);
 
         let mut frames = Vec::new();
@@ -608,7 +694,8 @@ impl ModemDemodulator for OfdmDemodulator {
 
                     // Apply exact per-symbol `cp_backoff` phase factor onto zero-backoff `h_est`:
                     // taking the FFT `cp_backoff` samples early multiplies bin `k` by `exp(-j*2pi*k*cp_backoff/N)`.
-                    let mut h_sym = vec![Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN / 2];
+                    let y = self.fft_window_resampled(fft_start_f, sample_step);
+                    let mut h_sym = [Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN / 2];
                     let active_layout = if is_sig {
                         &self.sig_layout
                     } else {
@@ -620,10 +707,10 @@ impl ModemDemodulator for OfdmDemodulator {
                         h_sym[k] = h_est[k] * Complex::new(phi_b.cos(), phi_b.sin());
                     }
 
-                    let z_eq = self.equalize_and_track_symbol(
+                    let z_eq = Self::equalize_and_track_symbol(
+                        &y,
                         active_layout,
                         sym_cp_len,
-                        fft_start_f,
                         &mut sample_step,
                         sym_num,
                         &h_sym,

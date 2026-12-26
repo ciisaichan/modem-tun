@@ -284,3 +284,68 @@ fn vx2_ofdm_survives_44100hz_resampling_pstn_and_soft_agc() {
         );
     }
 }
+
+#[test]
+fn fast_lut_gray_pam_demapper_matches_exhaustive_max_log_llr() {
+    for &bits_per_sc in &[2u8, 4, 6, 8, 10] {
+        let m = (bits_per_sc / 2) as usize;
+        let (m_axis, norm) = qam_axis_norm(bits_per_sc);
+        let var_1d = 0.0025f32;
+        for step in -200..=200 {
+            let y = step as f32 * 0.0117;
+            // Brute-force reference
+            let mut min_d0 = [f32::MAX; 5];
+            let mut min_d1 = [f32::MAX; 5];
+            let mut best_dist = f32::MAX;
+            let mut best_coord = 0.0f32;
+            let mut best_idx = 0usize;
+            for idx in 0..m_axis {
+                let coord = (2 * idx as i32 - (m_axis as i32 - 1)) as f32 * norm;
+                let d2 = (y - coord) * (y - coord);
+                if d2 < best_dist {
+                    best_dist = d2;
+                    best_coord = coord;
+                    best_idx = idx;
+                }
+                let g = bin_to_gray(idx);
+                for bp in 0..m {
+                    if ((g >> (m - 1 - bp)) & 1) == 0 {
+                        min_d0[bp] = min_d0[bp].min(d2);
+                    } else {
+                        min_d1[bp] = min_d1[bp].min(d2);
+                    }
+                }
+            }
+            let inv_2var = 1.0 / (2.0 * var_1d);
+            let mut ref_llrs = Vec::with_capacity(m);
+            for bp in 0..m {
+                ref_llrs.push(((min_d1[bp] - min_d0[bp]) * inv_2var).clamp(-40.0, 40.0));
+            }
+
+            let mut fast_llrs = Vec::with_capacity(m);
+            let (fc, fi) = demap_gray_pam_axis(y, m, m_axis, norm, var_1d, &mut fast_llrs);
+            assert!(
+                ((y - fc).abs() - (y - best_coord).abs()).abs() < 1e-5,
+                "m={} y={} nearest distance mismatch (fi={} best_idx={})",
+                m,
+                y,
+                fi,
+                best_idx
+            );
+            if ((y - fc).abs() - (y - best_coord).abs()).abs() < 1e-6 && (fc - best_coord).abs() < 1e-6 {
+                assert_eq!(fi, best_idx, "m={} y={} idx mismatch", m, y);
+            }
+            for bp in 0..m {
+                assert!(
+                    (fast_llrs[bp] - ref_llrs[bp]).abs() < 1e-4,
+                    "m={} y={} bp={} fast={} ref={}",
+                    m,
+                    y,
+                    bp,
+                    fast_llrs[bp],
+                    ref_llrs[bp]
+                );
+            }
+        }
+    }
+}

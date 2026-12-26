@@ -171,7 +171,7 @@ pub(super) fn gray_to_bin(mut g: usize) -> usize {
 }
 
 #[inline]
-pub(super) fn bin_to_gray(b: usize) -> usize {
+pub(super) const fn bin_to_gray(b: usize) -> usize {
     b ^ (b >> 1)
 }
 
@@ -200,8 +200,51 @@ pub(super) fn map_gray_qam(bits: &[u8], bits_per_sc: u8) -> Complex<f32> {
     Complex::new(li, lq)
 }
 
+/// Compile-time nearest opposite-bit neighbor table `(left_opp, right_opp)` for 1D Gray PAM
+/// (`m in 1..=5`, `m_axis = 2^m <= 32`). `0xFF` means no opposite-bit point on that side.
+const fn build_gray_pam_opp_lut(m: usize) -> ([[u8; 5]; 32], [[u8; 5]; 32]) {
+    let m_axis = 1usize << m;
+    let mut left = [[0xFFu8; 5]; 32];
+    let mut right = [[0xFFu8; 5]; 32];
+    let mut idx = 0usize;
+    while idx < m_axis {
+        let g = bin_to_gray(idx);
+        let mut bit_pos = 0usize;
+        while bit_pos < m {
+            let shift = m - 1 - bit_pos;
+            let bit = (g >> shift) & 1;
+            let mut j = idx;
+            while j > 0 {
+                j -= 1;
+                if ((bin_to_gray(j) >> shift) & 1) != bit {
+                    left[idx][bit_pos] = j as u8;
+                    break;
+                }
+            }
+            let mut k = idx + 1;
+            while k < m_axis {
+                if ((bin_to_gray(k) >> shift) & 1) != bit {
+                    right[idx][bit_pos] = k as u8;
+                    break;
+                }
+                k += 1;
+            }
+            bit_pos += 1;
+        }
+        idx += 1;
+    }
+    (left, right)
+}
+
+const GRAY_PAM_OPP_M1: ([[u8; 5]; 32], [[u8; 5]; 32]) = build_gray_pam_opp_lut(1);
+const GRAY_PAM_OPP_M2: ([[u8; 5]; 32], [[u8; 5]; 32]) = build_gray_pam_opp_lut(2);
+const GRAY_PAM_OPP_M3: ([[u8; 5]; 32], [[u8; 5]; 32]) = build_gray_pam_opp_lut(3);
+const GRAY_PAM_OPP_M4: ([[u8; 5]; 32], [[u8; 5]; 32]) = build_gray_pam_opp_lut(4);
+const GRAY_PAM_OPP_M5: ([[u8; 5]; 32], [[u8; 5]; 32]) = build_gray_pam_opp_lut(5);
+
 /// Compute exact max-log LLRs (`> 0 => bit 0`, `< 0 => bit 1`) for one 1D Gray-coded PAM axis
-/// and return `(nearest_ideal_coord, nearest_bin_index)`.
+/// in `O(m)` time using nearest-opposite-neighbor LUTs (exact bit-for-bit match to exhaustive
+/// `O(2^m * m)` search because `(y - coord(j))^2` is strictly unimodal in `j`).
 #[inline]
 pub(super) fn demap_gray_pam_axis(
     y: f32,
@@ -211,37 +254,51 @@ pub(super) fn demap_gray_pam_axis(
     var_1d: f32,
     out_llrs: &mut Vec<f32>,
 ) -> (f32, usize) {
-    let mut min_d0 = [f32::MAX; 5];
-    let mut min_d1 = [f32::MAX; 5];
-    let mut best_dist = f32::MAX;
-    let mut best_coord = 0.0f32;
-    let mut best_idx = 0usize;
+    let span = (m_axis - 1) as f32;
+    let inv_norm = 1.0 / norm;
+    let best_idx = (((y * inv_norm + span) * 0.5).round().clamp(0.0, span)) as usize;
+    let best_coord = (2 * best_idx as i32 - (m_axis as i32 - 1)) as f32 * norm;
+    let best_diff = y - best_coord;
+    let best_d2 = best_diff * best_diff;
 
-    for idx in 0..m_axis {
-        let coord = (2 * idx as i32 - (m_axis as i32 - 1)) as f32 * norm;
-        let diff = y - coord;
-        let d2 = diff * diff;
-        if d2 < best_dist {
-            best_dist = d2;
-            best_coord = coord;
-            best_idx = idx;
+    let (left_lut, right_lut) = match m {
+        1 => (&GRAY_PAM_OPP_M1.0, &GRAY_PAM_OPP_M1.1),
+        2 => (&GRAY_PAM_OPP_M2.0, &GRAY_PAM_OPP_M2.1),
+        3 => (&GRAY_PAM_OPP_M3.0, &GRAY_PAM_OPP_M3.1),
+        4 => (&GRAY_PAM_OPP_M4.0, &GRAY_PAM_OPP_M4.1),
+        _ => (&GRAY_PAM_OPP_M5.0, &GRAY_PAM_OPP_M5.1),
+    };
+
+    let best_gray = bin_to_gray(best_idx);
+    let left_row = &left_lut[best_idx];
+    let right_row = &right_lut[best_idx];
+    let inv_2var = 1.0 / (2.0 * var_1d.max(1e-5));
+    let m_minus_1 = m_axis as i32 - 1;
+
+    for bit_pos in 0..m {
+        let mut opp_d2 = f32::MAX;
+        let l_idx = left_row[bit_pos];
+        if l_idx != 0xFF {
+            let c = (2 * l_idx as i32 - m_minus_1) as f32 * norm;
+            let d = y - c;
+            opp_d2 = d * d;
         }
-        let g = bin_to_gray(idx);
-        for bit_pos in 0..m {
-            let bit = (g >> (m - 1 - bit_pos)) & 1;
-            if bit == 0 {
-                if d2 < min_d0[bit_pos] {
-                    min_d0[bit_pos] = d2;
-                }
-            } else if d2 < min_d1[bit_pos] {
-                min_d1[bit_pos] = d2;
+        let r_idx = right_row[bit_pos];
+        if r_idx != 0xFF {
+            let c = (2 * r_idx as i32 - m_minus_1) as f32 * norm;
+            let d = y - c;
+            let d2 = d * d;
+            if d2 < opp_d2 {
+                opp_d2 = d2;
             }
         }
-    }
-
-    let inv_2var = 1.0 / (2.0 * var_1d.max(1e-5));
-    for bit_pos in 0..m {
-        let llr = ((min_d1[bit_pos] - min_d0[bit_pos]) * inv_2var).clamp(-40.0, 40.0);
+        let bit = (best_gray >> (m - 1 - bit_pos)) & 1;
+        let diff_d2 = if bit == 0 {
+            opp_d2 - best_d2
+        } else {
+            best_d2 - opp_d2
+        };
+        let llr = (diff_d2 * inv_2var).clamp(-40.0, 40.0);
         out_llrs.push(llr);
     }
     (best_coord, best_idx)
@@ -320,20 +377,40 @@ pub(super) fn crc16_ccitt(data: &[u8]) -> u16 {
     crc
 }
 
-/// Synthesize one 512-sample real time-domain OFDM symbol from positive bins `X[1..255]`,
-/// normalized to target RMS `~0.24` (matching unit-energy active bins).
-pub(super) fn ifft_real_symbol(ifft: &Arc<dyn Fft<f32>>, freq_pos: &[Complex<f32>], active_count: usize) -> Vec<f32> {
-    let mut buf = vec![Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN];
+/// Synthesize one 512-sample real time-domain OFDM symbol from positive bins `X[1..255]`
+/// into pre-allocated `out_time`, reusing `work` and `scratch` with zero heap allocations.
+pub(super) fn ifft_real_symbol_into(
+    ifft: &Arc<dyn Fft<f32>>,
+    freq_pos: &[Complex<f32>],
+    active_count: usize,
+    work: &mut [Complex<f32>],
+    scratch: &mut [Complex<f32>],
+    out_time: &mut [f32; OFDM_FFT_LEN],
+) {
+    work[0] = Complex::new(0.0, 0.0);
+    work[OFDM_FFT_LEN / 2] = Complex::new(0.0, 0.0);
     for k in 1..(OFDM_FFT_LEN / 2) {
         let v = freq_pos[k];
-        buf[k] = v;
-        buf[OFDM_FFT_LEN - k] = v.conj();
+        work[k] = v;
+        work[OFDM_FFT_LEN - k] = v.conj();
     }
-    ifft.process(&mut buf);
+    ifft.process_with_scratch(work, scratch);
     // For unit-energy positive bins `E[|X_k|^2] = 1`, `E[ifft[n].re^2] = 2 * active_count`.
     // Scale to nominal RMS = 0.25 so STS, LTS, SIG, and DATA all have identical envelope!
     let scale = 0.25 / (2.0 * active_count.max(1) as f32).sqrt();
-    buf.into_iter().map(|c| c.re * scale).collect()
+    for i in 0..OFDM_FFT_LEN {
+        out_time[i] = work[i].re * scale;
+    }
+}
+
+/// Synthesize one 512-sample real time-domain OFDM symbol from positive bins `X[1..255]`,
+/// normalized to target RMS `~0.24` (matching unit-energy active bins).
+pub(super) fn ifft_real_symbol(ifft: &Arc<dyn Fft<f32>>, freq_pos: &[Complex<f32>], active_count: usize) -> Vec<f32> {
+    let mut work = vec![Complex::new(0.0f32, 0.0f32); OFDM_FFT_LEN];
+    let mut scratch = vec![Complex::new(0.0f32, 0.0f32); ifft.get_inplace_scratch_len()];
+    let mut out = [0.0f32; OFDM_FFT_LEN];
+    ifft_real_symbol_into(ifft, freq_pos, active_count, &mut work, &mut scratch, &mut out);
+    out.to_vec()
 }
 
 /// Build the 512-sample STS waveform (`4 × 128` exact periods) populated on multiples of 4
