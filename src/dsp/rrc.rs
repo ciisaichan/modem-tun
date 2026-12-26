@@ -121,9 +121,21 @@ impl Biquad {
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
+        if x == 0.0 && self.z1 == 0.0 && self.z2 == 0.0 {
+            return 0.0;
+        }
         let y = self.b0 * x + self.z1;
-        self.z1 = self.b1 * x - self.a1 * y + self.z2;
-        self.z2 = self.b2 * x - self.a2 * y;
+        let mut z1 = self.b1 * x - self.a1 * y + self.z2;
+        let mut z2 = self.b2 * x - self.a2 * y;
+        // Flush -400 dBFS IIR tails to zero so x86_64 CPUs never hit ~150-cycle subnormal stalls.
+        if z1.abs() < 1e-20 {
+            z1 = 0.0;
+        }
+        if z2.abs() < 1e-20 {
+            z2 = 0.0;
+        }
+        self.z1 = z1;
+        self.z2 = z2;
         y
     }
 }
