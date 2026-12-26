@@ -229,6 +229,9 @@ pub struct V42DeliveredPacket {
 pub struct V42WireFrame {
     pub flags: u8,
     pub payload: Vec<u8>,
+    /// Sequence number for I-frames (`None` for supervisory S-frames), used by `tx_worker`
+    /// to stamp the exact physical wire-completion instant (`T401` starts after audio finishes).
+    pub seq: Option<u8>,
     #[allow(dead_code)]
     pub is_retransmit: bool,
     #[allow(dead_code)]
@@ -279,27 +282,46 @@ pub struct V42Link {
 }
 
 impl V42Link {
-    /// Construct a new V.42 link calibrated to the physical modem bitrate & duplex mode.
-    pub fn new(bitrate_bps: u32, half_duplex: bool, echo_blank_ms: u32, v42bis: bool) -> Self {
+    /// Construct a new V.42 link calibrated to the physical modem bitrate, MTU, & duplex mode.
+    pub fn new(
+        bitrate_bps: u32,
+        mtu_bytes: u16,
+        half_duplex: bool,
+        echo_blank_ms: u32,
+        v42bis: bool,
+    ) -> Self {
         let bps = bitrate_bps.max(300) as u64;
+        let mtu = (mtu_bytes as u64).clamp(256, 1500);
         // Window = 1 (Stop-and-Wait) on half-duplex or low-rate <= 1200 bps links; 4 on faster full-duplex.
         let window_size = if half_duplex || bps <= 1200 { 1 } else { 4 };
 
-        // Estimate round-trip time of a 576B frame + 4B ACK + preamp/hardware latency.
-        let frame_ms = (590 * 8 * 1000) / bps;
-        let ack_ms = (16 * 8 * 1000) / bps;
-        let hd_overhead = if half_duplex {
-            (echo_blank_ms as u64) * 2 + 480
+        // `tx_worker` stamps `last_sent` at the estimated wire-completion instant (`wire_done_at`),
+        // so `T401` measures post-TX-completion ACK wait (per ITU-T V.42 §8.6.2):
+        //   - Worst-case peer reverse-channel MTU frame already in progress
+        //   - Standalone S-frame ACK airtime (including physical preamble/sync/training)
+        //   - Delayed ACK window + OS audio / scheduling safety margin
+        let phy_overhead_ms: u64 = if bps <= 300 {
+            280
+        } else if bps <= 1200 {
+            110
+        } else if bps <= 2400 {
+            130
         } else {
-            240
+            50
         };
-        let t401_ms = (frame_ms * 2 + ack_ms + hd_overhead).clamp(320, 9000);
+        let peer_frame_ms = ((mtu + 16) * 8 * 1000) / bps + phy_overhead_ms;
+        let ack_ms = (16 * 8 * 1000) / bps + phy_overhead_ms;
         let ack_delay_ms = if half_duplex {
             120
         } else if bps >= 16_000 {
             20
         } else {
             40
+        };
+        let t401_ms = if half_duplex {
+            (peer_frame_ms + ack_ms + (echo_blank_ms as u64) * 2 + 650).clamp(600, 30_000)
+        } else {
+            ((peer_frame_ms * 3) / 2 + ack_ms + ack_delay_ms + 380).clamp(420, 30_000)
         };
         let min_rej_ms = (t401_ms / 2).clamp(180, 1800);
 
@@ -319,6 +341,14 @@ impl V42Link {
             total_retransmits: 0,
             total_acked: 0,
             total_dropped: 0,
+        }
+    }
+
+    /// Record the estimated instant when the final audio sample of `seq` finishes leaving the DAC.
+    /// Ensures `T401` strictly starts after physical transmission completes (zero TX-FIFO false timeouts).
+    pub fn mark_frame_transmitted(&mut self, seq: u8, wire_done_at: Instant) {
+        if let Some(f) = self.in_flight.iter_mut().find(|f| f.seq == seq) {
+            f.last_sent = wire_done_at;
         }
     }
 
@@ -411,6 +441,7 @@ impl V42Link {
         V42WireFrame {
             flags: FLAG_V42_I,
             payload,
+            seq: Some(seq),
             is_retransmit,
             is_supervisory: false,
             raw_len,
@@ -424,7 +455,7 @@ impl V42Link {
         // Drop any head entries that exhausted max retries so the window cannot stall forever.
         while let Some(front) = self.in_flight.front() {
             if front.retries >= V42_MAX_RETRIES
-                && now.duration_since(front.last_sent) >= self.t401
+                && now.saturating_duration_since(front.last_sent) >= self.t401
             {
                 self.in_flight.pop_front();
                 self.total_dropped += 1;
@@ -434,7 +465,7 @@ impl V42Link {
         }
 
         // First priority: explicit `REJ`-triggered fast retransmit.
-        // Second priority: oldest non-SACKed frame whose `T401` timer expired.
+        // Second priority: oldest non-SACKed frame whose `T401` timer expired after wire completion.
         let mut target_idx: Option<usize> = None;
         for (idx, f) in self.in_flight.iter().enumerate() {
             if f.needs_fast_retx && !f.sacked {
@@ -444,7 +475,7 @@ impl V42Link {
         }
         if target_idx.is_none() {
             for (idx, f) in self.in_flight.iter().enumerate() {
-                if !f.sacked && now.duration_since(f.last_sent) >= self.t401 {
+                if !f.sacked && now.saturating_duration_since(f.last_sent) >= self.t401 {
                     target_idx = Some(idx);
                     break;
                 }
@@ -455,6 +486,7 @@ impl V42Link {
         let nr = self.rx_expected_nr;
         let rej_hint = self.rej_pending;
         let f = &mut self.in_flight[idx];
+        let seq = f.seq;
         f.last_sent = now;
         f.retries = f.retries.saturating_add(1);
         f.needs_fast_retx = false;
@@ -468,7 +500,7 @@ impl V42Link {
             ctrl |= V42_CTRL_REJ_HINT;
         }
         let mut payload = Vec::with_capacity(V42_I_HDR_LEN + f.wire_body.len());
-        payload.push(f.seq);
+        payload.push(seq);
         payload.push(nr);
         payload.push(ctrl);
         payload.push(f.inner_flags);
@@ -477,6 +509,7 @@ impl V42Link {
         let wf = V42WireFrame {
             flags: FLAG_V42_I,
             payload,
+            seq: Some(seq),
             is_retransmit: true,
             is_supervisory: false,
             raw_len: f.raw_len,
@@ -504,6 +537,7 @@ impl V42Link {
                 return Some(V42WireFrame {
                     flags: FLAG_V42_S,
                     payload: vec![V42_S_REJ, self.rx_expected_nr, self.sack_bitmap(), 0],
+                    seq: None,
                     is_retransmit: false,
                     is_supervisory: true,
                     raw_len: V42_S_LEN,
@@ -518,6 +552,7 @@ impl V42Link {
                 return Some(V42WireFrame {
                     flags: FLAG_V42_S,
                     payload: vec![V42_S_RR, self.rx_expected_nr, self.sack_bitmap(), 0],
+                    seq: None,
                     is_retransmit: false,
                     is_supervisory: true,
                     raw_len: V42_S_LEN,
@@ -658,11 +693,15 @@ impl V42Link {
             }
         }
 
-        // On `REJ(nr)`, mark matching unacked frame for immediate fast retransmission (rate-limited).
+        // On `REJ(nr)`, mark matching unacked frame for immediate fast retransmission (rate-limited
+        // against wire completion so stale REJs arriving mid-retransmit never double-trigger).
         if is_rej {
-            let min_gap = Duration::from_millis(120);
+            let min_gap = Duration::from_millis(30);
             for f in self.in_flight.iter_mut() {
-                if f.seq == nr && !f.sacked && now.duration_since(f.last_sent) >= min_gap {
+                if f.seq == nr
+                    && !f.sacked
+                    && now.saturating_duration_since(f.last_sent) >= min_gap
+                {
                     f.needs_fast_retx = true;
                     break;
                 }
@@ -718,8 +757,8 @@ mod tests {
 
     #[test]
     fn v42_arq_recovers_corrupted_frame_via_rej_and_delivers_in_order_without_duplicates() {
-        let mut a = V42Link::new(60_000, false, 0, true);
-        let mut b = V42Link::new(60_000, false, 0, true);
+        let mut a = V42Link::new(60_000, 576, false, 0, true);
+        let mut b = V42Link::new(60_000, 576, false, 0, true);
         let t0 = Instant::now();
 
         let p0 = b"Packet #0: GET /index.html HTTP/1.1\r\nHost: 10.66.1.1\r\n\r\n".to_vec();

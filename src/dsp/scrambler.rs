@@ -8,8 +8,10 @@ pub enum ScramblerKind {
     Lfsr9,
     /// ITU-T V.22 / V.22bis 17-bit self-synchronizing scrambler (`1 + x^-14 + x^-17`).
     ItuV22,
-    /// ITU-T V.29 / V.32 23-bit self-synchronizing scrambler (`1 + x^-18 + x^-23`).
+    /// ITU-T V.29 & V.32 Calling-modem (`GPC`) 23-bit self-synchronizing scrambler (`1 + x^-18 + x^-23`).
     ItuV29V32,
+    /// ITU-T V.32 §3.1 Answering-modem (`GPA`) 23-bit self-synchronizing scrambler (`1 + x^-5 + x^-23`).
+    ItuV32Answer,
 }
 
 impl ScramblerKind {
@@ -19,6 +21,7 @@ impl ScramblerKind {
             ScramblerKind::Lfsr9 => lfsr9_xor(data),
             ScramblerKind::ItuV22 => itu_scramble(data, 13, 16, 0x0001_FFFF),
             ScramblerKind::ItuV29V32 => itu_scramble(data, 17, 22, 0x007F_FFFF),
+            ScramblerKind::ItuV32Answer => itu_scramble(data, 4, 22, 0x007F_FFFF),
         }
     }
 
@@ -28,6 +31,7 @@ impl ScramblerKind {
             ScramblerKind::Lfsr9 => lfsr9_xor(data),
             ScramblerKind::ItuV22 => itu_descramble(data, 13, 16, 0x0001_FFFF),
             ScramblerKind::ItuV29V32 => itu_descramble(data, 17, 22, 0x007F_FFFF),
+            ScramblerKind::ItuV32Answer => itu_descramble(data, 4, 22, 0x007F_FFFF),
         }
     }
 }
@@ -90,6 +94,7 @@ mod tests {
             ScramblerKind::Lfsr9,
             ScramblerKind::ItuV22,
             ScramblerKind::ItuV29V32,
+            ScramblerKind::ItuV32Answer,
         ] {
             let orig = vec![0u8; 64];
             let mut buf = orig.clone();
@@ -107,7 +112,11 @@ mod tests {
     #[test]
     fn itu_scramblers_self_sync_after_bit_error() {
         // Flip a bit in the first byte; after 23 bits (~3 bytes) the descrambler recovers exact bits.
-        for kind in [ScramblerKind::ItuV22, ScramblerKind::ItuV29V32] {
+        for kind in [
+            ScramblerKind::ItuV22,
+            ScramblerKind::ItuV29V32,
+            ScramblerKind::ItuV32Answer,
+        ] {
             let orig: Vec<u8> = (0u8..40).collect();
             let mut buf = orig.clone();
             kind.scramble_bytes(&mut buf);

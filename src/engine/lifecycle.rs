@@ -265,6 +265,7 @@ pub(super) fn spawn_node_lifecycle_with_options(
             let v42_link = if options.v42_enabled {
                 Some(Arc::new(Mutex::new(V42Link::new(
                     effective_bps,
+                    options.mtu,
                     half_duplex,
                     audio_params.get_echo_blank_ms(),
                     options.v42bis_enabled,

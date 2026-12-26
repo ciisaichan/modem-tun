@@ -14,9 +14,15 @@ use crate::config::{NodeRole, Vx2Profile};
 use crate::dsp::framing::FLAG_CTRL;
 use crate::dsp::modem::ModemModulator;
 use crate::dsp::v42::{V42Link, V42_I_HDR_LEN};
+use crate::dsp::SAMPLE_RATE;
 use crate::telemetry::SharedTelemetry;
 
 use super::TxPacket;
+
+/// Full-duplex TX audio ring low-water pacing target (`~66.7 ms` at `48 kHz`): keeps audio
+/// callbacks continuously fed with zero silence underruns while preventing multi-second TX
+/// ring-buffer bloat so V.42 `T401` timers, `RR`/`REJ` ACKs, SRA updates, and TCP RTT stay crisp.
+const TX_PACING_LOW_WATER_SAMPLES: usize = 3_200;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_tx_data_loop(
@@ -41,8 +47,11 @@ pub(super) fn run_tx_data_loop(
     let mut last_tx_end: Option<Instant> = None;
 
     // Helper: transmit one framed payload over audio with Half-Duplex CSMA/echo-blanking protection.
+    // When `v42_seq` is present, stamps exact physical wire-completion onto `V42Link` both before
+    // and after `push_samples_blocking` so `T401` strictly starts after audio finishes playing.
     let transmit_wire = |flags: u8,
                          payload: &[u8],
+                         v42_seq: Option<u8>,
                          modulator: &mut Box<dyn ModemModulator>,
                          audio_tx: &mut ringbuf::HeapProd<f32>,
                          last_tx_end: &mut Option<Instant>| {
@@ -92,6 +101,15 @@ pub(super) fn run_tx_data_loop(
         }
 
         let samples = modulator.modulate_frame(flags, payload);
+        if let (Some(seq), Some(ref v42_arc)) = (v42_seq, &v42_link) {
+            let queued_before = audio_tx.occupied_len();
+            let est_secs = (queued_before + samples.len() + gap.len()) as f64 / SAMPLE_RATE as f64;
+            let est_done = Instant::now() + Duration::from_secs_f64(est_secs);
+            if let Ok(mut g) = v42_arc.lock() {
+                g.mark_frame_transmitted(seq, est_done);
+            }
+        }
+
         push_samples_blocking(audio_tx, &samples, &stop);
         push_samples_blocking(audio_tx, &gap, &stop);
 
@@ -111,9 +129,36 @@ pub(super) fn run_tx_data_loop(
             tx_blanking.store(false, Ordering::SeqCst);
             *last_tx_end = Some(Instant::now());
         }
+
+        if let (Some(seq), Some(ref v42_arc)) = (v42_seq, &v42_link) {
+            let wire_done = if half_duplex {
+                Instant::now()
+            } else {
+                let rem_samples = audio_tx.occupied_len();
+                Instant::now()
+                    + Duration::from_secs_f64(rem_samples as f64 / SAMPLE_RATE as f64)
+            };
+            if let Ok(mut g) = v42_arc.lock() {
+                g.mark_frame_transmitted(seq, wire_done);
+            }
+        }
     };
 
     while !stop.load(Ordering::Relaxed) {
+        // Low-water TX audio pacing in full-duplex: wait until <67 ms remains in the DAC ring
+        // before pulling/modulating the next frame so wire utilization stays 100% while TX queue
+        // bloat stays minimal (allows prompt V.42 ACKs/REJs and SRA control injection).
+        if !half_duplex {
+            while audio_tx.occupied_len() > TX_PACING_LOW_WATER_SAMPLES
+                && !stop.load(Ordering::Relaxed)
+            {
+                thread::sleep(Duration::from_millis(3));
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+
         // Apply any hitless V.X2 SRA TX profile update received from the peer immediately!
         if let Some(new_prof) = pending_local_tx_profile
             .lock()
@@ -145,6 +190,7 @@ pub(super) fn run_tx_data_loop(
             transmit_wire(
                 FLAG_CTRL,
                 msg.as_bytes(),
+                None,
                 &mut modulator,
                 &mut audio_tx,
                 &mut last_tx_end,
@@ -162,6 +208,7 @@ pub(super) fn run_tx_data_loop(
                 transmit_wire(
                     wf.flags,
                     &wf.payload,
+                    wf.seq,
                     &mut modulator,
                     &mut audio_tx,
                     &mut last_tx_end,
@@ -191,6 +238,7 @@ pub(super) fn run_tx_data_loop(
                 transmit_wire(
                     wf.flags,
                     &wf.payload,
+                    wf.seq,
                     &mut modulator,
                     &mut audio_tx,
                     &mut last_tx_end,
@@ -207,6 +255,7 @@ pub(super) fn run_tx_data_loop(
                 transmit_wire(
                     wf.flags,
                     &wf.payload,
+                    None,
                     &mut modulator,
                     &mut audio_tx,
                     &mut last_tx_end,
@@ -232,6 +281,7 @@ pub(super) fn run_tx_data_loop(
                     transmit_wire(
                         wf.flags,
                         &wf.payload,
+                        wf.seq,
                         &mut modulator,
                         &mut audio_tx,
                         &mut last_tx_end,
@@ -255,6 +305,7 @@ pub(super) fn run_tx_data_loop(
                     transmit_wire(
                         pkt.flags,
                         &pkt.payload,
+                        None,
                         &mut modulator,
                         &mut audio_tx,
                         &mut last_tx_end,

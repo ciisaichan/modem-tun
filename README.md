@@ -25,8 +25,22 @@ A real-time Rust IP-over-Audio modem that routes live IPv4 packets (`ping`, HTTP
 | `v22bis` | ITU-T V.22bis (1984) | 2,400 bps | 600 Bd | FDD 16-QAM | 1200 & 2400 Hz | `fdd-mono` (Full-Duplex) |
 | `v32-4800` | ITU-T V.32 (1984) | 4,800 bps | 2,400 Bd | QPSK | 420 – 3,180 Hz | `half-duplex-mono` |
 | `v29-9600` | ITU-T V.29 (1976) | 9,600 bps | 2,400 Bd | 16-Star QAM | 320 – 3,080 Hz | `half-duplex-mono` |
-| `v32-9600` | ITU-T V.32 (1984) | 9,600 bps | 2,400 Bd | 16-Square QAM | 420 – 3,180 Hz | `half-duplex-mono` |
-| `vx1` | **V.X1 HyperBand v1.0** | **up to 80,000 bps** | **16,000 Bd** | **Adaptive 32-Cross QAM** | **1,400 – 19,800 Hz** (44.1 kHz safe) | `half-duplex-mono` |
+| `v32-9600` | ITU-T V.32 (1984) | 9,600 bps | 2,400 Bd | 16-Square QAM | 420 – 3,180 Hz | `half-duplex-mono` / `aec-full-duplex-mono` |
+| `vx1` | **V.X1 HyperBand v1.0** | **up to 80,000 bps** | **16,000 Bd** | **Adaptive 32-Cross QAM** | **800 – 19,200 Hz** (44.1 kHz safe) | `half-duplex-mono` / `aec-full-duplex-mono` |
+| `vx2` | **V.X2 HyperOFDM v2.0** | **up to 169.3k net / 193.4k raw** | **512-pt DMT-OFDM** | **Adaptive 1024-QAM + QC-LDPC + SRA** | **375 – 21,656 Hz** | `half-duplex-mono` / `aec-full-duplex-mono` |
+
+---
+
+## Design Philosophy: Historical Authenticity First (原汁原味协议哲学)
+
+Even though `modem-tun` is designed for IP-over-Audio experimentation rather than PSTN hardware interoperability, all **8 historical standards** (`Bell 103`, `V.21`, `Bell 202`, `V.22`, `V.22bis`, `V.29`, `V.32 4800`, `V.32 9600`) adhere to three strict rules:
+
+1. **Strict Layer-1 Physical Fidelity**: Carrier frequencies, baud rates, bitrates, RRC pulse-shaping rolloff ($\alpha$), constellation geometry, ITU-T differential phase tables (`Table 1/V.22`, `Table 1/V.29`), and self-synchronizing scrambler polynomials (`V.22 1+x^-14+x^-17`, `V.29 / V.32 GPC 1+x^-18+x^-23`, `V.32 GPA 1+x^-5+x^-23`) follow the original Bell / ITU-T recommendations strictly within the `300–3400 Hz` telephone voiceband.
+2. **Zero Contamination from Modern Extensions in Normal Mode**: In standard modes (`StereoSplit` / `FddMono`), modern wideband or acoustic features — `V.X1` 160-symbol Cholesky `T/2`-FFE+DFE, `V.X2` OFDM/LDPC/SRA, `PBFDAF-MDF AEC`, and loopback `SoftAgc` — are completely bypassed so historical protocols execute their pure legacy DSP path at full theoretical wire speed.
+3. **Transparent, Toggleable IP-over-Audio Adaptations**:
+   - **Packet Framing**: Uses lightweight per-packet burst sync + 4-byte header + CRC-32 framing instead of continuous idle-carrier UART/HDLC bitstreams so IPv4 packets transfer cleanly without wasting silent audio.
+   - **V.42 LAPM + V.42bis**: Modeled on authentic 1988/1990 ITU-T error-control & compression layers (using a zero-expansion LZ77 codec in place of BTLZ/LZW), adding `< 0.7%` wire overhead when clean and toggleable off at any time (`AT&Q0` / `AT%C0`, UI checkboxes, or `--no-v42 --no-v42bis`) for raw unbuffered physical-layer operation.
+   - **V.29 Default Handshake**: `HandshakeStyle::Auto` pairs `V.29 9600` with the iconic `V.8 + V.34` handshake audio for nostalgic default UX (while `V.22/V.22bis`, `V.32`, and `Bell 103/V.21/Bell 202` use their era-specific tones); set `HandshakeStyle::Off` or switch standards as desired.
 
 ---
 

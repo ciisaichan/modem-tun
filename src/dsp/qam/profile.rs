@@ -62,7 +62,13 @@ impl QamProfile {
             ModemPreset::V32_4800 => Self {
                 preset,
                 scheme: QamScheme::Dpsk4,
-                scrambler: ScramblerKind::ItuV29V32,
+                // ITU-T V.32 §3.1: Calling modem uses GPC (1 + x^-18 + x^-23);
+                // Answering modem (`use_high_band = true`) uses GPA (1 + x^-5 + x^-23).
+                scrambler: if use_high_band {
+                    ScramblerKind::ItuV32Answer
+                } else {
+                    ScramblerKind::ItuV29V32
+                },
                 sample_rate: SAMPLE_RATE,
                 samples_per_symbol: (SAMPLE_RATE / 2400) as usize, // 20
                 bits_per_symbol: 2,
@@ -85,7 +91,12 @@ impl QamProfile {
             _ => Self {
                 preset: ModemPreset::V32_9600,
                 scheme: QamScheme::Square16,
-                scrambler: ScramblerKind::ItuV29V32,
+                // ITU-T V.32 §3.1: GPC (1 + x^-18 + x^-23) vs GPA (1 + x^-5 + x^-23).
+                scrambler: if use_high_band {
+                    ScramblerKind::ItuV32Answer
+                } else {
+                    ScramblerKind::ItuV29V32
+                },
                 sample_rate: SAMPLE_RATE,
                 samples_per_symbol: (SAMPLE_RATE / 2400) as usize, // 20
                 bits_per_symbol: 4,

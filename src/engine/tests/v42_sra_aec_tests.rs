@@ -543,3 +543,151 @@ fn aec_full_duplex_mono_simultaneous_bidirectional_v32_vx1_vx2() {
         drop(vw);
     }
 }
+
+#[test]
+fn v29_9600_bulk_image_stream_matches_wire_speed_with_zero_spurious_v42_retx() {
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    let run_burst = |v42_on: bool| -> (f64, u64, u64) {
+        let params = LiveAudioParams::new(false, 0.0, 55.0, false);
+        let (vw, eps) = start_virtual_wire(DuplexMode::StereoSplit, params.clone(), false);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let tel = SharedTelemetry::new(
+            NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"),
+            Some(NodeTelemetry::new("B", "10.66.1.1", "10.66.1.2")),
+        );
+        tel.set_link_state(LinkState::Online);
+        tel.set_v42_mode(v42_on, v42_on);
+
+        let (tx_a_s, tx_a_r) = bounded(32);
+        let (_tx_b_s, tx_b_r) = bounded(32);
+
+        let opts = LinkOptions {
+            v42_enabled: v42_on,
+            v42bis_enabled: v42_on,
+            ..LinkOptions::default()
+        };
+
+        let ha = spawn_node_lifecycle_with_options(
+            "v29-perf-a",
+            false,
+            NodeRole::Caller,
+            1,
+            "B->A",
+            ModemPreset::V29_9600,
+            DuplexMode::StereoSplit,
+            HandshakeStyle::Off,
+            true,
+            eps.tx_ch0,
+            eps.rx_ch1,
+            eps.aec_caller,
+            tx_a_r,
+            None,
+            None,
+            ready.clone(),
+            2,
+            failed.clone(),
+            params.clone(),
+            tel.clone(),
+            stop.clone(),
+            opts.clone(),
+        );
+        let hb = spawn_node_lifecycle_with_options(
+            "v29-perf-b",
+            true,
+            NodeRole::Answerer,
+            0,
+            "A->B",
+            ModemPreset::V29_9600,
+            DuplexMode::StereoSplit,
+            HandshakeStyle::Off,
+            true,
+            eps.tx_ch1,
+            eps.rx_ch0,
+            eps.aec_answerer,
+            tx_b_r,
+            None,
+            None,
+            ready,
+            2,
+            failed,
+            params.clone(),
+            tel.clone(),
+            stop.clone(),
+            opts,
+        );
+
+        thread::sleep(Duration::from_millis(60));
+
+        // 12 x 576B incompressible image-like packets (~6.9 KB), streamed back-to-back like HTTP/TCP.
+        const N_PKTS: usize = 12;
+        let mut rng = StdRng::seed_from_u64(0x29_1657);
+        let start = Instant::now();
+        for _ in 0..N_PKTS {
+            let mut payload = vec![0u8; 576];
+            rng.fill(&mut payload[..]);
+            tx_a_s
+                .send(TxPacket {
+                    flags: FLAG_TEST,
+                    payload,
+                })
+                .unwrap();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = tel.snapshot();
+            let delivered = snap
+                .packets
+                .iter()
+                .filter(|p| p.direction == "A->B" && p.crc_ok && p.size_bytes == 576)
+                .count();
+            if delivered >= N_PKTS {
+                break;
+            }
+            if Instant::now() > deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let elapsed = start.elapsed().as_secs_f64();
+        let snap = tel.snapshot();
+        let retx = snap.node_a.v42_retransmits;
+        let crc_err = snap.node_b.as_ref().unwrap().crc_errors;
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = ha.join();
+        let _ = hb.join();
+        drop(vw);
+        (elapsed, retx, crc_err)
+    };
+
+    let (raw_secs, _, raw_crc) = run_burst(false);
+    let (v42_secs, v42_retx, v42_crc) = run_burst(true);
+    println!(
+        "V.29 9600 12x576B bulk stream: raw={:.2}s (crc_err={}) | V.42={:.2}s (retx={}, crc_err={}) | ratio={:.2}x",
+        raw_secs,
+        raw_crc,
+        v42_secs,
+        v42_retx,
+        v42_crc,
+        v42_secs / raw_secs.max(0.1)
+    );
+    assert_eq!(raw_crc, 0);
+    assert_eq!(v42_crc, 0);
+    assert_eq!(
+        v42_retx, 0,
+        "V.42 must incur ZERO spurious T401 retransmissions on a clean V.29 9600 bulk stream!"
+    );
+    assert!(
+        v42_secs <= raw_secs * 1.08 + 0.25,
+        "V.29 V.42 bulk throughput regressed too far vs raw wire speed: v42={:.2}s vs raw={:.2}s",
+        v42_secs,
+        raw_secs
+    );
+}
