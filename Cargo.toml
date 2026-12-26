@@ -2,7 +2,7 @@
 name = "modem-tun"
 version = "0.1.0"
 edition = "2021"
-description = "IP-over-Audio acoustic/virtual dial-up modem demo for macOS (utun + CPFSK + BlackHole + Dear ImGui)"
+description = "Cross-platform IP-over-Audio dial-up & wideband modem (Bell 103..V.32, V.X1, V.X2, GUI + Headless)"
 
 [dependencies]
 # CLI and logging

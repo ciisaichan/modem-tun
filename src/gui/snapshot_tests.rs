@@ -2,10 +2,10 @@
 
 use super::*;
 use std::path::PathBuf;
-use crate::config::{AppConfig, CliArgs, DuplexMode, ModemPreset};
+use crate::config::{AppConfig, CliArgs, DuplexMode, ModemPreset, NodeRole};
 use clap::Parser;
 use crate::dsp::SAMPLE_RATE;
-use crate::gui::dashboard::LayoutPreset;
+use crate::gui::dashboard::{ControlTab, LayoutPreset};
 use crate::telemetry::{ConstellationPoint, LinkState};
 use std::path::Path;
 
@@ -509,6 +509,89 @@ fn dump_ui_snapshots_when_requested() {
         900,
         &dir_path.join("13_channel_diag_sra.png"),
     );
+
+    // (a) Default Modem tab with auto-Virtual-Wire notice banner visible.
+    {
+        let mut vw_engine = build_populated_engine(ModemPreset::V29_9600, DuplexMode::StereoSplit);
+        vw_engine.config.virtual_wire = true;
+        vw_engine.auto_virtual_wire_notice = Some(
+            "No virtual audio cable detected (BlackHole / VB-Cable / null-sink); using built-in Virtual Wire."
+                .to_string(),
+        );
+        let mut vw_state = DashboardState::default();
+        vw_state.requested_control_tab = Some(ControlTab::Modem);
+        render_dashboard_to_png(
+            &mut vw_engine,
+            &mut vw_state,
+            1420,
+            900,
+            &dir_path.join("14_modem_tab_auto_vw_notice.png"),
+        );
+    }
+
+    // (b) Net & Link tab in Loopback mode (with Node A & Node B IPv4 pairs + MTU + V.42/SRA + S11/S7).
+    {
+        let mut lb_engine = build_populated_engine(ModemPreset::Vx2HyperOfdm, DuplexMode::StereoSplit);
+        lb_engine.config.virtual_wire = true;
+        lb_engine.config.mtu = 1500;
+        let mut lb_state = DashboardState::default();
+        lb_state.fft_voiceband_zoom = false;
+        lb_state.requested_control_tab = Some(ControlTab::NetAndLink);
+        render_dashboard_to_png(
+            &mut lb_engine,
+            &mut lb_state,
+            1420,
+            900,
+            &dir_path.join("15_net_link_tab_loopback.png"),
+        );
+    }
+
+    // (c) Net & Link tab in Node (Answerer) mode (Role selector, Local/Peer IPs, Node B hidden).
+    {
+        let mut node_engine = build_populated_engine(ModemPreset::V22bis, DuplexMode::FddMono);
+        node_engine.config.is_loopback = false;
+        node_engine.config.node_role = NodeRole::Answerer;
+        node_engine.config.local_ip = "10.66.0.2".to_string();
+        node_engine.config.peer_ip = "10.66.0.1".to_string();
+        node_engine.config.no_tun = false;
+        node_engine.config.virtual_wire = false;
+        node_engine.apply_topology_change();
+        node_engine.telemetry.set_link_state(LinkState::Online);
+        let spec_v22 = node_engine.visual_spec(true);
+        let mut v22_pts = Vec::new();
+        for (i, &(tx, ty, _)) in spec_v22.constellation_targets.iter().enumerate() {
+            for k in 0..8 {
+                let j1 = ((i * 7 + k * 13) % 11) as f32 * 0.006 - 0.03;
+                let j2 = ((i * 11 + k * 5) % 11) as f32 * 0.006 - 0.03;
+                v22_pts.push(ConstellationPoint {
+                    x: tx + j1,
+                    y: ty + j2,
+                    symbol: (i % 16) as u8,
+                    evm: (j1.hypot(j2) * 1.4).min(0.25),
+                });
+            }
+        }
+        node_engine.telemetry.update_node(false, |n| {
+            n.interface_name = "utun5".to_string();
+            n.carrier_detect = true;
+            n.tx_bps = 2400.0;
+            n.rx_bps = 2400.0;
+            n.sync_locks = 18;
+            n.record_tx(576);
+            n.record_rx_ok(576);
+            n.push_constellation(&v22_pts);
+        });
+        let mut node_state = DashboardState::default();
+        node_state.show_node_b = false;
+        node_state.requested_control_tab = Some(ControlTab::NetAndLink);
+        render_dashboard_to_png(
+            &mut node_engine,
+            &mut node_state,
+            1420,
+            900,
+            &dir_path.join("16_net_link_tab_node_answerer.png"),
+        );
+    }
 }
 
 #[test]
@@ -558,20 +641,32 @@ fn measure_window_scrolls(
 #[test]
 fn default_layout_has_no_unintended_scrollbars() {
     let cases = [
-        ("1420x900 RealAudio V29 Stereo", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false),
-        ("1420x900 RealAudio VX1 HalfDuplex", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, false, false),
-        ("1420x900 VirtualWire V29 Stereo", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false),
-        ("1420x900 VirtualWire VX1 HalfDuplex+Echo", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true),
-        ("1420x900 VirtualWire V21 FddMono+Echo", 1420, 900, ModemPreset::V21, DuplexMode::FddMono, true, true),
-        ("1280x800 RealAudio V29 Stereo (Laptop)", 1280, 800, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false),
-        ("1280x800 VirtualWire VX1 HalfDuplex+Echo", 1280, 800, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true),
+        ("1420x900 RealAudio V29 Stereo", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false, false),
+        ("1420x900 RealAudio VX1 HalfDuplex", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, false, false, false),
+        ("1420x900 VirtualWire V29 Stereo", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false, false),
+        ("1420x900 VirtualWire V29 + AutoNotice", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false, true),
+        ("1420x900 VirtualWire VX1 HalfDuplex+Echo+AutoNotice", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true, true),
+        ("1420x900 VirtualWire V21 FddMono+Echo", 1420, 900, ModemPreset::V21, DuplexMode::FddMono, true, true, false),
+        ("1280x800 RealAudio V29 Stereo (Laptop)", 1280, 800, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false, false),
+        ("1280x800 RealAudio VX1 HalfDuplex (Laptop)", 1280, 800, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, false, false, false),
+        ("1280x800 VirtualWire V29 + AutoNotice (Laptop)", 1280, 800, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false, true),
+        ("1280x800 VirtualWire VX1 HalfDuplex+Echo+AutoNotice (Laptop)", 1280, 800, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true, true),
     ];
 
     let mut failures = Vec::new();
-    for (label, w, h, preset, duplex, vwire, room_echo) in cases {
+    for (label, w, h, preset, duplex, vwire, room_echo, auto_notice) in cases {
         let mut engine = build_populated_engine(preset, duplex);
         engine.config.virtual_wire = vwire;
+        engine.config.room_echo_enabled = room_echo;
         engine.audio_params.set_room_echo_enabled(room_echo);
+        engine.auto_virtual_wire_notice = if auto_notice {
+            Some(
+                "No virtual audio cable detected (BlackHole / VB-Cable / null-sink); using built-in Virtual Wire."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         let mut state = DashboardState::default();
         let scrolls = measure_window_scrolls(&mut engine, &mut state, w, h);
         for (win, sx, sy) in scrolls {
@@ -583,7 +678,7 @@ fn default_layout_has_no_unintended_scrollbars() {
         }
     }
 
-    // Also audit optional windows (Channel Diag with AEC IR, AT Terminal, About, Signal Focus layout).
+    // Also audit optional windows (Channel Diag with AEC IR, AT Terminal, About, Help, Signal Focus layout).
     {
         let mut engine = build_populated_engine(ModemPreset::Vx2HyperOfdm, DuplexMode::AecFullDuplexMono);
         engine.config.virtual_wire = false;
@@ -599,10 +694,11 @@ fn default_layout_has_no_unintended_scrollbars() {
         state.show_at_terminal = true;
         state.show_logs = false;
         state.show_about = true;
+        state.show_help = true;
         let scrolls = measure_window_scrolls(&mut engine, &mut state, 1420, 900);
         for (win, sx, sy) in scrolls {
             if sx > 0.5 || sy > 0.5 {
-                let msg = format!("[1420x900 Diag+AT+About] window '{}' has scrollbar: scroll_max=({:.1}, {:.1})", win, sx, sy);
+                let msg = format!("[1420x900 Diag+AT+About+Help] window '{}' has scrollbar: scroll_max=({:.1}, {:.1})", win, sx, sy);
                 println!("OVERFLOW: {}", msg);
                 failures.push(msg);
             }
@@ -628,4 +724,222 @@ fn default_layout_has_no_unintended_scrollbars() {
         "Detected unintended scrollbars in default layouts:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn control_net_link_tab_has_no_unintended_scrollbars() {
+    let cases = [
+        ("1420x900 Net&Link Loopback", 1420, 900, ModemPreset::Vx2HyperOfdm, true, NodeRole::Caller, false, false),
+        ("1420x900 Net&Link Loopback+AutoNotice", 1420, 900, ModemPreset::Vx2HyperOfdm, true, NodeRole::Caller, true, false),
+        ("1420x900 Net&Link Node Caller", 1420, 900, ModemPreset::Vx2HyperOfdm, false, NodeRole::Caller, false, false),
+        ("1420x900 Net&Link Node Answerer+BadIP", 1420, 900, ModemPreset::Vx2HyperOfdm, false, NodeRole::Answerer, true, true),
+        ("1280x800 Net&Link Loopback (Laptop)", 1280, 800, ModemPreset::V29_9600, true, NodeRole::Caller, false, false),
+        ("1280x800 Net&Link Loopback+AutoNotice (Laptop)", 1280, 800, ModemPreset::V29_9600, true, NodeRole::Caller, true, false),
+        ("1280x800 Net&Link Node Caller (Laptop)", 1280, 800, ModemPreset::V29_9600, false, NodeRole::Caller, false, false),
+        ("1280x800 Net&Link Node Answerer+AutoNotice+BadIP (Laptop)", 1280, 800, ModemPreset::V29_9600, false, NodeRole::Answerer, true, true),
+    ];
+
+    let mut failures = Vec::new();
+    for (label, w, h, preset, is_loopback, role, auto_notice, bad_ip) in cases {
+        let mut engine = build_populated_engine(preset, DuplexMode::StereoSplit);
+        engine.config.is_loopback = is_loopback;
+        engine.config.node_role = role;
+        engine.config.virtual_wire = auto_notice;
+        engine.config.no_tun = false;
+        if !is_loopback && role == NodeRole::Answerer {
+            engine.config.local_ip = "10.66.0.2".to_string();
+            engine.config.peer_ip = "10.66.0.1".to_string();
+        }
+        if bad_ip {
+            engine.config.peer_ip = engine.config.local_ip.clone();
+        }
+        engine.auto_virtual_wire_notice = if auto_notice {
+            Some(
+                "No virtual audio cable detected (BlackHole / VB-Cable / null-sink); using built-in Virtual Wire."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        engine.apply_topology_change();
+
+        let mut state = DashboardState::default();
+        state.fft_voiceband_zoom = !preset.is_wideband();
+        state.show_node_b = is_loopback;
+        state.requested_control_tab = Some(ControlTab::NetAndLink);
+        let scrolls = measure_window_scrolls(&mut engine, &mut state, w, h);
+        for (win, sx, sy) in scrolls {
+            if sx > 0.5 || sy > 0.5 {
+                let msg = format!(
+                    "[{}] window '{}' has scrollbar: scroll_max=({:.1}, {:.1})",
+                    label, win, sx, sy
+                );
+                println!("OVERFLOW: {}", msg);
+                failures.push(msg);
+            }
+        }
+    }
+
+    // Verify running state (HANG UP + Test / Burst x4 / Redial + AutoNotice) at tight 1280x800 on BOTH tabs.
+    for (tab_lbl, tab) in [
+        ("1280x800 Running Modem+HalfDuplex+Echo+AutoNotice", ControlTab::Modem),
+        ("1280x800 Running Net&Link+Loopback+AutoNotice", ControlTab::NetAndLink),
+    ] {
+        let mut engine = build_populated_engine(ModemPreset::V29_9600, DuplexMode::HalfDuplexMono);
+        engine.config.virtual_wire = true;
+        engine.config.no_tun = true;
+        engine.config.handshake_style = crate::config::HandshakeStyle::Off;
+        engine.config.room_echo_enabled = true;
+        engine.audio_params.set_room_echo_enabled(true);
+        engine.auto_virtual_wire_notice = Some(
+            "No virtual audio cable detected (BlackHole / VB-Cable / null-sink); using built-in Virtual Wire."
+                .to_string(),
+        );
+        engine.connect().expect("virtual wire dry-run connect");
+        let mut state = DashboardState::default();
+        state.requested_control_tab = Some(tab);
+        let scrolls = measure_window_scrolls(&mut engine, &mut state, 1280, 800);
+        engine.hang_up();
+        for (win, sx, sy) in scrolls {
+            if sx > 0.5 || sy > 0.5 {
+                let msg = format!(
+                    "[{}] window '{}' has scrollbar: scroll_max=({:.1}, {:.1})",
+                    tab_lbl, win, sx, sy
+                );
+                println!("OVERFLOW: {}", msg);
+                failures.push(msg);
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Detected unintended scrollbars in Net & Link tab:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn topology_switch_loopback_to_node_and_back_updates_windows() {
+    let _imgui_guard = crate::gui::IMGUI_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut imgui = Context::create();
+    imgui.set_ini_filename(None);
+    {
+        let io = imgui.io_mut();
+        io.config_flags |= ConfigFlags::DOCKING_ENABLE;
+        io.config_docking_with_shift = false;
+        io.config_docking_always_tab_bar = false;
+        io.display_size = [1420.0, 900.0];
+        io.display_framebuffer_scale = [1.0, 1.0];
+    }
+    apply_el_amber_theme(imgui.style_mut());
+    let _ = configure_fonts(&mut imgui, None, false, 1.0);
+    let _ = imgui.fonts().build_rgba32_texture();
+
+    let mut engine = build_populated_engine(ModemPreset::V29_9600, DuplexMode::StereoSplit);
+    let mut state = DashboardState::default();
+    state.requested_control_tab = Some(ControlTab::NetAndLink);
+
+    let mut step_frames = |eng: &mut ModemEngine, st: &mut DashboardState| {
+        for _ in 0..4 {
+            imgui
+                .io_mut()
+                .update_delta_time(std::time::Duration::from_millis(16));
+            let ui = imgui.frame();
+            render_dashboard(ui, eng, st);
+            let _ = imgui.render();
+        }
+        st.test_window_scroll_max.clone()
+    };
+
+    // 1. Start in Loopback: Node A (Caller) and Node B (Answerer) both visible and docked cleanly.
+    let s1 = step_frames(&mut engine, &mut state);
+    assert!(
+        s1.iter().any(|(w, _, _)| *w == "Node A (Caller)###node_a"),
+        "Expected Loopback Node A title, got: {:?}",
+        s1
+    );
+    assert!(
+        s1.iter().any(|(w, _, _)| *w == "Node B (Answerer)###node_b"),
+        "Expected Loopback Node B visible, got: {:?}",
+        s1
+    );
+    for (win, sx, sy) in &s1 {
+        assert!(
+            *sx <= 0.5 && *sy <= 0.5,
+            "Unexpected scrollbar in Loopback phase for '{}': ({:.1}, {:.1})",
+            win,
+            sx,
+            sy
+        );
+    }
+
+    // 2. Switch live to Node (Answerer): Node A title becomes Local (Answerer), Node B hidden.
+    engine.config.is_loopback = false;
+    engine.config.node_role = NodeRole::Answerer;
+    engine.config.local_ip = "10.66.0.2".to_string();
+    engine.config.peer_ip = "10.66.0.1".to_string();
+    state.show_node_b = false;
+    engine.apply_topology_change();
+
+    let s2 = step_frames(&mut engine, &mut state);
+    assert!(
+        s2.iter().any(|(w, _, _)| *w == "Local (Answerer)###node_a"),
+        "Expected Node Answerer title, got: {:?}",
+        s2
+    );
+    assert!(
+        !s2.iter().any(|(w, _, _)| *w == "Node B (Answerer)###node_b"),
+        "Expected Node B hidden in Node mode, got: {:?}",
+        s2
+    );
+    for (win, sx, sy) in &s2 {
+        assert!(
+            *sx <= 0.5 && *sy <= 0.5,
+            "Unexpected scrollbar in Node (Answerer) phase for '{}': ({:.1}, {:.1})",
+            win,
+            sx,
+            sy
+        );
+    }
+
+    // 3. Switch live to Node (Caller) to verify Caller title as well.
+    engine.config.node_role = NodeRole::Caller;
+    engine.config.local_ip = "10.66.0.1".to_string();
+    engine.config.peer_ip = "10.66.0.2".to_string();
+    engine.apply_topology_change();
+    let s3 = step_frames(&mut engine, &mut state);
+    assert!(
+        s3.iter().any(|(w, _, _)| *w == "Local (Caller)###node_a"),
+        "Expected Node Caller title, got: {:?}",
+        s3
+    );
+
+    // 4. Switch live back to Loopback: Node A title restores, Node B re-appears cleanly docked.
+    engine.config.is_loopback = true;
+    state.show_node_b = true;
+    engine.apply_topology_change();
+
+    let s4 = step_frames(&mut engine, &mut state);
+    assert!(
+        s4.iter().any(|(w, _, _)| *w == "Node A (Caller)###node_a"),
+        "Expected restored Loopback Node A title, got: {:?}",
+        s4
+    );
+    assert!(
+        s4.iter().any(|(w, _, _)| *w == "Node B (Answerer)###node_b"),
+        "Expected restored Loopback Node B visible, got: {:?}",
+        s4
+    );
+    for (win, sx, sy) in &s4 {
+        assert!(
+            *sx <= 0.5 && *sy <= 0.5,
+            "Unexpected scrollbar after switching back to Loopback for '{}': ({:.1}, {:.1})",
+            win,
+            sx,
+            sy
+        );
+    }
 }

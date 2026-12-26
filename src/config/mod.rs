@@ -7,19 +7,24 @@ pub use self::preset::ModemPreset;
 pub use self::profiles::{LdpcRate, Vx1Tier, Vx2Profile, VX2_PILOT_BINS, VX2_SUBBANDS};
 
 use clap::{Parser, Subcommand, ValueEnum};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-/// Command-line interface for the `modem-tun` IP-over-Audio dial-up demo.
+/// Command-line interface for the `modem-tun` cross-platform IP-over-Audio modem.
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "modem-tun",
     version,
-    about = "Cross-platform IP-over-Audio dial-up & wideband modem (Bell 103 / V.21 / Bell 202 / V.22 / V.22bis / V.29 / V.32 / V.X1 HyperBand)"
+    about = "Cross-platform IP-over-Audio dial-up & wideband modem (Bell 103..V.32, V.X1 HyperBand, V.X2 HyperOFDM, AEC; GUI default + --headless)"
 )]
 pub struct CliArgs {
-    /// Operating topology (defaults to single-Mac loopback when omitted).
+    /// Operating topology (defaults to dual-TUN loopback when omitted).
     #[command(subcommand)]
     pub command: Option<ModeCommand>,
+
+    /// List available audio output, input, and duplex devices and exit.
+    #[arg(long, default_value_t = false, global = true)]
+    pub list_devices: bool,
 
     /// Authentic Bell / ITU-T modulation standard preset.
     #[arg(long, value_enum, default_value_t = ModemPreset::V29_9600, global = true)]
@@ -49,6 +54,10 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, global = true)]
     pub rx_agc: bool,
 
+    /// Disable RX automatic gain control (overrides default-on AGC in Node mode).
+    #[arg(long, default_value_t = false, global = true)]
+    pub no_rx_agc: bool,
+
     /// Acoustic echo-blanking tail holdoff in milliseconds for Half-Duplex Mono mode (`50..=600`).
     #[arg(long, default_value_t = 260, global = true)]
     pub echo_blank_ms: u32,
@@ -69,7 +78,7 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, global = true)]
     pub no_handshake: bool,
 
-    /// Use the in-memory 48 kHz Virtual Wire channel simulator instead of CoreAudio hardware.
+    /// Use the in-memory 48 kHz Virtual Wire channel simulator instead of host OS audio hardware.
     #[arg(long, default_value_t = false, global = true)]
     pub virtual_wire: bool,
 
@@ -81,21 +90,41 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, global = true)]
     pub pstn_filter: bool,
 
-    /// Dry-run without creating macOS utun interfaces (usable without sudo).
+    /// Enable simulated multi-tap acoustic room echo in Virtual Wire mono mode (for AEC testing).
+    #[arg(long, default_value_t = false, global = true)]
+    pub room_echo: bool,
+
+    /// Simulated room echo bulk delay in milliseconds (`0.0..=80.0`) when `--room-echo` is enabled.
+    #[arg(long, default_value_t = 18.0, global = true)]
+    pub room_echo_delay_ms: f32,
+
+    /// Dry-run without creating virtual TUN interfaces (usable without elevated privileges).
     #[arg(long, default_value_t = false, global = true)]
     pub no_tun: bool,
 
-    /// Disable the macOS multicast/non-unicast IPv4 filter on utun interfaces.
+    /// Disable the multicast/non-unicast IPv4 filter on virtual TUN interfaces.
     #[arg(long, default_value_t = false, global = true)]
     pub no_filter: bool,
 
-    /// MTU configured on utun interfaces (576 recommended for dial-up responsiveness).
+    /// MTU configured on virtual TUN interfaces (576 recommended for dial-up responsiveness).
     #[arg(long, default_value_t = 576, global = true)]
     pub mtu: u16,
 
-    /// Run without opening the Dear ImGui window (logs telemetry to stdout).
+    /// Run without opening the Dear ImGui GUI window (logs telemetry and accepts AT/control commands on stdin).
     #[arg(long, default_value_t = false, global = true)]
     pub headless: bool,
+
+    /// Periodic status log interval in seconds for `--headless` mode (`0` disables periodic status lines).
+    #[arg(long, default_value_t = 5, global = true)]
+    pub stats_interval: u64,
+
+    /// Automatically redial after `NO CARRIER` in `--headless` mode.
+    #[arg(long, default_value_t = false, global = true)]
+    pub auto_redial: bool,
+
+    /// Disable interactive stdin AT/control console in `--headless` mode.
+    #[arg(long, default_value_t = false, global = true)]
+    pub no_stdin: bool,
 
     /// Optional TrueType/OpenType font file merged as a fallback into ImGui's default font.
     #[arg(long, global = true)]
@@ -117,6 +146,14 @@ pub struct CliArgs {
     #[arg(long, default_value = "1145141919", global = true)]
     pub dial_number: String,
 
+    /// Hayes S11 register: DTMF dial tone duration in milliseconds (`40..=200`).
+    #[arg(long, default_value_t = 68, global = true)]
+    pub dtmf_ms: u32,
+
+    /// Hayes S7 register: wait time for carrier after dialing in seconds (`3..=90`).
+    #[arg(long, default_value_t = 15, global = true)]
+    pub carrier_wait_secs: u32,
+
     /// Disable ITU-T V.42 LAPM link-layer ARQ error control (equivalent to `AT&Q0`).
     #[arg(long, default_value_t = false, global = true)]
     pub no_v42: bool,
@@ -132,19 +169,35 @@ pub struct CliArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ModeCommand {
-    /// Single-Mac dual-utun loopback over BlackHole 2ch (Node A <-> Node B with Loopback NAT).
-    Loopback,
+    /// Single-host dual-TUN loopback over a virtual audio cable or Virtual Wire (Node A <-> Node B with Loopback NAT).
+    Loopback {
+        /// Local IPv4 address assigned to Node A's virtual TUN interface (default `10.66.0.1`).
+        #[arg(long)]
+        local_ip: Option<String>,
+
+        /// Peer IPv4 address routed through Node A's virtual TUN interface (default `10.66.0.2`).
+        #[arg(long)]
+        peer_ip: Option<String>,
+
+        /// Local IPv4 address assigned to Node B's virtual TUN interface (default `10.66.1.1`).
+        #[arg(long)]
+        node_b_local_ip: Option<String>,
+
+        /// Peer IPv4 address routed through Node B's virtual TUN interface (default `10.66.1.2`).
+        #[arg(long)]
+        node_b_peer_ip: Option<String>,
+    },
     /// Independent single-endpoint mode for two-machine or multi-process operation.
     Node {
         /// Endpoint role (determines stereo channel and FDD frequency band).
         #[arg(long, value_enum, default_value_t = NodeRole::Caller)]
         role: NodeRole,
 
-        /// Local IPv4 address assigned to this node's utun interface.
+        /// Local IPv4 address assigned to this node's virtual TUN interface.
         #[arg(long)]
         local_ip: Option<String>,
 
-        /// Peer IPv4 address routed through this node's utun interface.
+        /// Peer IPv4 address routed through this node's virtual TUN interface.
         #[arg(long)]
         peer_ip: Option<String>,
     },
@@ -257,6 +310,16 @@ impl HandshakeStyle {
     }
 }
 
+/// Parsed & validated TUN IPv4 / MTU configuration ready for interface creation and Loopback NAT.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedNetworkConfig {
+    pub a_local: Ipv4Addr,
+    pub a_peer: Ipv4Addr,
+    pub b_local: Ipv4Addr,
+    pub b_peer: Ipv4Addr,
+    pub mtu: u16,
+}
+
 /// Normalized runtime configuration passed to the modem engine and GUI.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -264,10 +327,13 @@ pub struct AppConfig {
     pub node_role: NodeRole,
     pub local_ip: String,
     pub peer_ip: String,
+    pub node_b_local_ip: String,
+    pub node_b_peer_ip: String,
     pub preset: ModemPreset,
     pub duplex: DuplexMode,
     pub preferred_output_device: Option<String>,
     pub preferred_input_device: Option<String>,
+    pub explicit_audio_selection: bool,
     pub monitor_enabled: bool,
     pub monitor_volume: f32,
     pub rx_gain: f32,
@@ -277,10 +343,15 @@ pub struct AppConfig {
     pub virtual_wire: bool,
     pub snr_db: f32,
     pub pstn_filter: bool,
+    pub room_echo_enabled: bool,
+    pub room_echo_delay_ms: f32,
     pub no_tun: bool,
     pub filter_multicast: bool,
     pub mtu: u16,
     pub headless: bool,
+    pub stats_interval_secs: u64,
+    pub auto_redial: bool,
+    pub headless_stdin: bool,
     pub fallback_font: Option<PathBuf>,
     pub system_font_fallback: bool,
     pub auto_connect: bool,
@@ -298,32 +369,67 @@ pub struct AppConfig {
     pub sra_enabled: bool,
 }
 
+fn parse_valid_unicast_ipv4(label: &str, raw: &str) -> Result<Ipv4Addr, String> {
+    let trimmed = raw.trim();
+    let ip: Ipv4Addr = trimmed
+        .parse()
+        .map_err(|_| format!("Invalid {} '{}': expected IPv4 address", label, trimmed))?;
+    if ip.is_unspecified() {
+        return Err(format!("{} cannot be 0.0.0.0 (unspecified)", label));
+    }
+    if ip.is_broadcast() {
+        return Err(format!("{} cannot be 255.255.255.255 (broadcast)", label));
+    }
+    if ip.is_multicast() {
+        return Err(format!("{} '{}' cannot be a multicast address", label, ip));
+    }
+    Ok(ip)
+}
+
 impl AppConfig {
     pub fn from_cli(cli: CliArgs) -> Self {
-        let (is_loopback, node_role, local_ip, peer_ip) = match cli.command {
-            None | Some(ModeCommand::Loopback) => (
-                true,
-                NodeRole::Caller,
-                "10.66.0.1".to_string(),
-                "10.66.0.2".to_string(),
-            ),
-            Some(ModeCommand::Node {
-                role,
-                local_ip,
-                peer_ip,
-            }) => {
-                let (def_local, def_peer) = match role {
-                    NodeRole::Caller => ("10.66.0.1", "10.66.0.2"),
-                    NodeRole::Answerer => ("10.66.0.2", "10.66.0.1"),
-                };
-                (
-                    false,
+        let (is_loopback, node_role, local_ip, peer_ip, node_b_local_ip, node_b_peer_ip) =
+            match cli.command {
+                None => (
+                    true,
+                    NodeRole::Caller,
+                    "10.66.0.1".to_string(),
+                    "10.66.0.2".to_string(),
+                    "10.66.1.1".to_string(),
+                    "10.66.1.2".to_string(),
+                ),
+                Some(ModeCommand::Loopback {
+                    local_ip,
+                    peer_ip,
+                    node_b_local_ip,
+                    node_b_peer_ip,
+                }) => (
+                    true,
+                    NodeRole::Caller,
+                    local_ip.unwrap_or_else(|| "10.66.0.1".to_string()),
+                    peer_ip.unwrap_or_else(|| "10.66.0.2".to_string()),
+                    node_b_local_ip.unwrap_or_else(|| "10.66.1.1".to_string()),
+                    node_b_peer_ip.unwrap_or_else(|| "10.66.1.2".to_string()),
+                ),
+                Some(ModeCommand::Node {
                     role,
-                    local_ip.unwrap_or_else(|| def_local.to_string()),
-                    peer_ip.unwrap_or_else(|| def_peer.to_string()),
-                )
-            }
-        };
+                    local_ip,
+                    peer_ip,
+                }) => {
+                    let (def_local, def_peer) = match role {
+                        NodeRole::Caller => ("10.66.0.1", "10.66.0.2"),
+                        NodeRole::Answerer => ("10.66.0.2", "10.66.0.1"),
+                    };
+                    (
+                        false,
+                        role,
+                        local_ip.unwrap_or_else(|| def_local.to_string()),
+                        peer_ip.unwrap_or_else(|| def_peer.to_string()),
+                        "10.66.1.1".to_string(),
+                        "10.66.1.2".to_string(),
+                    )
+                }
+            };
 
         let duplex = cli.duplex.normalize_for_preset(cli.preset);
 
@@ -333,6 +439,11 @@ impl AppConfig {
             cli.handshake_style
         };
 
+        let explicit_audio_selection = cli.virtual_wire
+            || cli.device.is_some()
+            || cli.output_device.is_some()
+            || cli.input_device.is_some();
+
         let preferred_output_device = cli.output_device.or_else(|| cli.device.clone());
         let preferred_input_device = cli.input_device.or(cli.device);
 
@@ -341,32 +452,288 @@ impl AppConfig {
             node_role,
             local_ip,
             peer_ip,
+            node_b_local_ip,
+            node_b_peer_ip,
             preset: cli.preset,
             duplex,
             preferred_output_device,
             preferred_input_device,
+            explicit_audio_selection,
             monitor_enabled: cli.monitor,
             monitor_volume: cli.monitor_volume.clamp(0.0, 1.0),
             rx_gain: cli.rx_gain.clamp(0.25, 8.0),
-            rx_agc: cli.rx_agc || !is_loopback,
+            rx_agc: if cli.no_rx_agc {
+                false
+            } else {
+                cli.rx_agc || !is_loopback
+            },
             echo_blank_ms: cli.echo_blank_ms.clamp(50, 600),
             handshake_style,
             virtual_wire: cli.virtual_wire,
             snr_db: cli.snr_db.clamp(0.0, 60.0),
             pstn_filter: cli.pstn_filter,
+            room_echo_enabled: cli.room_echo,
+            room_echo_delay_ms: cli.room_echo_delay_ms.clamp(0.0, 80.0),
             no_tun: cli.no_tun,
             filter_multicast: !cli.no_filter,
             mtu: cli.mtu.clamp(256, 1500),
             headless: cli.headless,
+            stats_interval_secs: cli.stats_interval,
+            auto_redial: cli.auto_redial,
+            headless_stdin: !cli.no_stdin,
             fallback_font: cli.fallback_font,
             system_font_fallback: !cli.no_system_font_fallback || cli.system_font_fallback,
             auto_connect: cli.auto_connect || cli.headless,
             dial_number: cli.dial_number,
-            dtmf_duration_ms: 68,
-            carrier_wait_secs: 15,
+            dtmf_duration_ms: cli.dtmf_ms.clamp(40, 200),
+            carrier_wait_secs: cli.carrier_wait_secs.clamp(3, 90),
             v42_enabled: !cli.no_v42,
             v42bis_enabled: !cli.no_v42bis,
             sra_enabled: !cli.no_sra,
         }
+    }
+
+    /// Validate configured IPv4 addresses and MTU bounds before opening TUN interfaces or dialing.
+    pub fn validate_network(&self) -> Result<ValidatedNetworkConfig, String> {
+        if !(256..=1500).contains(&self.mtu) {
+            return Err(format!("MTU {} out of valid range (256..=1500)", self.mtu));
+        }
+
+        let a_local_label = if self.is_loopback {
+            "Node A local IP"
+        } else {
+            "Local IP"
+        };
+        let a_peer_label = if self.is_loopback {
+            "Node A peer IP"
+        } else {
+            "Peer IP"
+        };
+
+        let a_local = parse_valid_unicast_ipv4(a_local_label, &self.local_ip)?;
+        let a_peer = parse_valid_unicast_ipv4(a_peer_label, &self.peer_ip)?;
+        if a_local == a_peer {
+            return Err(format!(
+                "{} and {} must differ ({})",
+                a_local_label, a_peer_label, a_local
+            ));
+        }
+
+        if self.is_loopback {
+            let b_local = parse_valid_unicast_ipv4("Node B local IP", &self.node_b_local_ip)?;
+            let b_peer = parse_valid_unicast_ipv4("Node B peer IP", &self.node_b_peer_ip)?;
+            if b_local == b_peer {
+                return Err(format!(
+                    "Node B local IP and Node B peer IP must differ ({})",
+                    b_local
+                ));
+            }
+            if b_local == a_local
+                || b_local == a_peer
+                || b_peer == a_local
+                || b_peer == a_peer
+            {
+                return Err(
+                    "Loopback Node A and Node B IPv4 addresses must not overlap".to_string(),
+                );
+            }
+            Ok(ValidatedNetworkConfig {
+                a_local,
+                a_peer,
+                b_local,
+                b_peer,
+                mtu: self.mtu,
+            })
+        } else {
+            let b_local = parse_valid_unicast_ipv4("Node B local IP", &self.node_b_local_ip)
+                .unwrap_or(Ipv4Addr::new(10, 66, 1, 1));
+            let b_peer = parse_valid_unicast_ipv4("Node B peer IP", &self.node_b_peer_ip)
+                .unwrap_or(Ipv4Addr::new(10, 66, 1, 2));
+            Ok(ValidatedNetworkConfig {
+                a_local,
+                a_peer,
+                b_local,
+                b_peer,
+                mtu: self.mtu,
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_default_is_gui_loopback() {
+        let cli = CliArgs::parse_from(["modem-tun"]);
+        assert!(!cli.list_devices);
+        assert!(!cli.headless);
+        assert!(!cli.room_echo);
+        assert_eq!(cli.room_echo_delay_ms, 18.0);
+        assert!(!cli.no_rx_agc);
+        assert_eq!(cli.dtmf_ms, 68);
+        assert_eq!(cli.carrier_wait_secs, 15);
+        assert_eq!(cli.stats_interval, 5);
+        assert!(!cli.auto_redial);
+        assert!(!cli.no_stdin);
+
+        let cfg = AppConfig::from_cli(cli);
+        assert!(cfg.is_loopback);
+        assert_eq!(cfg.node_role, NodeRole::Caller);
+        assert!(!cfg.headless);
+        assert!(!cfg.virtual_wire);
+        assert!(!cfg.explicit_audio_selection);
+        assert!(!cfg.rx_agc);
+        assert_eq!(cfg.local_ip, "10.66.0.1");
+        assert_eq!(cfg.peer_ip, "10.66.0.2");
+        assert_eq!(cfg.node_b_local_ip, "10.66.1.1");
+        assert_eq!(cfg.node_b_peer_ip, "10.66.1.2");
+        assert_eq!(cfg.mtu, 576);
+        assert_eq!(cfg.dtmf_duration_ms, 68);
+        assert_eq!(cfg.carrier_wait_secs, 15);
+        assert_eq!(cfg.stats_interval_secs, 5);
+        assert!(!cfg.auto_redial);
+        assert!(cfg.headless_stdin);
+        assert!(cfg.validate_network().is_ok());
+    }
+
+    #[test]
+    fn cli_parses_all_new_flags() {
+        let cli = CliArgs::parse_from([
+            "modem-tun",
+            "--list-devices",
+            "--headless",
+            "--virtual-wire",
+            "--room-echo",
+            "--room-echo-delay-ms",
+            "32.5",
+            "--no-rx-agc",
+            "--dtmf-ms",
+            "120",
+            "--carrier-wait-secs",
+            "45",
+            "--stats-interval",
+            "2",
+            "--auto-redial",
+            "--no-stdin",
+            "loopback",
+            "--local-ip",
+            "192.168.10.1",
+            "--peer-ip",
+            "192.168.10.2",
+            "--node-b-local-ip",
+            "192.168.20.1",
+            "--node-b-peer-ip",
+            "192.168.20.2",
+        ]);
+        assert!(cli.list_devices);
+
+        let cfg = AppConfig::from_cli(cli);
+        assert!(cfg.is_loopback);
+        assert!(cfg.headless);
+        assert!(cfg.auto_connect);
+        assert!(cfg.virtual_wire);
+        assert!(cfg.explicit_audio_selection);
+        assert!(cfg.room_echo_enabled);
+        assert!((cfg.room_echo_delay_ms - 32.5).abs() < 1e-4);
+        assert!(!cfg.rx_agc);
+        assert_eq!(cfg.dtmf_duration_ms, 120);
+        assert_eq!(cfg.carrier_wait_secs, 45);
+        assert_eq!(cfg.stats_interval_secs, 2);
+        assert!(cfg.auto_redial);
+        assert!(!cfg.headless_stdin);
+        assert_eq!(cfg.local_ip, "192.168.10.1");
+        assert_eq!(cfg.peer_ip, "192.168.10.2");
+        assert_eq!(cfg.node_b_local_ip, "192.168.20.1");
+        assert_eq!(cfg.node_b_peer_ip, "192.168.20.2");
+
+        let net = cfg.validate_network().expect("valid custom loopback IPs");
+        assert_eq!(net.a_local, Ipv4Addr::new(192, 168, 10, 1));
+        assert_eq!(net.a_peer, Ipv4Addr::new(192, 168, 10, 2));
+        assert_eq!(net.b_local, Ipv4Addr::new(192, 168, 20, 1));
+        assert_eq!(net.b_peer, Ipv4Addr::new(192, 168, 20, 2));
+        assert_eq!(net.mtu, 576);
+    }
+
+    #[test]
+    fn cli_node_no_rx_agc_and_clamping() {
+        let cli_default_node = CliArgs::parse_from(["modem-tun", "node", "--role", "answerer"]);
+        let cfg_default = AppConfig::from_cli(cli_default_node);
+        assert!(!cfg_default.is_loopback);
+        assert_eq!(cfg_default.node_role, NodeRole::Answerer);
+        assert!(cfg_default.rx_agc);
+        assert_eq!(cfg_default.local_ip, "10.66.0.2");
+        assert_eq!(cfg_default.peer_ip, "10.66.0.1");
+        assert!(!cfg_default.explicit_audio_selection);
+
+        let cli_clamped = CliArgs::parse_from([
+            "modem-tun",
+            "--no-rx-agc",
+            "--room-echo-delay-ms",
+            "250.0",
+            "--dtmf-ms",
+            "10",
+            "--carrier-wait-secs",
+            "500",
+            "--output-device",
+            "Speakers",
+            "node",
+        ]);
+        let cfg_clamped = AppConfig::from_cli(cli_clamped);
+        assert!(!cfg_clamped.rx_agc);
+        assert_eq!(cfg_clamped.room_echo_delay_ms, 80.0);
+        assert_eq!(cfg_clamped.dtmf_duration_ms, 40);
+        assert_eq!(cfg_clamped.carrier_wait_secs, 90);
+        assert!(cfg_clamped.explicit_audio_selection);
+    }
+
+    #[test]
+    fn validate_network_rejects_bad_and_colliding_ips() {
+        let base = AppConfig::from_cli(CliArgs::parse_from(["modem-tun"]));
+
+        // Unparseable IPv4.
+        let mut bad = base.clone();
+        bad.local_ip = "10.66.0.999".to_string();
+        assert!(bad.validate_network().is_err());
+
+        // Unspecified 0.0.0.0.
+        let mut unspec = base.clone();
+        unspec.peer_ip = "0.0.0.0".to_string();
+        assert!(unspec.validate_network().is_err());
+
+        // Broadcast 255.255.255.255.
+        let mut bcast = base.clone();
+        bcast.node_b_local_ip = "255.255.255.255".to_string();
+        assert!(bcast.validate_network().is_err());
+
+        // Self-loop a_local == a_peer.
+        let mut self_a = base.clone();
+        self_a.peer_ip = self_a.local_ip.clone();
+        assert!(self_a.validate_network().is_err());
+
+        // Self-loop b_local == b_peer.
+        let mut self_b = base.clone();
+        self_b.node_b_peer_ip = self_b.node_b_local_ip.clone();
+        assert!(self_b.validate_network().is_err());
+
+        // Overlap between Node A and Node B in Loopback mode.
+        let mut overlap = base.clone();
+        overlap.node_b_local_ip = overlap.peer_ip.clone();
+        assert!(overlap.validate_network().is_err());
+
+        // Overlap ignored in Node mode (only a_local / a_peer matter).
+        let mut node_cfg = overlap.clone();
+        node_cfg.is_loopback = false;
+        assert!(node_cfg.validate_network().is_ok());
+
+        // MTU out of bounds.
+        let mut low_mtu = base.clone();
+        low_mtu.mtu = 200;
+        assert!(low_mtu.validate_network().is_err());
+
+        let mut high_mtu = base;
+        high_mtu.mtu = 1501;
+        assert!(high_mtu.validate_network().is_err());
     }
 }

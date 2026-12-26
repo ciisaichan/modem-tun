@@ -35,9 +35,9 @@ use self::inspector::{
     render_at_terminal_content, render_logs_content, render_node_content, render_packets_content,
 };
 use self::layout::{
-    build_dock_layout, render_main_menu_bar, WIN_ABOUT, WIN_AT_TERMINAL, WIN_CHANNEL_DIAG,
-    WIN_CONSTELLATION, WIN_CONTROL, WIN_FFT, WIN_HELP, WIN_LEDS, WIN_LOGS, WIN_NODE_A, WIN_NODE_B,
-    WIN_OSC, WIN_PACKETS,
+    build_dock_layout, node_a_window_title, render_main_menu_bar, WIN_ABOUT, WIN_AT_TERMINAL,
+    WIN_CHANNEL_DIAG, WIN_CONSTELLATION, WIN_CONTROL, WIN_FFT, WIN_HELP, WIN_LEDS, WIN_LOGS,
+    WIN_NODE_B, WIN_OSC, WIN_PACKETS,
 };
 use self::plots::{
     render_constellation_content, render_fft_content, render_oscilloscope_content,
@@ -51,6 +51,12 @@ pub enum ConstellationSource {
     Both,
 }
 
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ControlTab {
+    Modem,
+    NetAndLink,
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TriggerSlope {
@@ -95,6 +101,8 @@ pub struct DashboardState {
     pub show_help: bool,
     pub show_about: bool,
     pub copied_hint: Option<(&'static str, Instant)>,
+    /// One-shot programmatic request to switch the active `Control` panel tab.
+    pub requested_control_tab: Option<ControlTab>,
     // Hayes / V.250 AT command terminal state.
     pub at: AtProcessor,
     pub at_input: String,
@@ -140,6 +148,7 @@ impl Default for DashboardState {
             show_help: false,
             show_about: false,
             copied_hint: None,
+            requested_control_tab: None,
             at: AtProcessor::new(DIAL_NUMBER, false, 0.18),
             at_input: String::with_capacity(128),
             at_history_cursor: None,
@@ -235,7 +244,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
     // Build initial tiled layout on first launch (when no ini existed) or when user resets layout.
     if !state.layout_initialized {
         state.layout_initialized = true;
-        build_dock_layout(dockspace_id, LayoutPreset::DefaultInstrument, snap.node_b.is_some());
+        build_dock_layout(dockspace_id, LayoutPreset::DefaultInstrument);
     } else if let Some(preset) = state.pending_layout_reset.take() {
         state.show_control = true;
         state.show_leds = true;
@@ -243,12 +252,12 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         state.show_fft = true;
         state.show_constellation = true;
         state.show_node_a = true;
-        state.show_node_b = true;
+        state.show_node_b = engine.config.is_loopback;
         state.show_packets = true;
         state.show_logs = true;
         state.show_at_terminal = false;
         state.show_channel_diag = false;
-        build_dock_layout(dockspace_id, preset, snap.node_b.is_some());
+        build_dock_layout(dockspace_id, preset);
     }
 
     // 3. Render every modular component as its own dockable Dear ImGui window.
@@ -297,11 +306,12 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         state.show_constellation = open;
     }
 
+    let node_a_title = node_a_window_title(engine.config.is_loopback, engine.config.node_role);
     if state.show_node_a {
         let mut open = state.show_node_a;
-        ui.window(WIN_NODE_A).opened(&mut open).build(|| {
+        ui.window(node_a_title).opened(&mut open).build(|| {
             render_node_content(ui, &snap.node_a, EL_BRIGHT);
-            record_test_scroll(ui, state, WIN_NODE_A);
+            record_test_scroll(ui, state, node_a_title);
         });
         state.show_node_a = open;
     }

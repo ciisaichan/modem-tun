@@ -13,8 +13,8 @@
 
 use std::net::Ipv4Addr;
 
-/// Address translation rule applied to an arriving IPv4 packet before `utun` injection.
-#[derive(Copy, Clone, Debug)]
+/// Address translation rule applied to an arriving IPv4 packet before virtual TUN injection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LoopbackNatRule {
     pub match_src: Ipv4Addr,
     pub match_dst: Ipv4Addr,
@@ -23,24 +23,54 @@ pub struct LoopbackNatRule {
 }
 
 impl LoopbackNatRule {
+    /// Construct the paired `(node_a_rx, node_b_rx)` stateless loopback NAT rules for arbitrary
+    /// Node A (`a_local -> a_peer`) and Node B (`b_local -> b_peer`) IPv4 pairs.
+    ///
+    /// - `node_b_rx` matches `a_local -> a_peer` and rewrites to `b_peer -> b_local`.
+    /// - `node_a_rx` matches `b_local -> b_peer` and rewrites to `a_peer -> a_local`.
+    pub fn pair(
+        a_local: Ipv4Addr,
+        a_peer: Ipv4Addr,
+        b_local: Ipv4Addr,
+        b_peer: Ipv4Addr,
+    ) -> (Self, Self) {
+        let node_a_rx = Self {
+            match_src: b_local,
+            match_dst: b_peer,
+            new_src: a_peer,
+            new_dst: a_local,
+        };
+        let node_b_rx = Self {
+            match_src: a_local,
+            match_dst: a_peer,
+            new_src: b_peer,
+            new_dst: b_local,
+        };
+        (node_a_rx, node_b_rx)
+    }
+
     /// Rewrite packet arriving at Node B (from Node A): `10.66.0.1->10.66.0.2` => `10.66.1.2->10.66.1.1`.
+    #[allow(dead_code)]
     pub fn for_node_b_rx() -> Self {
-        Self {
-            match_src: Ipv4Addr::new(10, 66, 0, 1),
-            match_dst: Ipv4Addr::new(10, 66, 0, 2),
-            new_src: Ipv4Addr::new(10, 66, 1, 2),
-            new_dst: Ipv4Addr::new(10, 66, 1, 1),
-        }
+        Self::pair(
+            Ipv4Addr::new(10, 66, 0, 1),
+            Ipv4Addr::new(10, 66, 0, 2),
+            Ipv4Addr::new(10, 66, 1, 1),
+            Ipv4Addr::new(10, 66, 1, 2),
+        )
+        .1
     }
 
     /// Rewrite packet arriving at Node A (from Node B): `10.66.1.1->10.66.1.2` => `10.66.0.2->10.66.0.1`.
+    #[allow(dead_code)]
     pub fn for_node_a_rx() -> Self {
-        Self {
-            match_src: Ipv4Addr::new(10, 66, 1, 1),
-            match_dst: Ipv4Addr::new(10, 66, 1, 2),
-            new_src: Ipv4Addr::new(10, 66, 0, 2),
-            new_dst: Ipv4Addr::new(10, 66, 0, 1),
-        }
+        Self::pair(
+            Ipv4Addr::new(10, 66, 0, 1),
+            Ipv4Addr::new(10, 66, 0, 2),
+            Ipv4Addr::new(10, 66, 1, 1),
+            Ipv4Addr::new(10, 66, 1, 2),
+        )
+        .0
     }
 
     /// Apply stateless NAT in place and update IPv4/TCP/UDP checksums if the packet matches.
@@ -237,5 +267,64 @@ mod tests {
             ),
             0
         );
+    }
+
+    fn build_ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+        let udp_len = (8 + payload.len()) as u16;
+        let total_len = 20 + udp_len;
+        let mut pkt = vec![0u8; total_len as usize];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17; // UDP
+        pkt[12..16].copy_from_slice(&src.octets());
+        pkt[16..20].copy_from_slice(&dst.octets());
+        let ip_csum = internet_checksum(&pkt[0..20]);
+        pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        pkt[20..22].copy_from_slice(&5000u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&5001u16.to_be_bytes());
+        pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+        pkt[28..].copy_from_slice(payload);
+        let udp_csum = transport_checksum(src, dst, 17, &pkt[20..]);
+        pkt[26..28].copy_from_slice(&udp_csum.to_be_bytes());
+        pkt
+    }
+
+    #[test]
+    fn custom_loopback_nat_rewrites_and_checksums_valid() {
+        let a_local = Ipv4Addr::new(192, 168, 50, 1);
+        let a_peer = Ipv4Addr::new(192, 168, 50, 2);
+        let b_local = Ipv4Addr::new(172, 20, 99, 10);
+        let b_peer = Ipv4Addr::new(172, 20, 99, 11);
+
+        let (node_a_rx, node_b_rx) = LoopbackNatRule::pair(a_local, a_peer, b_local, b_peer);
+
+        // Node A -> Node B TCP packet rewritten to b_peer -> b_local.
+        let mut tcp_pkt = build_ipv4_tcp(a_local, a_peer, b"CUSTOM-SUBNET-TCP");
+        assert!(node_b_rx.apply(&mut tcp_pkt));
+        assert_eq!(&tcp_pkt[12..16], &b_peer.octets());
+        assert_eq!(&tcp_pkt[16..20], &b_local.octets());
+        assert_eq!(internet_checksum(&tcp_pkt[0..20]), 0);
+        assert_eq!(transport_checksum(b_peer, b_local, 6, &tcp_pkt[20..]), 0);
+
+        // Node B -> Node A UDP reply rewritten to a_peer -> a_local.
+        let mut udp_pkt = build_ipv4_udp(b_local, b_peer, b"CUSTOM-SUBNET-UDP");
+        assert!(node_a_rx.apply(&mut udp_pkt));
+        assert_eq!(&udp_pkt[12..16], &a_peer.octets());
+        assert_eq!(&udp_pkt[16..20], &a_local.octets());
+        assert_eq!(internet_checksum(&udp_pkt[0..20]), 0);
+        assert_eq!(transport_checksum(a_peer, a_local, 17, &udp_pkt[20..]), 0);
+
+        // Non-matching subnet packet must be left untouched.
+        let mut unrelated = build_ipv4_tcp(
+            Ipv4Addr::new(10, 66, 0, 1),
+            Ipv4Addr::new(10, 66, 0, 2),
+            b"UNCHANGED",
+        );
+        let original = unrelated.clone();
+        assert!(!node_b_rx.apply(&mut unrelated));
+        assert!(!node_a_rx.apply(&mut unrelated));
+        assert_eq!(unrelated, original);
     }
 }

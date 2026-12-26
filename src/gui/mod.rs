@@ -11,7 +11,8 @@ pub(crate) static IMGUI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(
 #[path = "snapshot_tests.rs"]
 mod ui_snapshot_tests;
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +30,84 @@ use crate::gui::clipboard::SystemClipboard;
 use crate::gui::dashboard::{apply_el_amber_theme, render_dashboard, DashboardState};
 use crate::gui::fonts::configure_fonts;
 
-struct GpuImGuiState {
+/// Resolve a writable Dear ImGui docking layout `.ini` path:
+/// 1. If `./modem_tun_layout.ini` already exists in CWD, honor it (dev/portable override).
+/// 2. Otherwise store in the per-user config directory:
+///    - Unix/macOS: `$XDG_CONFIG_HOME/modem-tun/layout.ini` or `$HOME/.config/modem-tun/layout.ini`
+///    - Windows: `%APPDATA%\modem-tun\layout.ini`
+/// 3. Return `None` gracefully if no writable location is available.
+pub(crate) fn resolve_layout_ini_path() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME");
+    let home = std::env::var_os("HOME");
+    let appdata = std::env::var_os("APPDATA");
+    resolve_layout_ini_path_with(
+        cwd.as_deref(),
+        xdg.as_deref(),
+        home.as_deref(),
+        appdata.as_deref(),
+        cfg!(target_os = "windows"),
+    )
+}
+
+fn resolve_layout_ini_path_with(
+    cwd: Option<&Path>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    appdata: Option<&OsStr>,
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if let Some(dir) = cwd {
+        let local = dir.join("modem_tun_layout.ini");
+        if local.exists() {
+            return Some(local);
+        }
+    }
+
+    let base_dir = if is_windows {
+        appdata.filter(|v| !v.is_empty()).map(PathBuf::from)
+    } else {
+        xdg_config_home
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                home.filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+    }?;
+
+    let app_dir = base_dir.join("modem-tun");
+    if std::fs::create_dir_all(&app_dir).is_err() {
+        return None;
+    }
+
+    let ini_path = app_dir.join("layout.ini");
+    if is_path_writable(&app_dir, &ini_path) {
+        Some(ini_path)
+    } else {
+        None
+    }
+}
+
+fn is_path_writable(dir: &Path, target: &Path) -> bool {
+    if target.exists() {
+        return std::fs::OpenOptions::new().append(true).open(target).is_ok();
+    }
+    let probe = dir.join(format!(".layout_probe_{}.tmp", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+struct GpuState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -44,7 +122,8 @@ struct GpuImGuiState {
 struct ModemGuiApp {
     engine: ModemEngine,
     dashboard: DashboardState,
-    gpu: Option<GpuImGuiState>,
+    gpu: Option<GpuState>,
+    init_error: Option<String>,
     last_input_at: Instant,
     next_redraw_at: Instant,
     needs_immediate_redraw: bool,
@@ -58,6 +137,10 @@ impl ModemGuiApp {
             engine.config.monitor_enabled,
             engine.config.monitor_volume,
         );
+        dashboard.at.s_regs.s11_dtmf_ms = engine.config.dtmf_duration_ms.clamp(40, 200) as u8;
+        dashboard.at.s_regs.s7_carrier_wait_secs =
+            engine.config.carrier_wait_secs.clamp(3, 90) as u8;
+        dashboard.show_node_b = engine.config.is_loopback;
         if engine.config.preset.is_wideband() {
             dashboard.fft_voiceband_zoom = false;
         }
@@ -66,13 +149,14 @@ impl ModemGuiApp {
             engine,
             dashboard,
             gpu: None,
+            init_error: None,
             last_input_at: now,
             next_redraw_at: now,
             needs_immediate_redraw: true,
         }
     }
 
-    fn init_gpu(&mut self, event_loop: &ActiveEventLoop) {
+    fn init_gpu(&mut self, event_loop: &ActiveEventLoop) -> Result<GpuState, String> {
         let attrs = Window::default_attributes()
             .with_title("modem-tun — IP-over-Audio Modem")
             .with_inner_size(LogicalSize::new(1420.0, 900.0))
@@ -81,21 +165,40 @@ impl ModemGuiApp {
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
-                .expect("Failed to create native window"),
+                .map_err(|e| format!("Failed to create native GUI window: {}", e))?,
         );
 
         let instance = wgpu::Instance::default();
 
         let surface = instance
             .create_surface(window.clone())
-            .expect("Failed to create Metal wgpu surface");
+            .map_err(|e| format!("Failed to create wgpu rendering surface: {}", e))?;
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .expect("Failed to find compatible GPU adapter");
+        let (adapter, used_fallback) = match pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+            },
+        )) {
+            Ok(adapter) => (adapter, false),
+            Err(hw_err) => {
+                let fallback = pollster::block_on(instance.request_adapter(
+                    &wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        compatible_surface: Some(&surface),
+                        force_fallback_adapter: true,
+                    },
+                ))
+                .map_err(|fb_err| {
+                    format!(
+                        "No compatible GPU or software renderer found (hardware: {}; fallback: {})",
+                        hw_err, fb_err
+                    )
+                })?;
+                (fallback, true)
+            }
+        };
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("modem-tun-device"),
@@ -103,7 +206,7 @@ impl ModemGuiApp {
             required_limits: wgpu::Limits::default(),
             ..Default::default()
         }))
-        .expect("Failed to create wgpu device");
+        .map_err(|e| format!("Failed to initialize wgpu graphics device: {}", e))?;
 
         let size = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
@@ -112,7 +215,13 @@ impl ModemGuiApp {
             .iter()
             .copied()
             .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .ok_or_else(|| {
+                "Graphics surface reported no supported texture formats".to_string()
+            })?;
+        let alpha_mode = caps.alpha_modes.first().copied().ok_or_else(|| {
+            "Graphics surface reported no supported alpha compositing modes".to_string()
+        })?;
 
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -120,20 +229,20 @@ impl ModemGuiApp {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&device, &surface_config);
 
         let mut imgui = Context::create();
-        // Persist user-customized docking layouts in a local ini file.
-        let ini_path = PathBuf::from("modem_tun_layout.ini");
-        if ini_path.exists() {
+        // Persist user-customized docking layouts in a writable config path.
+        let ini_path = resolve_layout_ini_path();
+        if ini_path.as_ref().is_some_and(|p| p.exists()) {
             // Respect previously saved docking layout instead of overwriting on startup.
             self.dashboard.layout_initialized = true;
         }
-        imgui.set_ini_filename(Some(ini_path));
+        imgui.set_ini_filename(ini_path);
 
         // Enable Dear ImGui docking and OS-native clipboard / keyboard shortcuts.
         {
@@ -157,7 +266,9 @@ impl ModemGuiApp {
             self.engine.config.system_font_fallback,
             hidpi,
         );
-        let gpu_tag = if cfg!(target_os = "macos") {
+        let gpu_tag = if used_fallback {
+            "Software Fallback"
+        } else if cfg!(target_os = "macos") {
             "Metal"
         } else if cfg!(target_os = "windows") {
             "DX12/Vulkan"
@@ -187,7 +298,7 @@ impl ModemGuiApp {
             }
         }
 
-        self.gpu = Some(GpuImGuiState {
+        Ok(GpuState {
             window,
             surface,
             device,
@@ -197,7 +308,7 @@ impl ModemGuiApp {
             platform,
             renderer,
             last_frame: Instant::now(),
-        });
+        })
     }
 
     fn render_frame(&mut self) {
@@ -221,9 +332,12 @@ impl ModemGuiApp {
             | wgpu::CurrentSurfaceTexture::Validation => return,
         };
 
-        gpu.platform
-            .prepare_frame(gpu.imgui.io_mut(), &gpu.window)
-            .expect("Failed to prepare ImGui frame");
+        if let Err(e) = gpu.platform.prepare_frame(gpu.imgui.io_mut(), &gpu.window) {
+            self.engine
+                .telemetry
+                .push_log(format!("ImGui prepare_frame skipped: {}", e));
+            return;
+        }
 
         let ui = gpu.imgui.frame();
         render_dashboard(ui, &mut self.engine, &mut self.dashboard);
@@ -262,9 +376,15 @@ impl ModemGuiApp {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            gpu.renderer
+            if let Err(e) = gpu
+                .renderer
                 .render(draw_data, &gpu.queue, &gpu.device, &mut rpass)
-                .expect("ImGui wgpu render failed");
+            {
+                self.engine
+                    .telemetry
+                    .push_log(format!("ImGui wgpu render error: {}", e));
+                return;
+            }
         }
 
         gpu.queue.submit(Some(encoder.finish()));
@@ -293,8 +413,16 @@ impl ModemGuiApp {
 
 impl ApplicationHandler for ModemGuiApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.gpu.is_none() {
-            self.init_gpu(event_loop);
+        if self.gpu.is_none() && self.init_error.is_none() {
+            match self.init_gpu(event_loop) {
+                Ok(gpu) => {
+                    self.gpu = Some(gpu);
+                }
+                Err(msg) => {
+                    self.init_error = Some(msg);
+                    event_loop.exit();
+                }
+            }
         }
     }
 
@@ -367,12 +495,90 @@ impl ApplicationHandler for ModemGuiApp {
 
 /// Launch the Dear ImGui GPU window loop on the main thread with adaptive WaitUntil pacing.
 pub fn run_gui(engine: ModemEngine) -> Result<(), String> {
-    let event_loop = EventLoop::new().map_err(|e| format!("Failed to create event loop: {}", e))?;
+    let event_loop = EventLoop::new()
+        .map_err(|e| format!("Failed to create GUI event loop (no display server?): {}", e))?;
     event_loop.set_control_flow(ControlFlow::WaitUntil(
         Instant::now() + Duration::from_millis(16),
     ));
     let mut app = ModemGuiApp::new(engine);
-    event_loop
-        .run_app(&mut app)
-        .map_err(|e| format!("Event loop exited with error: {}", e))
+    let run_res = event_loop.run_app(&mut app);
+    if let Some(err) = app.init_error.take() {
+        return Err(err);
+    }
+    run_res.map_err(|e| format!("Event loop exited with error: {}", e))
+}
+
+#[cfg(test)]
+mod layout_ini_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_layout_ini_prefers_existing_local_override() {
+        let base = std::env::temp_dir().join(format!("modem_tun_ini_local_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let local = base.join("modem_tun_layout.ini");
+        std::fs::write(&local, "[Window][Control]\n").unwrap();
+
+        let xdg = base.join("xdg");
+        let resolved = resolve_layout_ini_path_with(
+            Some(&base),
+            Some(xdg.as_os_str()),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(resolved, Some(local));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_layout_ini_uses_xdg_home_and_appdata() {
+        let base = std::env::temp_dir().join(format!("modem_tun_ini_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let xdg = base.join("xdg_cfg");
+        let home = base.join("home_dir");
+        let appdata = base.join("appdata_dir");
+
+        let from_xdg = resolve_layout_ini_path_with(
+            Some(&base),
+            Some(xdg.as_os_str()),
+            Some(home.as_os_str()),
+            None,
+            false,
+        );
+        assert_eq!(from_xdg, Some(xdg.join("modem-tun").join("layout.ini")));
+        assert!(xdg.join("modem-tun").is_dir());
+
+        let from_home = resolve_layout_ini_path_with(
+            Some(&base),
+            None,
+            Some(home.as_os_str()),
+            None,
+            false,
+        );
+        assert_eq!(
+            from_home,
+            Some(home.join(".config").join("modem-tun").join("layout.ini"))
+        );
+
+        let from_win = resolve_layout_ini_path_with(
+            Some(&base),
+            None,
+            None,
+            Some(appdata.as_os_str()),
+            true,
+        );
+        assert_eq!(
+            from_win,
+            Some(appdata.join("modem-tun").join("layout.ini"))
+        );
+
+        let none_when_unset = resolve_layout_ini_path_with(Some(&base), None, None, None, false);
+        assert_eq!(none_when_unset, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -1,4 +1,5 @@
-//! `modem-tun`: IP-over-Audio acoustic/virtual dial-up modem demo for macOS.
+//! `modem-tun`: Cross-platform IP-over-Audio acoustic & wideband dial-up modem
+//! (Bell 103..V.32, V.X1 HyperBand, V.X2 HyperOFDM, Dear ImGui cockpit & Headless CLI).
 
 mod at;
 mod audio;
@@ -6,10 +7,11 @@ mod config;
 mod dsp;
 mod engine;
 mod gui;
+mod headless;
 mod net;
 mod telemetry;
 
-use std::time::Duration;
+use std::process::ExitCode;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -17,7 +19,15 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{AppConfig, CliArgs};
 use crate::engine::ModemEngine;
 
-fn main() {
+fn main() -> ExitCode {
+    let cli = CliArgs::parse();
+
+    // Handle `--list-devices` immediately before tracing noise, TUN validation, or GUI init.
+    if cli.list_devices {
+        headless::print_audio_devices();
+        return ExitCode::SUCCESS;
+    }
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -25,47 +35,47 @@ fn main() {
         .compact()
         .init();
 
-    let cli = CliArgs::parse();
     let config = AppConfig::from_cli(cli);
-    let headless = config.headless;
 
-    let mut engine = ModemEngine::new(config);
+    if !config.no_tun {
+        if let Err(err) = config.validate_network() {
+            eprintln!("Invalid network configuration: {}", err);
+            eprintln!(
+                "Hint: check --local-ip / --peer-ip / --mtu, or pass --no-tun for dry-run mode."
+            );
+            return ExitCode::FAILURE;
+        }
+    }
 
-    if headless {
-        tracing::info!("Running in headless CLI mode (press Ctrl+C to hang up)");
-        if let Err(e) = engine.connect() {
-            tracing::error!("Failed to connect modem engine: {}", e);
-            std::process::exit(1);
-        }
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let snap = engine.telemetry.snapshot();
-            if let Some(ref nb) = snap.node_b {
-                tracing::info!(
-                    "STATE={} | A(tx={} rx={} crc_err={} evm={:.1}%) | B(tx={} rx={} crc_err={} evm={:.1}%)",
-                    snap.link_state.label(),
-                    snap.node_a.tx_packets,
-                    snap.node_a.rx_packets,
-                    snap.node_a.crc_errors,
-                    snap.node_a.evm_rms_percent,
-                    nb.tx_packets,
-                    nb.rx_packets,
-                    nb.crc_errors,
-                    nb.evm_rms_percent,
-                );
-            } else {
-                tracing::info!(
-                    "STATE={} | tx={} rx={} crc_err={} evm={:.1}%",
-                    snap.link_state.label(),
-                    snap.node_a.tx_packets,
-                    snap.node_a.rx_packets,
-                    snap.node_a.crc_errors,
-                    snap.node_a.evm_rms_percent,
-                );
-            }
-        }
-    } else if let Err(e) = gui::run_gui(engine) {
-        tracing::error!("GUI error: {}", e);
-        std::process::exit(1);
+    let engine = ModemEngine::new(config);
+
+    if engine.config.headless {
+        headless::run_headless(engine)
+    } else if let Err(err) = gui::run_gui(engine) {
+        eprintln!();
+        eprintln!("modem-tun could not start in default GUI mode:");
+        eprintln!("  {}", err);
+        eprintln!();
+        eprintln!(
+            "GUI mode is the default and requires a graphical display and GPU (or software fallback)."
+        );
+        eprintln!(
+            "On headless servers, SSH sessions, or GPU-less VMs, use Headless CLI mode instead:"
+        );
+        eprintln!();
+        eprintln!("  # 1. Discover available audio devices:");
+        eprintln!("  modem-tun --list-devices");
+        eprintln!();
+        eprintln!(
+            "  # 2. Dry-run DSP test over built-in Virtual Wire (no root or audio cable required):"
+        );
+        eprintln!("  modem-tun --headless --preset vx2 --virtual-wire --no-tun");
+        eprintln!();
+        eprintln!("  # 3. Full IP-over-Audio loopback with virtual TUN (requires elevated privileges):");
+        eprintln!("  sudo modem-tun loopback --headless --preset vx2 --mtu 1500");
+        eprintln!();
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }

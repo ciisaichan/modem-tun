@@ -64,38 +64,77 @@ pub(super) fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut Das
 
     if let Some(_tb) = ui.tab_bar("##help_tabs") {
         if let Some(_t) = ui.tab_item("Quick Start") {
+            let peer_ip = engine.config.peer_ip.trim();
+            let srv_bind_ip = if engine.config.is_loopback {
+                engine.config.node_b_local_ip.trim()
+            } else {
+                engine.config.local_ip.trim()
+            };
+            let ping_cmd = format!("ping {}", peer_ip);
+            let http_cmd = format!("python3 -m http.server --bind {} 8080", srv_bind_ip);
+            let curl_cmd = format!("curl -v http://{}:8080/", peer_ip);
+            let nc_srv_cmd = format!("nc -l {} 9000", srv_bind_ip);
+            let nc_cli_cmd = format!("nc {} 9000", peer_ip);
+
             ui.text_colored(EL_HOT, "1. Dry-Run Demo (Any OS, No Admin / No Cable)");
             ui.text_wrapped(
-                "Select 'Virtual Wire' + 'Dry-Run (No TUN)', choose any preset (e.g. V.29, V.32, V.X1 80k, or V.X2 HyperOFDM 170k), click DIAL / CONNECT, then click 'Burst x4' and drag the SNR slider.",
+                "Enable 'Virtual Wire' (Modem tab) + 'No TUN (Dry-Run)' (Net & Link tab), choose any preset (V.29, V.32, V.X1 80k, or V.X2 HyperOFDM 170k), click DIAL / CONNECT, then click 'Burst x4' and drag the SNR slider.",
             );
             ui.spacing();
 
-            ui.text_colored(EL_HOT, "2. IP Traffic Tests (Once Link is ONLINE)");
-            render_copyable_cmd(ui, "qs_ping", "Ping", "ping 10.66.0.2", state);
+            ui.text_colored(EL_HOT, "2. IP Traffic Tests (Active Configured IPs)");
+            render_copyable_cmd(ui, "qs_ping", "Ping", &ping_cmd, state);
+            render_copyable_cmd(ui, "qs_http", "HTTP Srv", &http_cmd, state);
+            render_copyable_cmd(ui, "qs_curl", "Curl", &curl_cmd, state);
+            render_copyable_cmd(ui, "qs_nc_s", "NC Srv", &nc_srv_cmd, state);
+            render_copyable_cmd(ui, "qs_nc_c", "NC Cli", &nc_cli_cmd, state);
+
+            ui.spacing();
+            ui.text_colored(EL_HOT, "3. Headless CLI & Status LEDs");
+            render_copyable_cmd(ui, "qs_devs", "Devices", "modem-tun --list-devices", state);
             render_copyable_cmd(
                 ui,
-                "qs_http",
-                "HTTP Srv",
-                "python3 -m http.server --bind 10.66.1.1 8080",
+                "qs_head",
+                "Headless",
+                "modem-tun --headless --virtual-wire --no-tun --preset vx2",
+                state,
+            );
+            ui.text_wrapped(
+                "LEDs: PWR | OH | CD | SD/RD | EC (V.42 ARQ) | DC (V.42bis) | ERR (CRC). Drag titles to dock; Layout -> Default Layout resets.",
+            );
+        }
+
+        if let Some(_t) = ui.tab_item("Headless") {
+            ui.text_colored(EL_HOT, "Headless Server / SSH / Daemon Mode");
+            ui.text_wrapped(
+                "Run without a display or GPU using --headless. Ctrl+C / SIGTERM cleanly hangs up and removes virtual TUN routes. Interactive stdin accepts AT commands plus: status, test, burst, redial, hangup, devices, quit.",
+            );
+            ui.spacing();
+            render_copyable_cmd(ui, "hl_devs", "Devices", "modem-tun --list-devices", state);
+            render_copyable_cmd(
+                ui,
+                "hl_demo",
+                "VX2 Sim",
+                "modem-tun --headless --virtual-wire --no-tun --preset vx2 --stats-interval 5",
                 state,
             );
             render_copyable_cmd(
                 ui,
-                "qs_curl",
-                "Curl",
-                "curl -v http://10.66.0.2:8080/",
+                "hl_aec",
+                "AEC Sim",
+                "modem-tun --headless --virtual-wire --no-tun --preset v32-9600 --duplex aec-full-duplex-mono --room-echo --room-echo-delay-ms 18",
                 state,
             );
-            render_copyable_cmd(ui, "qs_nc_s", "NC Srv", "nc -l 10.66.1.1 9000", state);
-            render_copyable_cmd(ui, "qs_nc_c", "NC Cli", "nc 10.66.0.2 9000", state);
-
-            ui.spacing();
-            ui.text_colored(EL_HOT, "3. Status LEDs & Docking");
-            ui.text_wrapped(
-                "PWR: Power | OH: Off-Hook | CD: Carrier | SD/RD: Data | EC: V.42 ARQ | DC: V.42bis | ERR: CRC",
+            render_copyable_cmd(
+                ui,
+                "hl_node",
+                "Node",
+                "sudo modem-tun --headless node --role answerer --preset v22bis --duplex fdd-mono --auto-redial --no-stdin",
+                state,
             );
+            ui.spacing();
             ui.text_wrapped(
-                "Drag window titles to dock, tile, or tab. Use Layout -> Default Layout to reset.",
+                "Tip: Pass --no-stdin for systemd/background daemons and --auto-redial to retry automatically after NO CARRIER.",
             );
         }
 
@@ -187,13 +226,8 @@ pub(super) fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut Das
                 "modem-tun.exe loopback --no-tun --virtual-wire --monitor",
                 state,
             );
-            render_copyable_cmd(
-                ui,
-                "win_ping",
-                "Ping",
-                "ping -n 5 10.66.0.2",
-                state,
-            );
+            let win_ping_cmd = format!("ping -n 5 {}", engine.config.peer_ip.trim());
+            render_copyable_cmd(ui, "win_ping", "Ping", &win_ping_cmd, state);
         }
 
         if let Some(_t) = ui.tab_item("Linux") {
@@ -295,9 +329,10 @@ pub(super) fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut Das
             );
 
             ui.spacing();
-            ui.text_wrapped(
-                "Steps: 1) Select Speakers (Audio Out) & Mic (Audio In) on both PCs. 2) Click DIAL on Answerer first, then Caller. 3) Keep RX VU meter between -18 and -4 dBFS (no red clip). 4) On Caller: ping 10.66.0.2.",
-            );
+            ui.text_wrapped(format!(
+                "Steps: 1) Select Speakers (Audio Out) & Mic (Audio In) on both PCs. 2) Click DIAL on Answerer first, then Caller. 3) Keep RX VU meter between -18 and -4 dBFS (no red clip). 4) On Caller: ping {}.",
+                engine.config.peer_ip.trim()
+            ));
         }
     }
 

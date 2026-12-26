@@ -4,7 +4,7 @@ use std::ffi::CString;
 
 use imgui::{sys, Ui};
 
-use crate::config::ModemPreset;
+use crate::config::{ModemPreset, NodeRole};
 use crate::engine::ModemEngine;
 use crate::telemetry::{LinkState, TelemetrySnapshot};
 
@@ -12,19 +12,35 @@ use super::theme::{EL_CRIT, EL_HOT, EL_MUTED, EL_ORANGE};
 use super::DashboardState;
 
 // Dockable window title constants (shared between window creation and DockBuilder).
+// Node A/B use Dear ImGui `###` persistent IDs so live topology/role title changes
+// never break docked layout placement.
 pub(super) const WIN_CONTROL: &str = "Control";
 pub(super) const WIN_LEDS: &str = "Status LEDs";
 pub(super) const WIN_OSC: &str = "Oscilloscope";
 pub(super) const WIN_FFT: &str = "FFT Spectrum";
 pub(super) const WIN_CONSTELLATION: &str = "Constellation";
-pub(super) const WIN_NODE_A: &str = "Node A (Caller)";
-pub(super) const WIN_NODE_B: &str = "Node B (Answerer)";
+pub(super) const WIN_NODE_A_LOOPBACK: &str = "Node A (Caller)###node_a";
+pub(super) const WIN_NODE_A_CALLER: &str = "Local (Caller)###node_a";
+pub(super) const WIN_NODE_A_ANSWERER: &str = "Local (Answerer)###node_a";
+pub(super) const WIN_NODE_B: &str = "Node B (Answerer)###node_b";
 pub(super) const WIN_PACKETS: &str = "Packets";
 pub(super) const WIN_LOGS: &str = "Event Log";
 pub(super) const WIN_AT_TERMINAL: &str = "AT Terminal";
 pub(super) const WIN_CHANNEL_DIAG: &str = "Channel Diag";
 pub(super) const WIN_HELP: &str = "Help";
 pub(super) const WIN_ABOUT: &str = "About";
+
+/// Persistent-ID Dear ImGui window title for Node A matching active topology and role.
+pub(super) fn node_a_window_title(is_loopback: bool, role: NodeRole) -> &'static str {
+    if is_loopback {
+        WIN_NODE_A_LOOPBACK
+    } else {
+        match role {
+            NodeRole::Caller => WIN_NODE_A_CALLER,
+            NodeRole::Answerer => WIN_NODE_A_ANSWERER,
+        }
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LayoutPreset {
@@ -33,7 +49,10 @@ pub enum LayoutPreset {
 }
 
 /// Programmatically construct a neat tiled dock layout using Dear ImGui's `DockBuilder`.
-pub(super) fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset, has_node_b: bool) {
+///
+/// Always registers `WIN_NODE_B` placement below `WIN_NODE_A` (or tabbed in Signal Focus)
+/// so switching `Node -> Loopback` live docks Node B cleanly without creating a floating window.
+pub(super) fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset) {
     unsafe {
         let viewport = sys::igGetMainViewport();
         sys::igDockBuilderRemoveNode(dockspace_id);
@@ -127,21 +146,17 @@ pub(super) fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset
                 dock_window(WIN_AT_TERMINAL, bot_logs);
                 dock_window(WIN_LOGS, bot_logs);
 
-                if has_node_b {
-                    let mut node_a_id: sys::ImGuiID = 0;
-                    let mut node_b_id: sys::ImGuiID = 0;
-                    sys::igDockBuilderSplitNode(
-                        bot_nodes,
-                        sys::ImGuiDir_Up,
-                        0.50,
-                        &mut node_a_id,
-                        &mut node_b_id,
-                    );
-                    dock_window(WIN_NODE_A, node_a_id);
-                    dock_window(WIN_NODE_B, node_b_id);
-                } else {
-                    dock_window(WIN_NODE_A, bot_nodes);
-                }
+                let mut node_a_id: sys::ImGuiID = 0;
+                let mut node_b_id: sys::ImGuiID = 0;
+                sys::igDockBuilderSplitNode(
+                    bot_nodes,
+                    sys::ImGuiDir_Up,
+                    0.50,
+                    &mut node_a_id,
+                    &mut node_b_id,
+                );
+                dock_window(WIN_NODE_A_LOOPBACK, node_a_id);
+                dock_window(WIN_NODE_B, node_b_id);
             }
 
             LayoutPreset::SignalAnalyzerFocus => {
@@ -207,10 +222,8 @@ pub(super) fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset
                 );
 
                 dock_window(WIN_CONTROL, left_top);
-                dock_window(WIN_NODE_A, left_bot);
-                if has_node_b {
-                    dock_window(WIN_NODE_B, left_bot);
-                }
+                dock_window(WIN_NODE_A_LOOPBACK, left_bot);
+                dock_window(WIN_NODE_B, left_bot);
                 dock_window(WIN_LEDS, top_leds);
                 dock_window(WIN_OSC, sig_osc);
                 dock_window(WIN_CHANNEL_DIAG, sig_fft);
@@ -279,7 +292,8 @@ pub(super) fn render_main_menu_bar(
             ui.checkbox(WIN_CHANNEL_DIAG, &mut state.show_channel_diag);
             ui.checkbox(WIN_CONSTELLATION, &mut state.show_constellation);
             ui.separator();
-            ui.checkbox(WIN_NODE_A, &mut state.show_node_a);
+            let node_a_title = node_a_window_title(engine.config.is_loopback, engine.config.node_role);
+            ui.checkbox(node_a_title, &mut state.show_node_a);
             if snap.node_b.is_some() {
                 ui.checkbox(WIN_NODE_B, &mut state.show_node_b);
             }
@@ -295,7 +309,7 @@ pub(super) fn render_main_menu_bar(
                 state.show_fft = true;
                 state.show_constellation = true;
                 state.show_node_a = true;
-                state.show_node_b = true;
+                state.show_node_b = snap.node_b.is_some();
                 state.show_packets = true;
                 state.show_at_terminal = true;
                 state.show_channel_diag = true;

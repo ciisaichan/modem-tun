@@ -1,6 +1,6 @@
 # `modem-tun` — Cross-Platform IP-over-Audio Dial-Up & Wideband Modem
 
-A real-time Rust IP-over-Audio modem that routes live IPv4 packets (`ping`, HTTP, `nc`, SSH) through virtual TUN network interfaces and soundcards — supporting **8 authentic Bell / ITU-T historical PSTN standards** plus our original **80,000 bps `V.X1 HyperBand v1.0`** wideband 32-Cross QAM protocol, complete with live two-way acoustic handshakes and a retro 585 nm Amber Electroluminescent (EL) Dear ImGui Docking cockpit.
+A real-time Rust IP-over-Audio modem that routes live IPv4 packets (`ping`, HTTP, `nc`, SSH) through virtual TUN network interfaces and soundcards — supporting **8 authentic Bell / ITU-T historical PSTN standards**, our original **80,000 bps `V.X1 HyperBand v1.0`** wideband 32-Cross QAM protocol, and our flagship **169.3 kbps net / 193.4 kbps raw `V.X2 HyperOFDM v2.0`** (512-pt DMT-OFDM + adaptive 1024-QAM + QC-LDPC + **Dynamic SRA**), complete with **PBFDAF-MDF Acoustic Echo Cancellation (AEC)** for 2-wire mono full-duplex, **ITU-T V.42 LAPM ARQ + V.42bis LZ77 compression**, a **Hayes / V.250 AT command interpreter**, live two-way acoustic handshakes, a retro 585 nm Amber Electroluminescent (EL) Dear ImGui Docking cockpit, and a production-ready **Headless CLI mode**.
 
 ## Supported Platforms
 
@@ -8,9 +8,9 @@ A real-time Rust IP-over-Audio modem that routes live IPv4 packets (`ping`, HTTP
 | :--- | :--- | :--- | :--- |
 | **macOS** | Native `PF_SYSTEM` `utun` (`sudo`) | CoreAudio (`cpal`) + `BlackHole 2ch` | Metal (`wgpu`) |
 | **Windows** | Runtime-loaded [`wintun.dll`](https://www.wintun.net/) (Admin) | WASAPI (`cpal`, auto 44.1/48 kHz resampling) + `VB-Cable` | DX12 / Vulkan (`wgpu`) |
-| **Linux** | Native `/dev/net/tun` (`sudo` or `CAP_NET_ADMIN`) | ALSA / PipeWire / PulseAudio (`cpal`, `f32`/`i16` + resampling) | Vulkan / OpenGL (`wgpu`) |
+| **Linux** | Native `/dev/net/tun` (`sudo` or `CAP_NET_ADMIN`) | ALSA / PipeWire / PulseAudio (`cpal`, `f32`/`i16` + resampling) | Vulkan / OpenGL / Headless CLI |
 
-> **No Admin / No Virtual Cable?** Pass `--no-tun --virtual-wire` on any OS to run the full DSP, handshake, FFT, Oscilloscope, and Constellation Diagram in dry-run simulator mode!
+> **No Admin / No Virtual Cable?** Just launch `modem-tun`! When no virtual audio loopback cable is detected in Loopback mode, `modem-tun` automatically enables its built-in 48 kHz **Virtual Wire** simulator (with a clear notice) and falls back cleanly to dry-run mode if TUN creation is unprivileged — giving you live handshakes, FFT, Oscilloscope, Constellation, and AT Terminal out of the box.
 
 ---
 
@@ -48,7 +48,7 @@ Even though `modem-tun` is designed for IP-over-Audio experimentation rather tha
 
 ```bash
 cargo build --release
-cargo test
+cargo test --release
 ```
 
 Linux build prerequisites (Arch / Debian / Ubuntu):
@@ -57,17 +57,35 @@ Linux build prerequisites (Arch / Debian / Ubuntu):
 
 ---
 
-## Quick Start by Platform
+## Quick Start
 
-### 1. Dry-Run Simulator (macOS / Windows / Linux, No Admin)
+### 1. Out-of-the-Box GUI (Zero Flags, Any Desktop OS)
+
+Simply double-click the release binary or run with **zero arguments**:
+
 ```bash
-./target/release/modem-tun loopback --preset vx1 --no-tun --virtual-wire --monitor
+modem-tun
 ```
 
-### 2. macOS Single-Machine IP Loopback (`BlackHole 2ch`)
+- **GUI opens by default** with full docking layout persistence stored in your user config directory (`~/.config/modem-tun/layout.ini` on macOS/Linux, `%APPDATA%\modem-tun\layout.ini` on Windows).
+- **Automatic Virtual Wire fallback**: if you start in Loopback mode without a virtual audio cable installed (`BlackHole 2ch`, `VB-Cable`, or PipeWire `null-sink`), `modem-tun` automatically activates the built-in 48 kHz Virtual Wire channel simulator and displays an amber reminder banner in `Control`.
+- **Full GUI configuration** inside the two-tab `Control` panel:
+  - **`Modem` tab**: Preset (`Bell 103`..`V.X2 HyperOFDM`), Duplex (`Stereo Split`, `FDD Mono`, `Half-Duplex Mono`, `AEC Full-Duplex Mono`), TX/RX Audio Devices, live RX VU Meter, RX Gain & Soft AGC, Virtual Wire (`SNR`, `PSTN Filter`, `Room Echo`), Speaker Monitor, and Handshake Style.
+  - **`Net & Link` tab**: Topology (`Loopback` / `Node`), Node Role (`Caller` / `Answerer`), `No TUN (Dry-Run)` & `Filter Mcast`, live-validated TUN IPv4 addresses (Node A & Node B), TUN MTU (`256..=1500` with 1-click `576` / `1500` presets), `V.42 ARQ`, `V.42bis`, `V.X2 SRA`, `Dial#`, and Hayes `S11` / `S7` timers.
+- Click **`DIAL / CONNECT`**, then click **`Burst x4`** (or run `ping 10.66.0.2` when running with elevated TUN privileges) to watch live waveforms, FFT spectra, constellations, packet decoding, and AT Terminal output.
+- Launching `modem-tun` on a machine with **no display or GPU** (e.g., Linux SSH / headless server) exits cleanly with a helpful diagnostic showing exact `--headless` and `--list-devices` commands rather than panicking.
+
+### 2. Dry-Run Simulator CLI Shortcut (macOS / Windows / Linux, No Admin)
+
+```bash
+modem-tun loopback --preset vx2 --no-tun --virtual-wire --monitor
+```
+
+### 3. macOS Single-Machine IP Loopback (`BlackHole 2ch`)
+
 ```bash
 brew install blackhole-2ch
-sudo ./target/release/modem-tun loopback --preset vx1 --monitor
+sudo modem-tun loopback --preset vx2 --mtu 1500 --monitor
 ```
 Once `ONLINE`:
 ```bash
@@ -76,22 +94,86 @@ python3 -m http.server --bind 10.66.1.1 8080
 curl -v http://10.66.0.2:8080/
 ```
 
-### 3. Windows Single-Machine IP Loopback (`wintun.dll` + `VB-Audio Virtual Cable`)
+### 4. Windows Single-Machine IP Loopback (`wintun.dll` + `VB-Audio Virtual Cable`)
+
 1. Download `wintun.dll` from [wintun.net](https://www.wintun.net/) (matching `amd64` / `arm64`) and place it next to `modem-tun.exe`.
 2. Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (`CABLE Input` / `CABLE Output`).
 3. Run in an **Administrator PowerShell**:
 ```powershell
-.\target\release\modem-tun.exe loopback --preset vx1 --monitor
+modem-tun.exe loopback --preset vx2 --mtu 1500 --monitor
 ping -n 5 10.66.0.2
 ```
 
-### 4. Linux Single-Machine IP Loopback (`/dev/net/tun` + PipeWire / PulseAudio)
+### 5. Linux Single-Machine IP Loopback (`/dev/net/tun` + PipeWire / PulseAudio)
+
 ```bash
 pactl load-module module-null-sink sink_name=modem_cable channels=2 rate=48000
-sudo ./target/release/modem-tun loopback --preset vx1 --monitor
-# In GUI Control panel: Audio Out = modem_cable, Audio In = Monitor of modem_cable
+sudo modem-tun loopback --preset vx2 --mtu 1500 --monitor
+# In GUI Control -> Modem: Audio Out = modem_cable, Audio In = Monitor of modem_cable
 ping -c 5 10.66.0.2
 ```
+
+---
+
+## Headless / Server / CLI Mode
+
+For Linux servers, Raspberry Pi, SSH sessions, CI pipelines, and automated daemon deployments without a display or GPU, `modem-tun` provides a full-featured headless engine with zero extra dependencies:
+
+### Discover Audio Devices
+
+```bash
+modem-tun --list-devices
+```
+
+Lists all **Output (TX)**, **Input (RX)**, and **Duplex** host audio devices, highlights the auto-recommended virtual loopback pair, or prints setup tips if no virtual cable is installed.
+
+### Run Headless
+
+```bash
+# Zero-hardware dry-run DSP test (V.X2 HyperOFDM over Virtual Wire)
+modem-tun --headless --preset vx2 --virtual-wire --no-tun --stats-interval 2
+
+# Real TUN loopback on a headless Linux server with auto-redial
+sudo modem-tun loopback --headless --preset vx2 --mtu 1500 --auto-redial --stats-interval 5
+
+# Test 2-wire AEC Full-Duplex with simulated acoustic room echo (18 ms bulk delay)
+modem-tun --headless --virtual-wire --no-tun --preset v32-9600 \
+  --duplex aec-full-duplex-mono --room-echo --room-echo-delay-ms 18
+
+# Single-node acoustic endpoint with explicit device names and RX AGC disabled
+sudo modem-tun node --role answerer --headless --preset v22bis --duplex fdd-mono \
+  --output-device "USB Audio" --input-device "USB Audio" --no-rx-agc --auto-redial
+
+# Custom Loopback subnets and Hayes timers
+sudo modem-tun loopback --headless --preset vx1 \
+  --local-ip 10.77.0.1 --peer-ip 10.77.0.2 \
+  --node-b-local-ip 10.77.1.1 --node-b-peer-ip 10.77.1.2 \
+  --dtmf-ms 75 --carrier-wait-secs 20
+```
+
+### Headless CLI Options
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--list-devices` | `false` | Enumerate Output (TX), Input (RX), and Duplex audio devices and exit `0` |
+| `--headless` | `false` | Run without GUI; prints startup banner, link transitions, and rich telemetry |
+| `--stats-interval <SECS>` | `5` | Periodic telemetry print interval in seconds (`0` disables periodic lines) |
+| `--auto-redial` | `false` | Automatically wait 3 s and redial whenever the link enters `NO CARRIER` |
+| `--no-stdin` | `false` | Disable interactive stdin command reader (daemon EOF is also handled cleanly) |
+| `--room-echo` | `false` | Enable Virtual Wire multi-tap acoustic room echo simulator (for AEC testing) |
+| `--room-echo-delay-ms <0..=80>` | `18.0` | Bulk echo delay in ms for Virtual Wire Room Echo |
+| `--no-rx-agc` | `false` | Explicitly disable automatic soft RX AGC (otherwise auto-enabled in `node` mode) |
+| `--dtmf-ms <40..=200>` | `68` | Hayes `S11` DTMF tone duration in milliseconds |
+| `--carrier-wait-secs <3..=90>` | `15` | Hayes `S7` carrier wait timeout in seconds |
+
+### Interactive Stdin AT & Control Console
+
+While `--headless` is running interactively (unless `--no-stdin` is passed), type commands directly on stdin — or pipe commands in scripts:
+
+- **Control shortcuts**: `status`, `test`, `burst`, `redial` / `dial`, `hangup`, `devices`, `help` / `?`, `quit` / `exit`
+- **Hayes / V.250 AT commands** (any line starting with `AT`): `AT`, `ATI0`..`ATI6` (live USRobotics-style link diagnostics), `AT&V` (active profile), `AT+MS=VX2`, `AT+DUP=AEC`, `AT+SRA=1`, `AT&Q5 %C1`, `ATS11=68`, `ATDT 1145141919`, `ATH`
+- **Daemon-safe EOF**: when launched under `systemd`, `nohup`, or `< /dev/null`, stdin EOF exits only the reader thread silently without interrupting the modem.
+- **Clean Signal Teardown**: pressing `Ctrl+C` (`SIGINT`), sending `SIGTERM` (Unix), or closing the Windows console triggers graceful `hang_up()`, prints final packet/error counters, and tears down TUN interfaces/routes cleanly before exiting `0`.
 
 ---
 
@@ -103,22 +185,32 @@ ping -c 5 10.66.0.2
 `Bell 103`, `V.21`, `V.22`, and `V.22bis` separate Caller and Answerer into non-overlapping frequency bands (`> 55 dB` FIR isolation):
 ```bash
 # Machine B (Answerer — click DIAL first):
-sudo ./target/release/modem-tun node --role answerer --preset v22bis --duplex fdd-mono --rx-agc
+sudo modem-tun node --role answerer --preset v22bis --duplex fdd-mono
 
 # Machine A (Caller — click DIAL second):
-sudo ./target/release/modem-tun node --role caller --preset v22bis --duplex fdd-mono --rx-agc
+sudo modem-tun node --role caller --preset v22bis --duplex fdd-mono
 ```
 
 ### Option B — High-Speed Single-Band Acoustic (`Half-Duplex Mono`)
 Uses **TX-mutes-RX Echo Blanking** (`--echo-blank-ms 260`) + **Carrier-Sense Turn-Taking** so neither machine demodulates its own speaker echo:
 ```bash
 # Machine B (Answerer):
-sudo ./target/release/modem-tun node --role answerer --preset vx1 --duplex half-duplex-mono --rx-agc
+sudo modem-tun node --role answerer --preset vx2 --duplex half-duplex-mono
 
 # Machine A (Caller):
-sudo ./target/release/modem-tun node --role caller --preset vx1 --duplex half-duplex-mono --rx-agc
+sudo modem-tun node --role caller --preset vx2 --duplex half-duplex-mono
 ```
 
-1. Select physical **Speakers** in `Audio Out (TX)` and **Microphone** in `Audio In (RX / Mic)` (or pass `--output-device` / `--input-device`).
+### Option C — True 2-Wire Full-Duplex over Air (`AEC Full-Duplex Mono`)
+Runs **PBFDAF-MDF Adaptive Acoustic Echo Cancellation** with alternating `EC-TRN` calibration so both endpoints transmit simultaneously on one mono channel:
+```bash
+# Machine B (Answerer):
+sudo modem-tun node --role answerer --preset vx2 --duplex aec-full-duplex-mono
+
+# Machine A (Caller):
+sudo modem-tun node --role caller --preset vx2 --duplex aec-full-duplex-mono
+```
+
+1. Select physical **Speakers** in `Audio Out (TX)` and **Microphone** in `Audio In (RX / Mic)` (or pass `--output-device` / `--input-device`). *(Note: Soft RX AGC is enabled automatically in `node` mode; pass `--no-rx-agc` to manage gain manually.)*
 2. Adjust speaker volume while watching the **RX dBFS VU Meter** (`-18` to `-4 dBFS`, no red clipping).
 3. Once `ONLINE`, run `ping 10.66.0.2` from Machine A (Caller) to Machine B (Answerer)!
