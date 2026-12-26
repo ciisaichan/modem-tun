@@ -5,6 +5,9 @@ pub mod dashboard;
 pub mod fonts;
 
 #[cfg(test)]
+pub(crate) static IMGUI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 #[path = "snapshot_tests.rs"]
 mod ui_snapshot_tests;
 

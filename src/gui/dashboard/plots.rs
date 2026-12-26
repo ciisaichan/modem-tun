@@ -45,11 +45,13 @@ pub(super) fn render_oscilloscope_content(ui: &Ui, snap: &TelemetrySnapshot, sta
     }
 
     let avail = ui.content_region_avail();
-    let h_each = ((avail[1] - 6.0) * 0.5).max(52.0);
+    let plot_w = avail[0].floor().max(80.0);
+    // ImGui inserts `item_spacing.y` (4 px) automatically between the two stacked waveform plots.
+    let h_each = ((avail[1] - 4.0) * 0.5).floor().max(40.0);
     draw_waveform_plot(
         ui,
         &snap.wave_ch0,
-        avail[0].max(80.0),
+        plot_w,
         h_each,
         EL_BRIGHT,
         "CH0: A -> B",
@@ -57,11 +59,10 @@ pub(super) fn render_oscilloscope_content(ui: &Ui, snap: &TelemetrySnapshot, sta
         state.osc_trigger_slope,
         state.osc_trigger_level,
     );
-    ui.dummy([0.0, 4.0]);
     draw_waveform_plot(
         ui,
         &snap.wave_ch1,
-        avail[0].max(80.0),
+        plot_w,
         h_each,
         EL_ORANGE,
         "CH1: B -> A",
@@ -120,8 +121,8 @@ pub(super) fn render_fft_content(
         ui,
         &snap.fft_ch0,
         &snap.fft_ch1,
-        avail[0].max(80.0),
-        avail[1].max(90.0),
+        avail[0].floor().max(80.0),
+        avail[1].floor().max(60.0),
         max_hz,
         &spec_low,
         &spec_high,
@@ -189,12 +190,13 @@ pub(super) fn render_constellation_content(
 
     let spec = engine.visual_spec(false);
     let avail = ui.content_region_avail();
-    let plot_h = (avail[1] - 20.0).max(90.0);
+    let footer_h = ui.text_line_height_with_spacing().ceil();
+    let plot_h = (avail[1] - footer_h).floor().max(60.0);
     draw_constellation_plot(
         ui,
         &pts,
         &spec,
-        avail[0].max(90.0),
+        avail[0].floor().max(80.0),
         plot_h,
         state.constellation_color_by_symbol,
     );

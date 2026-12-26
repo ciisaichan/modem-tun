@@ -31,7 +31,7 @@ pub(super) fn render_controls_content(
         let _btn = ui.push_style_color(imgui::StyleColor::Button, [0.34, 0.23, 0.03, 1.0]);
         let _hov = ui.push_style_color(imgui::StyleColor::ButtonHovered, [0.50, 0.34, 0.05, 1.0]);
         let _txt = ui.push_style_color(imgui::StyleColor::Text, EL_HOT);
-        if ui.button_with_size("DIAL / CONNECT", [avail_w, 26.0]) {
+        if ui.button_with_size("DIAL / CONNECT", [avail_w, 24.0]) {
             match engine.connect() {
                 Ok(()) => state.last_error_banner = None,
                 Err(e) => {
@@ -44,7 +44,7 @@ pub(super) fn render_controls_content(
         let _btn = ui.push_style_color(imgui::StyleColor::Button, [0.46, 0.11, 0.03, 1.0]);
         let _hov = ui.push_style_color(imgui::StyleColor::ButtonHovered, [0.64, 0.16, 0.04, 1.0]);
         let _txt = ui.push_style_color(imgui::StyleColor::Text, EL_HOT);
-        if ui.button_with_size("HANG UP", [avail_w, 26.0]) {
+        if ui.button_with_size("HANG UP", [avail_w, 24.0]) {
             engine.hang_up();
             state.last_error_banner = None;
         }
@@ -66,10 +66,17 @@ pub(super) fn render_controls_content(
     }
 
     ui.separator();
-    ui.text_colored(EL_HOT, "MODEM");
+
+    // Compact aligned instrument-rack label column so every control fits cleanly without scrollbars.
+    let label_col_w = 50.0f32;
+    let inline_label = |label: &str| {
+        ui.align_text_to_frame_padding();
+        ui.text_colored(EL_MUTED, label);
+        ui.same_line_with_pos(label_col_w + 6.0);
+    };
 
     // Modulation Preset selector.
-    ui.text_colored(EL_MUTED, "Preset");
+    inline_label("Preset");
     ui.set_next_item_width(-1.0);
     if let Some(_cb) = ui.begin_combo("##preset", engine.config.preset.label()) {
         for preset in ModemPreset::ALL {
@@ -103,7 +110,7 @@ pub(super) fn render_controls_content(
     }
 
     // Duplex Mode selector.
-    ui.text_colored(EL_MUTED, "Duplex");
+    inline_label("Duplex");
     ui.set_next_item_width(-1.0);
     if let Some(_cb) = ui.begin_combo("##duplex", engine.config.duplex.label()) {
         for mode in DuplexMode::ALL {
@@ -127,7 +134,7 @@ pub(super) fn render_controls_content(
     }
 
     // Audio Output (TX / Speaker) & Input (RX / Mic) or Virtual Wire selectors.
-    ui.text_colored(EL_MUTED, "Audio Out (TX)");
+    inline_label("TX Out");
     let auto_out_lbl = if engine.config.is_loopback {
         "Auto (Virtual Cable)"
     } else {
@@ -140,8 +147,8 @@ pub(super) fn render_controls_content(
     } else {
         auto_out_lbl.to_string()
     };
-    let refresh_w = 48.0;
-    ui.set_next_item_width((avail_w - refresh_w - 6.0).max(80.0));
+    let refresh_w = 44.0;
+    ui.set_next_item_width((ui.content_region_avail()[0] - refresh_w - 6.0).max(60.0));
     if let Some(_cb) = ui.begin_combo("##audio_out", &current_out_label) {
         if ui
             .selectable_config("Virtual Wire (Simulator)")
@@ -187,7 +194,7 @@ pub(super) fn render_controls_content(
     }
 
     if !engine.config.virtual_wire {
-        ui.text_colored(EL_MUTED, "Audio In (RX / Mic)");
+        inline_label("RX In");
         let auto_in_lbl = if engine.config.is_loopback {
             "Auto (Match Output)"
         } else {
@@ -240,7 +247,7 @@ pub(super) fn render_controls_content(
     draw_rx_vu_meter(ui, avail_w, rx_db);
 
     let mut rx_gain = engine.audio_params.get_rx_gain();
-    let agc_w = 56.0;
+    let agc_w = 50.0;
     ui.set_next_item_width((avail_w - agc_w - 6.0).max(80.0));
     if ui
         .slider_config("##rx_gain", 0.25, 8.0)
@@ -289,14 +296,20 @@ pub(super) fn render_controls_content(
         }
 
         let mut pstn = engine.audio_params.get_pstn_filter();
-        if ui.checkbox("PSTN 300-3400 Hz Filter", &mut pstn) {
+        let pstn_lbl = if engine.config.duplex.is_mono() {
+            "PSTN 3.4k##pstn"
+        } else {
+            "PSTN 300-3400 Hz Filter##pstn"
+        };
+        if ui.checkbox(pstn_lbl, &mut pstn) {
             engine.config.pstn_filter = pstn;
             engine.audio_params.set_pstn_filter(pstn);
         }
 
         if engine.config.duplex.is_mono() {
+            ui.same_line();
             let mut room_echo = engine.audio_params.get_room_echo_enabled();
-            if ui.checkbox("Room Echo Sim", &mut room_echo) {
+            if ui.checkbox("Echo##room_echo", &mut room_echo) {
                 engine.audio_params.set_room_echo_enabled(room_echo);
             }
             if room_echo {
@@ -315,37 +328,39 @@ pub(super) fn render_controls_content(
     }
 
     ui.separator();
-    ui.text_colored(EL_HOT, "OPTIONS");
 
+    // Compact Monitor + Volume + Filter Mcast single row.
     let mut mon_on = engine.audio_params.get_monitor_enabled();
-    if ui.checkbox("Monitor", &mut mon_on) {
+    if ui.checkbox("Mon##mon_on", &mut mon_on) {
         engine.config.monitor_enabled = mon_on;
         engine.audio_params.set_monitor_enabled(mon_on);
+    }
+    ui.same_line();
+    let mcast_w = 64.0;
+    let vol_w = (ui.content_region_avail()[0] - mcast_w - 6.0).max(70.0);
+    let mut mon_vol = engine.audio_params.get_monitor_volume() * 100.0;
+    ui.set_next_item_width(vol_w);
+    if ui
+        .slider_config("##mon_vol", 0.0, 100.0)
+        .display_format("Vol: %.0f%%")
+        .build(&mut mon_vol)
+    {
+        engine.config.monitor_volume = mon_vol / 100.0;
+        engine.audio_params.set_monitor_volume(mon_vol / 100.0);
     }
     ui.same_line();
     let mut filt = engine
         .filter_multicast
         .load(std::sync::atomic::Ordering::Relaxed);
-    if ui.checkbox("Filter Mcast", &mut filt) {
+    if ui.checkbox("Mcast##filt_mc", &mut filt) {
         engine.config.filter_multicast = filt;
         engine
             .filter_multicast
             .store(filt, std::sync::atomic::Ordering::Relaxed);
     }
 
-    let mut mon_vol = engine.audio_params.get_monitor_volume() * 100.0;
-    ui.set_next_item_width(-1.0);
-    if ui
-        .slider_config("##mon_vol", 0.0, 100.0)
-        .display_format("Monitor Vol: %.0f%%")
-        .build(&mut mon_vol)
-    {
-        engine.config.monitor_volume = mon_vol / 100.0;
-        engine.audio_params.set_monitor_volume(mon_vol / 100.0);
-    }
-
     // Handshake Protocol Style selector.
-    ui.text_colored(EL_MUTED, "Handshake");
+    inline_label("HShake");
     ui.set_next_item_width(-1.0);
     if let Some(_cb) = ui.begin_combo("##hs_style", engine.config.handshake_style.label()) {
         for style in HandshakeStyle::ALL {
@@ -387,10 +402,9 @@ pub(super) fn render_controls_content(
     drop(_dis);
 
     // Editable DTMF dial number (synced live with ATDT <number>) + Dry-Run toggle.
-    ui.text_colored(EL_MUTED, "Dial#");
-    ui.same_line();
+    inline_label("Dial#");
     let dial_w = if !running {
-        (ui.content_region_avail()[0] - 88.0).max(70.0)
+        (ui.content_region_avail()[0] - 74.0).max(60.0)
     } else {
         -1.0
     };
@@ -423,7 +437,8 @@ pub(super) fn render_led_strip_content(ui: &Ui, snap: &TelemetrySnapshot) {
     let origin = ui.cursor_screen_pos();
     let avail = ui.content_region_avail();
     let mut x = origin[0] + 6.0;
-    let y = origin[1] + (avail[1] * 0.5).clamp(10.0, 18.0);
+    let strip_h = avail[1].floor().max(16.0);
+    let y = origin[1] + (strip_h * 0.5).clamp(8.0, 16.0);
 
     x = draw_led_group(
         &draw,
@@ -446,7 +461,7 @@ pub(super) fn render_led_strip_content(ui: &Ui, snap: &TelemetrySnapshot) {
         x += 18.0;
         draw.add_line(
             [x - 10.0, origin[1] + 2.0],
-            [x - 10.0, origin[1] + avail[1].max(22.0) - 2.0],
+            [x - 10.0, origin[1] + strip_h - 2.0],
             EL_GRID,
         )
         .build();
@@ -492,7 +507,7 @@ pub(super) fn render_led_strip_content(ui: &Ui, snap: &TelemetrySnapshot) {
         );
     }
 
-    ui.dummy([avail[0].max(10.0), avail[1].max(22.0)]);
+    ui.dummy([avail[0].floor().max(10.0), strip_h]);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -89,6 +89,9 @@ pub struct DashboardState {
     pub at_history_cursor: Option<usize>,
     pub at_scroll_to_bottom: bool,
     pub at_refocus_input: bool,
+    /// Per-window `(title, scroll_max_x, scroll_max_y)` captured in tests to audit scrollbars.
+    #[cfg(test)]
+    pub test_window_scroll_max: Vec<(&'static str, f32, f32)>,
 }
 
 impl Default for DashboardState {
@@ -125,12 +128,26 @@ impl Default for DashboardState {
             at_history_cursor: None,
             at_scroll_to_bottom: true,
             at_refocus_input: false,
+            #[cfg(test)]
+            test_window_scroll_max: Vec::new(),
         }
+    }
+}
+
+#[inline]
+fn record_test_scroll(_ui: &Ui, _state: &mut DashboardState, _title: &'static str) {
+    #[cfg(test)]
+    {
+        _state
+            .test_window_scroll_max
+            .push((_title, _ui.scroll_max_x(), _ui.scroll_max_y()));
     }
 }
 
 /// Render the dockspace host, main menu bar, and all modular dockable windows.
 pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut DashboardState) {
+    #[cfg(test)]
+    state.test_window_scroll_max.clear();
     let snap = engine.telemetry.snapshot();
     let prev_at_lines = state.at.lines.len();
     state.at.sync_link_state(engine, &snap);
@@ -174,6 +191,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         let mut open = state.show_leds;
         ui.window(WIN_LEDS).opened(&mut open).build(|| {
             render_led_strip_content(ui, &snap);
+            record_test_scroll(ui, state, WIN_LEDS);
         });
         state.show_leds = open;
     }
@@ -182,6 +200,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         let mut open = state.show_control;
         ui.window(WIN_CONTROL).opened(&mut open).build(|| {
             render_controls_content(ui, engine, &snap, state);
+            record_test_scroll(ui, state, WIN_CONTROL);
         });
         state.show_control = open;
     }
@@ -190,6 +209,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         let mut open = state.show_osc;
         ui.window(WIN_OSC).opened(&mut open).build(|| {
             render_oscilloscope_content(ui, &snap, state);
+            record_test_scroll(ui, state, WIN_OSC);
         });
         state.show_osc = open;
     }
@@ -198,6 +218,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         let mut open = state.show_fft;
         ui.window(WIN_FFT).opened(&mut open).build(|| {
             render_fft_content(ui, engine, &snap, state);
+            record_test_scroll(ui, state, WIN_FFT);
         });
         state.show_fft = open;
     }
@@ -206,6 +227,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         let mut open = state.show_constellation;
         ui.window(WIN_CONSTELLATION).opened(&mut open).build(|| {
             render_constellation_content(ui, engine, &snap, state);
+            record_test_scroll(ui, state, WIN_CONSTELLATION);
         });
         state.show_constellation = open;
     }
@@ -214,6 +236,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         let mut open = state.show_node_a;
         ui.window(WIN_NODE_A).opened(&mut open).build(|| {
             render_node_content(ui, &snap.node_a, EL_BRIGHT);
+            record_test_scroll(ui, state, WIN_NODE_A);
         });
         state.show_node_a = open;
     }
@@ -223,6 +246,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
             let mut open = state.show_node_b;
             ui.window(WIN_NODE_B).opened(&mut open).build(|| {
                 render_node_content(ui, nb, EL_ORANGE);
+                record_test_scroll(ui, state, WIN_NODE_B);
             });
             state.show_node_b = open;
         }
@@ -232,6 +256,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         let mut open = state.show_packets;
         ui.window(WIN_PACKETS).opened(&mut open).build(|| {
             render_packets_content(ui, engine, &snap, state);
+            record_test_scroll(ui, state, WIN_PACKETS);
         });
         state.show_packets = open;
     }
@@ -240,6 +265,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
         let mut open = state.show_logs;
         ui.window(WIN_LOGS).opened(&mut open).build(|| {
             render_logs_content(ui, engine, &snap, state);
+            record_test_scroll(ui, state, WIN_LOGS);
         });
         state.show_logs = open;
     }
@@ -251,6 +277,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
             .opened(&mut open)
             .build(|| {
                 render_at_terminal_content(ui, engine, state);
+                record_test_scroll(ui, state, WIN_AT_TERMINAL);
             });
         state.show_at_terminal = open;
     }
@@ -262,6 +289,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
             .opened(&mut open)
             .build(|| {
                 render_channel_diag_content(ui, engine, &snap, state);
+                record_test_scroll(ui, state, WIN_CHANNEL_DIAG);
             });
         state.show_channel_diag = open;
     }
@@ -273,6 +301,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
             .opened(&mut open)
             .build(|| {
                 render_help_content(ui, engine, state);
+                record_test_scroll(ui, state, WIN_HELP);
             });
         state.show_help = open;
     }
@@ -285,6 +314,7 @@ pub fn render_dashboard(ui: &Ui, engine: &mut ModemEngine, state: &mut Dashboard
             .opened(&mut open)
             .build(|| {
                 render_about_content(ui, &mut close_clicked);
+                record_test_scroll(ui, state, WIN_ABOUT);
             });
         state.show_about = open && !close_clicked;
     }

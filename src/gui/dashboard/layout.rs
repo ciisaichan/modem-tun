@@ -43,24 +43,24 @@ pub(super) fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset
 
         match preset {
             LayoutPreset::DefaultInstrument => {
-                // Top slim rack strip for Hardware LEDs (~8% height).
+                // Top slim rack strip for Hardware LEDs (~6.8% height).
                 let mut top_leds: sys::ImGuiID = 0;
                 let mut rest: sys::ImGuiID = 0;
                 sys::igDockBuilderSplitNode(
                     dockspace_id,
                     sys::ImGuiDir_Up,
-                    0.09,
+                    0.068,
                     &mut top_leds,
                     &mut rest,
                 );
 
-                // Split remaining height into middle analyzer row (57%) and bottom telemetry/logs (43%).
+                // Split remaining height into middle analyzer row (58%) and bottom telemetry/logs (42%).
                 let mut mid_row: sys::ImGuiID = 0;
                 let mut bot_row: sys::ImGuiID = 0;
                 sys::igDockBuilderSplitNode(
                     rest,
                     sys::ImGuiDir_Up,
-                    0.57,
+                    0.58,
                     &mut mid_row,
                     &mut bot_row,
                 );
@@ -96,13 +96,13 @@ pub(super) fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset
                     &mut col_const,
                 );
 
-                // Bottom row: Nodes column (34%) | Packet Inspector (38%) | Event Log (28%).
+                // Bottom row: Nodes column (29%) | Packet Inspector (42%) | Event Log (29%).
                 let mut bot_nodes: sys::ImGuiID = 0;
                 let mut bot_right: sys::ImGuiID = 0;
                 sys::igDockBuilderSplitNode(
                     bot_row,
                     sys::ImGuiDir_Left,
-                    0.34,
+                    0.29,
                     &mut bot_nodes,
                     &mut bot_right,
                 );
@@ -112,7 +112,7 @@ pub(super) fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset
                 sys::igDockBuilderSplitNode(
                     bot_right,
                     sys::ImGuiDir_Left,
-                    0.58,
+                    0.60,
                     &mut bot_pkts,
                     &mut bot_logs,
                 );
@@ -171,7 +171,7 @@ pub(super) fn build_dock_layout(dockspace_id: sys::ImGuiID, preset: LayoutPreset
                 sys::igDockBuilderSplitNode(
                     main_area,
                     sys::ImGuiDir_Up,
-                    0.09,
+                    0.068,
                     &mut top_leds,
                     &mut right_rest,
                 );

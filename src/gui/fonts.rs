@@ -134,6 +134,9 @@ mod tests {
 
     #[test]
     fn system_cjk_fallback_loads_and_renders_chinese_device_glyphs() {
+        let _imgui_guard = crate::gui::IMGUI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut imgui = Context::create();
         imgui.set_ini_filename(None);
         let summary = configure_fonts(&mut imgui, None, true, 2.0);

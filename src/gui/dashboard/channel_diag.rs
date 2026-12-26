@@ -65,17 +65,19 @@ pub(super) fn render_channel_diag_content(
 
     let avail = ui.content_region_avail();
     let w = avail[0].max(100.0).floor();
-    let total_h = avail[1].max(110.0).floor();
+    let total_h = avail[1].max(96.0).floor();
     let has_aec_ir = !node.aec_ir_preview.is_empty();
+    // ImGui automatically inserts `item_spacing.y` (4 px) between consecutive plot dummies.
     let (upper_h, lower_h, aec_h) = if has_aec_ir {
-        let ah = (total_h * 0.24).floor().clamp(38.0, 64.0);
-        let rem = (total_h - ah - 10.0).max(80.0);
-        let uh = (rem * 0.54).floor().max(42.0);
-        let lh = (rem - uh - 4.0).floor().max(38.0);
+        let ah = (total_h * 0.24).floor().clamp(34.0, 60.0);
+        let rem = (total_h - ah - 8.0).max(56.0);
+        let uh = (rem * 0.54).floor().max(28.0);
+        let lh = (rem - uh).floor().max(28.0);
         (uh, lh, ah)
     } else {
-        let uh = (total_h * 0.56).floor().max(54.0);
-        let lh = (total_h - uh - 6.0).floor().max(50.0);
+        let rem = (total_h - 4.0).max(60.0);
+        let uh = (rem * 0.56).floor().max(30.0);
+        let lh = (rem - uh).floor().max(30.0);
         (uh, lh, 0.0)
     };
 
@@ -143,8 +145,6 @@ pub(super) fn render_channel_diag_content(
         ui.dummy([w, upper_h]);
     }
 
-    ui.dummy([0.0, 4.0]);
-
     // 2. Lower plot: 8-Subband Adaptive QAM Bit-Loading Bars (`SB0..SB7`).
     {
         let raw = ui.cursor_screen_pos();
@@ -209,7 +209,6 @@ pub(super) fn render_channel_diag_content(
 
     // 3. Optional AEC Echo Impulse Response strip (`0..53.3 ms` after `D_bulk`) when AEC is active.
     if has_aec_ir && aec_h > 10.0 {
-        ui.dummy([0.0, 4.0]);
         let raw = ui.cursor_screen_pos();
         let origin = [raw[0].floor(), raw[1].floor()];
         let end = [origin[0] + w, origin[1] + aec_h];

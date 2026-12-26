@@ -70,6 +70,9 @@ fn render_dashboard_to_png(
     height: u32,
     out_path: &Path,
 ) {
+    let _imgui_guard = crate::gui::IMGUI_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut imgui = Context::create();
     imgui.set_ini_filename(None);
     {
@@ -515,4 +518,114 @@ fn default_dashboard_hides_channel_diag_and_at_terminal() {
     assert!(!st.show_at_terminal, "AT Terminal must be hidden by default");
     assert!(st.show_control && st.show_osc && st.show_fft && st.show_constellation);
     assert!(st.show_packets && st.show_logs);
+}
+
+fn measure_window_scrolls(
+    engine: &mut ModemEngine,
+    state: &mut DashboardState,
+    width: u32,
+    height: u32,
+) -> Vec<(&'static str, f32, f32)> {
+    let _imgui_guard = crate::gui::IMGUI_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut imgui = Context::create();
+    imgui.set_ini_filename(None);
+    {
+        let io = imgui.io_mut();
+        io.config_flags |= ConfigFlags::DOCKING_ENABLE;
+        io.config_docking_with_shift = false;
+        io.config_docking_always_tab_bar = false;
+        io.display_size = [width as f32, height as f32];
+        io.display_framebuffer_scale = [1.0, 1.0];
+    }
+    apply_el_amber_theme(imgui.style_mut());
+    let _ = configure_fonts(&mut imgui, None, false, 1.0);
+    let _ = imgui.fonts().build_rgba32_texture();
+
+    // Run 5 frames so DockBuilder commits split geometry AND Dear ImGui updates ScrollMax cleanly.
+    for _ in 0..5 {
+        imgui
+            .io_mut()
+            .update_delta_time(std::time::Duration::from_millis(16));
+        let ui = imgui.frame();
+        render_dashboard(ui, engine, state);
+        let _ = imgui.render();
+    }
+    state.test_window_scroll_max.clone()
+}
+
+#[test]
+fn default_layout_has_no_unintended_scrollbars() {
+    let cases = [
+        ("1420x900 RealAudio V29 Stereo", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false),
+        ("1420x900 RealAudio VX1 HalfDuplex", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, false, false),
+        ("1420x900 VirtualWire V29 Stereo", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false),
+        ("1420x900 VirtualWire VX1 HalfDuplex+Echo", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true),
+        ("1420x900 VirtualWire V21 FddMono+Echo", 1420, 900, ModemPreset::V21, DuplexMode::FddMono, true, true),
+        ("1280x800 RealAudio V29 Stereo (Laptop)", 1280, 800, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false),
+        ("1280x800 VirtualWire VX1 HalfDuplex+Echo", 1280, 800, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true),
+    ];
+
+    let mut failures = Vec::new();
+    for (label, w, h, preset, duplex, vwire, room_echo) in cases {
+        let mut engine = build_populated_engine(preset, duplex);
+        engine.config.virtual_wire = vwire;
+        engine.audio_params.set_room_echo_enabled(room_echo);
+        let mut state = DashboardState::default();
+        let scrolls = measure_window_scrolls(&mut engine, &mut state, w, h);
+        for (win, sx, sy) in scrolls {
+            if sx > 0.5 || sy > 0.5 {
+                let msg = format!("[{}] window '{}' has scrollbar: scroll_max=({:.1}, {:.1})", label, win, sx, sy);
+                println!("OVERFLOW: {}", msg);
+                failures.push(msg);
+            }
+        }
+    }
+
+    // Also audit optional windows (Channel Diag with AEC IR, AT Terminal, About, Signal Focus layout).
+    {
+        let mut engine = build_populated_engine(ModemPreset::Vx2HyperOfdm, DuplexMode::AecFullDuplexMono);
+        engine.config.virtual_wire = false;
+        engine.telemetry.update_node(false, |n| {
+            n.aec_erle_db = 44.0;
+            n.aec_delay_ms = 21.0;
+            n.aec_ir_preview = vec![0.3; 64];
+            n.bin_snr_db = vec![38.0; 228];
+        });
+        let mut state = DashboardState::default();
+        state.show_channel_diag = true;
+        state.show_fft = false;
+        state.show_at_terminal = true;
+        state.show_logs = false;
+        state.show_about = true;
+        let scrolls = measure_window_scrolls(&mut engine, &mut state, 1420, 900);
+        for (win, sx, sy) in scrolls {
+            if sx > 0.5 || sy > 0.5 {
+                let msg = format!("[1420x900 Diag+AT+About] window '{}' has scrollbar: scroll_max=({:.1}, {:.1})", win, sx, sy);
+                println!("OVERFLOW: {}", msg);
+                failures.push(msg);
+            }
+        }
+    }
+    {
+        let mut engine = build_populated_engine(ModemPreset::V29_9600, DuplexMode::StereoSplit);
+        engine.config.virtual_wire = false;
+        let mut state = DashboardState::default();
+        state.pending_layout_reset = Some(LayoutPreset::SignalAnalyzerFocus);
+        let scrolls = measure_window_scrolls(&mut engine, &mut state, 1420, 900);
+        for (win, sx, sy) in scrolls {
+            if sx > 0.5 || sy > 0.5 {
+                let msg = format!("[1420x900 SignalFocus] window '{}' has scrollbar: scroll_max=({:.1}, {:.1})", win, sx, sy);
+                println!("OVERFLOW: {}", msg);
+                failures.push(msg);
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "Detected unintended scrollbars in default layouts:\n{}",
+        failures.join("\n")
+    );
 }
