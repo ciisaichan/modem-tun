@@ -1,5 +1,11 @@
 /target/
+/.archify/
+/dist/
+
 modem_tun_layout.ini
+wintun.dll
 .DS_Store
 *.swp
 *.swo
+*.tar.gz
+*.zip

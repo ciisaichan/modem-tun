@@ -3,6 +3,9 @@ name = "modem-tun"
 version = "0.1.0"
 edition = "2021"
 description = "Cross-platform IP-over-Audio dial-up & wideband modem (Bell 103..V.32, V.X1, V.X2, GUI + Headless)"
+license = "MIT"
+repository = "https://github.com/ciisaichan/modem-tun"
+readme = "README.md"
 
 [dependencies]
 # CLI and logging
@@ -20,10 +23,10 @@ rustfft = "6.2"
 crc32fast = "1.4"
 rand = "0.8"
 
-# Native macOS syscalls (utun)
+# Native Unix syscalls (TUN / signal handling)
 libc = "0.2"
 
-# Dear ImGui + native Metal rendering via wgpu
+# Dear ImGui + cross-platform GPU rendering via wgpu
 imgui = { version = "0.12", features = ["tables-api", "docking"] }
 imgui-wgpu = "0.28"
 imgui-winit-support = "0.13"
