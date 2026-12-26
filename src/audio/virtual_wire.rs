@@ -123,7 +123,7 @@ pub fn start_virtual_wire(
                     thread::sleep(next_tick - now);
                 }
                 next_tick += block_dur;
-                if next_tick + Duration::from_millis(40) < Instant::now() {
+                if next_tick + Duration::from_millis(120) < Instant::now() {
                     next_tick = Instant::now();
                 }
 

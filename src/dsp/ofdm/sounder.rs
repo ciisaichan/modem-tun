@@ -96,13 +96,14 @@ pub fn analyze_vx2_sounder(samples: &[f32]) -> Option<Vx2LineProbeResult> {
         dot.abs() / (sig_e * ref_e).sqrt().max(1e-9)
     };
 
-    // Search at 1-sample resolution for the earliest correlation peak belonging to LTS copy #0
-    // (a 21 kHz wideband LTS autocorrelation peak is only ~2 samples wide, so coarser steps can skip it).
+    // Search at 1-sample resolution for the earliest periodic correlation peak belonging to LTS copy #0.
+    // Requiring `eval_corr(pos + 512) > 0.26` rejects transient chirp false-peaks (e.g. under PSTN LPF)
+    // that could otherwise shadow the true 8x-repeated LTS!
     let mut first_strong: Option<usize> = None;
     let mut pos = 0usize;
     while pos < max_search {
         let nc = eval_corr(pos);
-        if nc > 0.30 {
+        if nc > 0.30 && eval_corr(pos + OFDM_FFT_LEN) > 0.26 {
             first_strong = Some(pos);
             break;
         }
@@ -112,7 +113,7 @@ pub fn analyze_vx2_sounder(samples: &[f32]) -> Option<Vx2LineProbeResult> {
     let search_hi = (search_lo + 64).min(max_search);
     for p in search_lo..search_hi {
         let nc = eval_corr(p);
-        if nc > best_norm {
+        if nc > best_norm && eval_corr(p + OFDM_FFT_LEN) > 0.26 {
             best_norm = nc;
             best_pos = p;
         }
