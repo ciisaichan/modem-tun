@@ -228,7 +228,7 @@ pub enum DuplexMode {
     FddMono,
     /// Echo-blanked half-duplex on a single shared mono channel (single-band standards: Bell 202 / V.29 / V.32 / V.X1 / V.X2).
     HalfDuplexMono,
-    /// True 2-wire simultaneous full-duplex mono using PBFDAF-MDF Adaptive Acoustic Echo Cancellation (V.32 / V.X1 / V.X2).
+    /// [Experimental] True 2-wire simultaneous full-duplex mono using PBFDAF-MDF Adaptive Acoustic Echo Cancellation (V.32 / V.X1 / V.X2).
     AecFullDuplexMono,
 }
 
@@ -245,7 +245,7 @@ impl DuplexMode {
             DuplexMode::StereoSplit => "Stereo Split (4-Wire)",
             DuplexMode::FddMono => "FDD Mono (2-Wire)",
             DuplexMode::HalfDuplexMono => "Half-Duplex Mono (Acoustic)",
-            DuplexMode::AecFullDuplexMono => "AEC Full-Duplex Mono (2-Wire)",
+            DuplexMode::AecFullDuplexMono => "AEC Full-Duplex (Experimental)",
         }
     }
 

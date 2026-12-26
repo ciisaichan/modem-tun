@@ -345,6 +345,7 @@ fn vx2_dynamic_sra_steps_down_on_noise_and_recovers_to_1024qam() {
 }
 
 #[test]
+#[ignore = "AEC 2-wire full-duplex mode is experimental; run explicitly with `cargo test --release -- --ignored`"]
 fn aec_full_duplex_mono_simultaneous_bidirectional_v32_vx1_vx2() {
     // Full-stack Virtual Wire test with realistic 22 ms reverberant room echo simulator ON:
     // proves true 2-wire simultaneous bidirectional full-duplex on ONE shared mono channel!

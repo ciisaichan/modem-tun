@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/32371018-92c3-4cb0-a819-8c5d0ffc76bc
 ## 主要功能
 
 - **10 种调制协议（`300 bps` – `169.3 kbps`）**：涵盖 8 种经典窄带标准（`Bell 103` 至 `V.32 9600`），以及自研宽带 `V.X1 HyperBand`（80k 32-Cross QAM）与 `V.X2 HyperOFDM`（169.3k 净速率 DMT-OFDM 1024-QAM + QC-LDPC + 动态 SRA）。
-- **实时声学握手与多双工模式**：内置各时代 DTMF 拨号与握手音；支持 `Stereo Split`（四线立体声）、`FDD Mono`（频分单声道全双工）、`Half-Duplex Mono`（回声消隐半双工）及 `AEC Full-Duplex Mono`（PBFDAF-MDF 自适应回声抵消二线全双工）。
+- **实时声学握手与多双工模式**：内置各时代 DTMF 拨号与握手音；支持 `Stereo Split`（四线立体声）、`FDD Mono`（频分单声道全双工）、`Half-Duplex Mono`（回声消隐半双工）及 `AEC Full-Duplex Mono`（实验性功能，PBFDAF-MDF 自适应回声抵消二线全双工）。
 - **链路层与 Hayes AT 终端**：可自由开关 `V.42` LAPM 重传纠错与 `V.42bis` LZ77 压缩，内置交互式 Hayes / V.250 `AT` 终端（`ATDT`、`ATH`、`ATI6`、`AT&V`、`AT+MS`、`AT+SRA`）。
 - **开箱即用 GUI 与无头模式**：零参数启动默认进入可自由停靠的 GUI 界面（Loopback 模式下未检测到虚拟声卡时，自动切换为内置 `Virtual Wire` 信道仿真并提示）；无显示器服务器可通过 `--headless` 与 `--list-devices` 完整运行，支持 stdin 交互式 `AT` 指令及 `Ctrl+C`/`SIGTERM` 优雅释放网卡。
 - **跨平台支持**：原生适配 **macOS**（`utun` + CoreAudio）、**Windows**（`wintun.dll` + WASAPI）与 **Linux**（`/dev/net/tun` + ALSA/PipeWire/PulseAudio）。
@@ -65,7 +65,7 @@ flowchart LR
     Tun1 <--> NodeA["modem-tun (Node: Caller)"]
     NodeA <--> AudioA["扬声器输出 / 麦克风输入"]
   end
-  AudioA <==>|"3.5mm 音频线 或 空气声波 (FDD / 半双工 / AEC / 立体声)"| AudioB
+  AudioA <==>|"3.5mm 音频线 或 空气声波 (FDD / 半双工 / 立体声 / 实验性 AEC)"| AudioB
   subgraph HostB["设备 B (Answerer 被叫)"]
     AudioB["麦克风输入 / 扬声器输出"] <--> NodeB["modem-tun (Node: Answerer)"]
     NodeB <--> Tun2["TUN (10.66.0.2 -> 10.66.0.1)"]
@@ -113,7 +113,7 @@ curl http://10.66.0.2:8080/
 > [!TIP]
 > 隔空扬声器/麦克风实测前，请关闭两端系统的**语音隔离 / 麦克风降噪 / 系统回声消除**，否则系统语音滤波会直接滤掉调制解调器信号。
 
-在 **`Control -> Net & Link`** 中将 Mode 切换为 **`Node`**（设备 B 选 **`Answerer`**，设备 A 选 **`Caller`**），选择 **`FDD Mono`**（`Bell 103`–`V.22bis`）、**`Half-Duplex Mono`** 或 **`AEC Full-Duplex Mono`**（`V.32` / `V.X1` / `V.X2`），先点击被叫端 **`DIAL / CONNECT`**，再点击主叫端即可建链。
+在 **`Control -> Net & Link`** 中将 Mode 切换为 **`Node`**（设备 B 选 **`Answerer`**，设备 A 选 **`Caller`**），选择 **`FDD Mono`**（`Bell 103`–`V.22bis`）、**`Half-Duplex Mono`** 或 **`AEC Full-Duplex Mono`**（实验性功能，`V.32` / `V.X1` / `V.X2`），先点击被叫端 **`DIAL / CONNECT`**，再点击主叫端即可建链。
 
 ### 4. 无头服务器 / CLI 模式（Headless）
 

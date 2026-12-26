@@ -309,7 +309,7 @@ pub(super) fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut Das
             );
 
             ui.spacing();
-            ui.text_colored(EL_HOT, "Option C: True 2-Wire AEC Full-Duplex Mono (V.32 / V.X1 / V.X2)");
+            ui.text_colored(EL_HOT, "Option C: 2-Wire AEC Full-Duplex Mono [Experimental] (V.32 / V.X1 / V.X2)");
             ui.text_wrapped(
                 "Runs PBFDAF-MDF Adaptive Acoustic Echo Cancellation + alternating EC-TRN calibration so both ends transmit simultaneously on ONE mono channel:",
             );

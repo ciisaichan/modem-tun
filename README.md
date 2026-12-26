@@ -16,7 +16,7 @@ https://github.com/user-attachments/assets/32371018-92c3-4cb0-a819-8c5d0ffc76bc
 ## Features
 
 - **10 Modulation Standards (`300 bps` – `169.3 kbps`)**: 8 historical Bell / ITU-T voiceband presets (`Bell 103` through `V.32 9600`) plus wideband `V.X1 HyperBand` (80k 32-Cross QAM) and `V.X2 HyperOFDM` (169.3k net DMT-OFDM 1024-QAM + QC-LDPC + Dynamic SRA).
-- **Live Acoustic Handshakes & Audio Modes**: Era-specific DTMF + handshake tones; supports `Stereo Split` (4-wire), `FDD Mono`, `Half-Duplex Mono`, and 2-wire simultaneous `AEC Full-Duplex Mono` (PBFDAF-MDF).
+- **Live Acoustic Handshakes & Audio Modes**: Era-specific DTMF + handshake tones; supports `Stereo Split` (4-wire), `FDD Mono`, `Half-Duplex Mono`, and experimental 2-wire simultaneous `AEC Full-Duplex Mono` (PBFDAF-MDF).
 - **Link Layer & Hayes AT**: Toggleable `V.42` LAPM ARQ, `V.42bis` LZ77 compression, and an interactive Hayes / V.250 `AT` terminal (`ATDT`, `ATH`, `ATI6`, `AT&V`, `AT+MS`, `AT+SRA`).
 - **Out-of-the-Box GUI & Headless CLI**: Zero-flag launch opens the dockable GUI (auto-activates the built-in Virtual Wire simulator with a notice when no virtual audio cable is installed); `--headless` provides full server/CLI operation with `--list-devices`, interactive stdin AT/commands, and clean `Ctrl+C`/`SIGTERM` TUN teardown.
 - **Cross-Platform**: Native TUN and audio support on **macOS** (`utun` + CoreAudio), **Windows** (`wintun.dll` + WASAPI), and **Linux** (`/dev/net/tun` + ALSA/PipeWire/PulseAudio).
@@ -63,7 +63,7 @@ flowchart LR
     Tun1 <--> NodeA["modem-tun (Node: Caller)"]
     NodeA <--> AudioA["Audio Out / Mic In"]
   end
-  AudioA <==>|"3.5mm Audio Cable or Acoustic Air (FDD / Half-Duplex / AEC / Stereo)"| AudioB
+  AudioA <==>|"3.5mm Audio Cable or Acoustic Air (FDD / Half-Duplex / Stereo / Exp. AEC)"| AudioB
   subgraph HostB["Machine B (Answerer)"]
     AudioB["Mic In / Audio Out"] <--> NodeB["modem-tun (Node: Answerer)"]
     NodeB <--> Tun2["TUN (10.66.0.2 -> 10.66.0.1)"]
@@ -111,7 +111,7 @@ curl http://10.66.0.2:8080/
 > [!TIP]
 > Disable OS **Voice Isolation / Mic Noise Suppression / Acoustic Echo Cancellation** on both machines — voice filters aggressively notch out modem tones.
 
-Switch **Mode** to **`Node`** in **`Control -> Net & Link`** (Machine B as **`Answerer`**, Machine A as **`Caller`**), choose **`FDD Mono`** (for `Bell 103`–`V.22bis`), **`Half-Duplex Mono`**, or **`AEC Full-Duplex Mono`** (for `V.32` / `V.X1` / `V.X2`), click **`DIAL / CONNECT`** on the Answerer first, then the Caller.
+Switch **Mode** to **`Node`** in **`Control -> Net & Link`** (Machine B as **`Answerer`**, Machine A as **`Caller`**), choose **`FDD Mono`** (for `Bell 103`–`V.22bis`), **`Half-Duplex Mono`**, or **`AEC Full-Duplex Mono`** *(experimental, for `V.32` / `V.X1` / `V.X2`)*, click **`DIAL / CONNECT`** on the Answerer first, then the Caller.
 
 ### 4. Headless / Server CLI Mode
 
