@@ -357,6 +357,12 @@ impl V42Link {
         self.in_flight.len() < self.window_size
     }
 
+    /// True when there are no unacked frames in flight and no pending supervisory ACK/REJ timers.
+    #[inline]
+    pub fn is_quiescent(&self) -> bool {
+        self.in_flight.is_empty() && self.ack_pending_since.is_none() && !self.rej_pending
+    }
+
     #[inline]
     #[allow(dead_code)]
     pub fn in_flight_count(&self) -> usize {

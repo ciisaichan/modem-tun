@@ -45,9 +45,12 @@ pub(super) fn spawn_rx_data_worker(
     thread::Builder::new()
         .name(thread_name.to_string())
         .spawn(move || {
-            let mut chunk = vec![0.0f32; 256];
-            let zeros = [0.0f32; 256];
+            let mut chunk = vec![0.0f32; 1024];
+            let zeros = [0.0f32; 1024];
             let mut last_aec_poll = Instant::now();
+            let mut last_carrier_detect = false;
+            let mut last_aec_erle = -1.0f32;
+            let mut last_aec_delay = -1.0f32;
 
             while !stop.load(Ordering::Relaxed) {
                 if let Some(ref ctrl) = aec_ctrl {
@@ -56,27 +59,26 @@ pub(super) fn spawn_rx_data_worker(
                         let erle = ctrl.erle_db();
                         let delay = ctrl.delay_ms();
                         let ir = ctrl.ir_preview();
-                        telemetry.update_node(is_node_b, |n| {
-                            n.aec_erle_db = erle;
-                            n.aec_delay_ms = delay;
-                            if !ir.is_empty() {
-                                n.aec_ir_preview = ir;
-                            }
-                        });
+                        if (erle - last_aec_erle).abs() > 1e-3
+                            || (delay - last_aec_delay).abs() > 1e-3
+                            || !ir.is_empty()
+                        {
+                            last_aec_erle = erle;
+                            last_aec_delay = delay;
+                            telemetry.update_node(is_node_b, |n| {
+                                n.aec_erle_db = erle;
+                                n.aec_delay_ms = delay;
+                                if !ir.is_empty() {
+                                    n.aec_ir_preview = ir;
+                                }
+                            });
+                        }
                     }
                 }
-                let mut count = 0;
-                while count < chunk.len() {
-                    if let Some(s) = audio_rx.try_pop() {
-                        chunk[count] = s;
-                        count += 1;
-                    } else {
-                        break;
-                    }
-                }
+                let count = audio_rx.pop_slice(&mut chunk);
 
                 if count == 0 {
-                    thread::sleep(Duration::from_millis(3));
+                    thread::sleep(Duration::from_millis(5));
                     continue;
                 }
 
@@ -98,24 +100,32 @@ pub(super) fn spawn_rx_data_worker(
                     o
                 };
 
-                telemetry.update_node(is_node_b, |n| {
-                    n.carrier_detect = out.carrier_detect;
-                    n.sync_locks += out.new_sync_locks;
-                    if out.new_header_errors > 0 {
-                        for _ in 0..out.new_header_errors {
-                            n.record_header_error();
+                if out.carrier_detect != last_carrier_detect
+                    || out.new_sync_locks > 0
+                    || out.new_header_errors > 0
+                    || !out.constellation_points.is_empty()
+                    || out.channel_diag.is_some()
+                {
+                    last_carrier_detect = out.carrier_detect;
+                    telemetry.update_node(is_node_b, |n| {
+                        n.carrier_detect = out.carrier_detect;
+                        n.sync_locks += out.new_sync_locks;
+                        if out.new_header_errors > 0 {
+                            for _ in 0..out.new_header_errors {
+                                n.record_header_error();
+                            }
                         }
-                    }
-                    if !out.constellation_points.is_empty() {
-                        n.push_constellation(&out.constellation_points);
-                    }
-                    if let Some(ref diag) = out.channel_diag {
-                        n.subband_snr_db = diag.subband_snr_db;
-                        n.subband_atten_db = diag.subband_atten_db;
-                        n.bin_snr_db = diag.bin_snr_db.clone();
-                        n.rx_vx2_profile = Some(diag.rx_profile);
-                    }
-                });
+                        if !out.constellation_points.is_empty() {
+                            n.push_constellation(&out.constellation_points);
+                        }
+                        if let Some(ref diag) = out.channel_diag {
+                            n.subband_snr_db = diag.subband_snr_db;
+                            n.subband_atten_db = diag.subband_atten_db;
+                            n.bin_snr_db = diag.bin_snr_db.clone();
+                            n.rx_vx2_profile = Some(diag.rx_profile);
+                        }
+                    });
+                }
 
                 // Feed live per-frame V.X2 channel diagnostics into the SRA controller.
                 if let (Some(ref diag), Some(ref mut sra)) = (&out.channel_diag, &mut sra_ctrl) {

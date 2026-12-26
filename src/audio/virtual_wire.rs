@@ -67,11 +67,16 @@ pub fn start_virtual_wire(
         None
     };
 
-    let (mut mon_mix_p, mon_mix_c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY * 2).split();
-    let monitor_stream = if enable_speaker_monitor {
-        start_monitor_only_stream(mon_mix_c).map(|(s, _)| s)
+    let (mut mon_mix_p, monitor_stream) = if enable_speaker_monitor {
+        let (p, c) = HeapRb::<f32>::new(AUDIO_RING_CAPACITY * 2).split();
+        let stream = start_monitor_only_stream(c).map(|(s, _)| s);
+        if stream.is_some() {
+            (Some(p), stream)
+        } else {
+            (None, None)
+        }
     } else {
-        None
+        (None, None)
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -98,14 +103,12 @@ pub fn start_virtual_wire(
             };
             let mut aec_pub_tick: u32 = 0;
             let mut active_room_delay_ms = params.get_room_echo_delay_ms();
-            let mut echo_self_a =
-                RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, false);
-            let mut echo_self_b =
-                RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, true);
-            let mut far_a_to_b =
-                RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34);
-            let mut far_b_to_a =
-                RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34);
+            let mut room_sim: Option<(
+                RoomEchoChannel,
+                RoomEchoChannel,
+                RoomEchoChannel,
+                RoomEchoChannel,
+            )> = None;
             // Process in 5 ms blocks (240 frames at 48 kHz) for smooth low-latency pacing.
             const BLOCK: usize = 240;
             let block_dur = Duration::from_micros(5_000);
@@ -137,16 +140,14 @@ pub fn start_virtual_wire(
                 let rx_agc = params.get_rx_agc();
                 let room_echo_on = params.get_room_echo_enabled();
                 let desired_delay_ms = params.get_room_echo_delay_ms();
-                if desired_delay_ms != active_room_delay_ms {
+                if is_mono && room_echo_on && (room_sim.is_none() || desired_delay_ms != active_room_delay_ms) {
                     active_room_delay_ms = desired_delay_ms;
-                    echo_self_a =
-                        RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, false);
-                    echo_self_b =
-                        RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, true);
-                    far_a_to_b =
-                        RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34);
-                    far_b_to_a =
-                        RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34);
+                    room_sim = Some((
+                        RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, false),
+                        RoomEchoChannel::realistic_room(active_room_delay_ms as f32, 0.52, true),
+                        RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34),
+                        RoomEchoChannel::direct_acoustic_path(active_room_delay_ms as f32, 0.34),
+                    ));
                 }
                 let mut last_rms0 = 0.0f32;
                 let mut last_rms1 = 0.0f32;
@@ -178,18 +179,29 @@ pub fn start_virtual_wire(
                     let s0 = tx0_c.try_pop().unwrap_or(0.0);
                     let s1 = tx1_c.try_pop().unwrap_or(0.0);
 
+                    // Trig-free Marsaglia Polar AWGN (generates 2 Gaussian samples per ln+sqrt).
                     let (n0, n1) = if sigma > 0.0 {
-                        let u1 = rng.gen::<f32>().clamp(1e-7, 1.0);
-                        let u2 = rng.gen::<f32>();
-                        let r = (-2.0 * u1.ln()).sqrt() * sigma;
-                        let theta = std::f32::consts::TAU * u2;
-                        (r * theta.cos(), r * theta.sin())
+                        loop {
+                            let u: f32 = rng.gen::<f32>() * 2.0 - 1.0;
+                            let v: f32 = rng.gen::<f32>() * 2.0 - 1.0;
+                            let s = u * u + v * v;
+                            if s > 1e-12 && s < 1.0 {
+                                let m = (-2.0 * s.ln() / s).sqrt() * sigma;
+                                break (u * m, v * m);
+                            }
+                        }
                     } else {
                         (0.0, 0.0)
                     };
 
                     let (mut out0, mut out1) = if is_mono {
-                        if room_echo_on {
+                        if let Some((
+                            ref mut echo_self_a,
+                            ref mut echo_self_b,
+                            ref mut far_a_to_b,
+                            ref mut far_b_to_a,
+                        )) = room_sim.as_mut().filter(|_| room_echo_on)
+                        {
                             // Realistic two-endpoint acoustic room:
                             // - Each mic picks up strong multi-tap reverberant SELF-ECHO (0.72x, +3.5 dB)
                             //   PLUS delayed direct-path FAR-END arrival (0.48x) on the same mono channel!
@@ -245,10 +257,12 @@ pub fn start_virtual_wire(
                     let _ = rx1_p.try_push(rx1);
 
                     if mon_on {
-                        let ml = ((out0 * 0.72 + out1 * 0.28) * mon_vol).clamp(-0.95, 0.95);
-                        let mr = ((out0 * 0.28 + out1 * 0.72) * mon_vol).clamp(-0.95, 0.95);
-                        let _ = mon_mix_p.try_push(ml);
-                        let _ = mon_mix_p.try_push(mr);
+                        if let Some(ref mut mon_p) = mon_mix_p {
+                            let ml = ((out0 * 0.72 + out1 * 0.28) * mon_vol).clamp(-0.95, 0.95);
+                            let mr = ((out0 * 0.28 + out1 * 0.72) * mon_vol).clamp(-0.95, 0.95);
+                            let _ = mon_p.try_push(ml);
+                            let _ = mon_p.try_push(mr);
+                        }
                     }
                 }
                 params.set_rx_rms(0, last_rms0);

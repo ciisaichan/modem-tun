@@ -267,7 +267,9 @@ impl ModemEngine {
 
         // 2. Start audio backend (Host OS Audio or Virtual Wire simulator).
         let (audio_handle, endpoints) = if self.config.virtual_wire {
-            let (vw, eps) = start_virtual_wire(self.config.duplex, self.audio_params.clone(), true);
+            let enable_mon = !self.config.headless || self.config.monitor_enabled;
+            let (vw, eps) =
+                start_virtual_wire(self.config.duplex, self.audio_params.clone(), enable_mon);
             self.telemetry.set_active_backend(vw.label.clone());
             self.telemetry.push_log(format!("Audio: {}", vw.label));
             (ActiveAudioHandle::VirtualWire(vw), eps)

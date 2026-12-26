@@ -45,6 +45,7 @@ pub(super) fn run_tx_data_loop(
 ) {
     let gap = vec![0.0f32; 480];
     let mut last_tx_end: Option<Instant> = None;
+    let mut last_reported_depth: usize = usize::MAX;
 
     // Helper: transmit one framed payload over audio with Half-Duplex CSMA/echo-blanking protection.
     // When `v42_seq` is present, stamps exact physical wire-completion onto `V42Link` both before
@@ -229,6 +230,7 @@ pub(super) fn run_tx_data_loop(
                     .unwrap()
                     .enqueue_new_i_frame(pkt.flags, &pkt.payload, now);
                 let depth = rx_packets.len();
+                last_reported_depth = depth;
                 let wire_body_len = wf.payload.len().saturating_sub(V42_I_HDR_LEN);
                 telemetry.update_node(is_node_b, |n| {
                     n.tx_queue_depth = depth;
@@ -265,13 +267,19 @@ pub(super) fn run_tx_data_loop(
 
             // Idle wait: sleep briefly or wake immediately when a new outbound packet arrives.
             if can_send {
-                if let Ok(pkt) = rx_packets.recv_timeout(Duration::from_millis(12)) {
+                let wait_dur = if v42_arc.lock().map(|g| g.is_quiescent()).unwrap_or(true) {
+                    Duration::from_millis(30)
+                } else {
+                    Duration::from_millis(12)
+                };
+                if let Ok(pkt) = rx_packets.recv_timeout(wait_dur) {
                     let wf = v42_arc.lock().unwrap().enqueue_new_i_frame(
                         pkt.flags,
                         &pkt.payload,
                         Instant::now(),
                     );
                     let depth = rx_packets.len();
+                    last_reported_depth = depth;
                     let wire_body_len = wf.payload.len().saturating_sub(V42_I_HDR_LEN);
                     telemetry.update_node(is_node_b, |n| {
                         n.tx_queue_depth = depth;
@@ -287,17 +295,26 @@ pub(super) fn run_tx_data_loop(
                         &mut last_tx_end,
                     );
                 } else {
-                    telemetry.update_node(is_node_b, |n| n.tx_queue_depth = rx_packets.len());
+                    let depth = rx_packets.len();
+                    if depth != last_reported_depth {
+                        last_reported_depth = depth;
+                        telemetry.update_node(is_node_b, |n| n.tx_queue_depth = depth);
+                    }
                 }
             } else {
-                telemetry.update_node(is_node_b, |n| n.tx_queue_depth = rx_packets.len());
+                let depth = rx_packets.len();
+                if depth != last_reported_depth {
+                    last_reported_depth = depth;
+                    telemetry.update_node(is_node_b, |n| n.tx_queue_depth = depth);
+                }
                 thread::sleep(Duration::from_millis(10));
             }
         } else {
             // Direct unbuffered mode (`AT&Q0` / `--no-v42`): transmit raw frames identically to legacy mode.
-            match rx_packets.recv_timeout(Duration::from_millis(30)) {
+            match rx_packets.recv_timeout(Duration::from_millis(40)) {
                 Ok(pkt) => {
                     let depth = rx_packets.len();
+                    last_reported_depth = depth;
                     telemetry.update_node(is_node_b, |n| {
                         n.tx_queue_depth = depth;
                         n.record_tx(pkt.payload.len());
@@ -312,7 +329,10 @@ pub(super) fn run_tx_data_loop(
                     );
                 }
                 Err(_) => {
-                    telemetry.update_node(is_node_b, |n| n.tx_queue_depth = 0);
+                    if last_reported_depth != 0 {
+                        last_reported_depth = 0;
+                        telemetry.update_node(is_node_b, |n| n.tx_queue_depth = 0);
+                    }
                 }
             }
         }

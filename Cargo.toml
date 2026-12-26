@@ -30,3 +30,9 @@ imgui-winit-support = "0.13"
 wgpu = "29"
 winit = "0.30"
 pollster = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -223,10 +223,19 @@ impl SoftAgc {
         let x = sample * user_gain;
         let p = x * x;
 
-        // 1. Dedicated VU meter envelope (~25 ms attack, ~120 ms release).
-        let vu_alpha = if p > self.vu_env_sq { 0.0008 } else { 0.00018 };
-        self.vu_env_sq += vu_alpha * (p - self.vu_env_sq);
-        let vu_rms = self.vu_env_sq.sqrt();
+        // 1. Dedicated VU meter envelope (~25 ms attack, ~120 ms release); flush denormals to 0.
+        let vu_rms = if p == 0.0 && self.vu_env_sq == 0.0 {
+            0.0
+        } else {
+            let vu_alpha = if p > self.vu_env_sq { 0.0008 } else { 0.00018 };
+            self.vu_env_sq += vu_alpha * (p - self.vu_env_sq);
+            if self.vu_env_sq < 1e-12 {
+                self.vu_env_sq = 0.0;
+                0.0
+            } else {
+                self.vu_env_sq.sqrt()
+            }
+        };
 
         if !agc_enabled {
             self.gain = 1.0;

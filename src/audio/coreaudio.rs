@@ -84,39 +84,39 @@ pub fn start_coreaudio(
 
     let params_out = params.clone();
     let is_mono = duplex.is_mono();
-    let mut resamp_out0 = StreamingResampler::new(SAMPLE_RATE, out_sr);
-    let mut resamp_out1 = StreamingResampler::new(SAMPLE_RATE, out_sr);
+    let mut resamp_out0 = (out_sr != SAMPLE_RATE).then(|| StreamingResampler::new(SAMPLE_RATE, out_sr));
+    let mut resamp_out1 = (out_sr != SAMPLE_RATE).then(|| StreamingResampler::new(SAMPLE_RATE, out_sr));
 
     let mut produce_out_frame = move || -> (f32, f32) {
-        let s0 = if out_sr == SAMPLE_RATE {
-            let v = tx0_c.try_pop().unwrap_or(0.0);
-            if use_aec {
-                let _ = aec_ref0_p.try_push(v);
-            }
-            v
-        } else {
-            resamp_out0.next_dst(|| {
+        let s0 = if let Some(ref mut rs) = resamp_out0 {
+            rs.next_dst(|| {
                 let v = tx0_c.try_pop().unwrap_or(0.0);
                 if use_aec {
                     let _ = aec_ref0_p.try_push(v);
                 }
                 v
             })
-        };
-        let s1 = if out_sr == SAMPLE_RATE {
-            let v = tx1_c.try_pop().unwrap_or(0.0);
+        } else {
+            let v = tx0_c.try_pop().unwrap_or(0.0);
             if use_aec {
-                let _ = aec_ref1_p.try_push(v);
+                let _ = aec_ref0_p.try_push(v);
             }
             v
-        } else {
-            resamp_out1.next_dst(|| {
+        };
+        let s1 = if let Some(ref mut rs) = resamp_out1 {
+            rs.next_dst(|| {
                 let v = tx1_c.try_pop().unwrap_or(0.0);
                 if use_aec {
                     let _ = aec_ref1_p.try_push(v);
                 }
                 v
             })
+        } else {
+            let v = tx1_c.try_pop().unwrap_or(0.0);
+            if use_aec {
+                let _ = aec_ref1_p.try_push(v);
+            }
+            v
         };
 
         let line0 = s0.clamp(-1.0, 1.0);
@@ -204,8 +204,9 @@ pub fn start_coreaudio(
     } else {
         None
     };
-    let mut resamp_in0 = StreamingResampler::new(in_sr, SAMPLE_RATE);
-    let mut resamp_in1 = StreamingResampler::new(in_sr, SAMPLE_RATE);
+    let mut resamp_in0 = (in_sr != SAMPLE_RATE).then(|| StreamingResampler::new(in_sr, SAMPLE_RATE));
+    let mut resamp_in1 = (in_sr != SAMPLE_RATE && !is_mono && in_channels > 1)
+        .then(|| StreamingResampler::new(in_sr, SAMPLE_RATE));
     let mut vu_tick: usize = 0;
 
     let mut consume_in_frame = move |raw0: f32, raw1: f32| {
@@ -312,10 +313,10 @@ pub fn start_coreaudio(
                     }
                 }
             };
-            if in_sr == SAMPLE_RATE {
-                emit_mono(mono_in);
+            if let Some(ref mut rs) = resamp_in0 {
+                rs.push_src(mono_in, emit_mono);
             } else {
-                resamp_in0.push_src(mono_in, emit_mono);
+                emit_mono(mono_in);
             }
         } else {
             let mut emit0 = |s: f32| {
@@ -332,12 +333,15 @@ pub fn start_coreaudio(
                     params_in.set_rx_rms(1, rms);
                 }
             };
-            if in_sr == SAMPLE_RATE {
-                emit0(raw0);
-                emit1(raw1);
+            if let Some(ref mut rs) = resamp_in0 {
+                rs.push_src(raw0, emit0);
             } else {
-                resamp_in0.push_src(raw0, emit0);
-                resamp_in1.push_src(raw1, emit1);
+                emit0(raw0);
+            }
+            if let Some(ref mut rs) = resamp_in1 {
+                rs.push_src(raw1, emit1);
+            } else {
+                emit1(raw1);
             }
         }
     };
@@ -388,20 +392,22 @@ pub fn start_coreaudio(
             if let Ok((mon_cfg, mon_fmt)) = negotiate_output_config(&mon_dev) {
                 let mon_sr = mon_cfg.sample_rate;
                 let mon_chs = mon_cfg.channels as usize;
-                let mut ml_rs = StreamingResampler::new(SAMPLE_RATE, mon_sr);
-                let mut mr_rs = StreamingResampler::new(SAMPLE_RATE, mon_sr);
+                let mut ml_rs = (mon_sr != SAMPLE_RATE)
+                    .then(|| StreamingResampler::new(SAMPLE_RATE, mon_sr));
+                let mut mr_rs = (mon_sr != SAMPLE_RATE)
+                    .then(|| StreamingResampler::new(SAMPLE_RATE, mon_sr));
                 let mut next_mon = move || -> (f32, f32) {
-                    if mon_sr == SAMPLE_RATE {
-                        let l = mon_mix_c.try_pop().unwrap_or(0.0);
-                        let r = mon_mix_c.try_pop().unwrap_or(0.0);
-                        (l, r)
-                    } else {
-                        let l = ml_rs.next_dst(|| {
+                    if let (Some(ref mut lrs), Some(ref mut rrs)) = (&mut ml_rs, &mut mr_rs) {
+                        let l = lrs.next_dst(|| {
                             let v = mon_mix_c.try_pop().unwrap_or(0.0);
                             let _ = mon_mix_c.try_pop();
                             v
                         });
-                        let r = mr_rs.next_dst(|| l);
+                        let r = rrs.next_dst(|| l);
+                        (l, r)
+                    } else {
+                        let l = mon_mix_c.try_pop().unwrap_or(0.0);
+                        let r = mon_mix_c.try_pop().unwrap_or(0.0);
                         (l, r)
                     }
                 };
@@ -501,19 +507,19 @@ pub fn start_monitor_only_stream(
     let (mon_cfg, mon_fmt) = negotiate_output_config(&mon_dev).ok()?;
     let mon_sr = mon_cfg.sample_rate;
     let mon_chs = mon_cfg.channels as usize;
-    let mut ml_rs = StreamingResampler::new(SAMPLE_RATE, mon_sr);
+    let mut ml_rs = (mon_sr != SAMPLE_RATE).then(|| StreamingResampler::new(SAMPLE_RATE, mon_sr));
     let mut next_mon = move || -> (f32, f32) {
-        if mon_sr == SAMPLE_RATE {
-            let l = mon_mix_c.try_pop().unwrap_or(0.0);
-            let r = mon_mix_c.try_pop().unwrap_or(0.0);
-            (l, r)
-        } else {
-            let l = ml_rs.next_dst(|| {
+        if let Some(ref mut rs) = ml_rs {
+            let l = rs.next_dst(|| {
                 let v = mon_mix_c.try_pop().unwrap_or(0.0);
                 let _ = mon_mix_c.try_pop();
                 v
             });
             (l, l)
+        } else {
+            let l = mon_mix_c.try_pop().unwrap_or(0.0);
+            let r = mon_mix_c.try_pop().unwrap_or(0.0);
+            (l, r)
         }
     };
     let stream = match mon_fmt {
