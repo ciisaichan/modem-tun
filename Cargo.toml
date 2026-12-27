@@ -1,6 +1,6 @@
 [package]
 name = "modem-tun"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Cross-platform IP-over-Audio dial-up & wideband modem (Bell 103..V.32, V.X1, V.X2, GUI + Headless)"
 license = "MIT"

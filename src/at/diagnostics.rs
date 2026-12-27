@@ -21,7 +21,7 @@ impl AtProcessor {
             3 => {
                 self.push_line(
                     AtLineKind::Info,
-                    "MODEM-TUN v0.1.0 — ciisaichan & Gemini Neon",
+                    concat!("MODEM-TUN v", env!("CARGO_PKG_VERSION"), " — ciisaichan & Gemini Neon"),
                 );
             }
             4 | 5 => {
