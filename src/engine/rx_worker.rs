@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ringbuf::traits::Consumer;
 
+use crate::audio::LiveAudioParams;
 use crate::config::Vx2Profile;
 use crate::dsp::aec::AecControl;
 use crate::dsp::framing::{
@@ -18,12 +19,15 @@ use crate::dsp::ofdm::SraController;
 use crate::dsp::v42::V42Link;
 use crate::net::nat::LoopbackNatRule;
 use crate::net::utun::UtunDevice;
-use crate::telemetry::SharedTelemetry;
+use crate::telemetry::{LinkState, SharedTelemetry};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_rx_data_worker(
     thread_name: &str,
     is_node_b: bool,
+    is_loopback: bool,
+    half_duplex: bool,
+    carrier_loss_ds: u8,
     channel_idx: usize,
     direction_label: &'static str,
     mut demod: Box<dyn ModemDemodulator>,
@@ -39,6 +43,7 @@ pub(super) fn spawn_rx_data_worker(
     pending_sra_to_peer: Arc<Mutex<Option<Vx2Profile>>>,
     pending_local_tx_profile: Arc<Mutex<Option<Vx2Profile>>>,
     aec_ctrl: Option<Arc<AecControl>>,
+    audio_params: LiveAudioParams,
     telemetry: SharedTelemetry,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
@@ -48,11 +53,46 @@ pub(super) fn spawn_rx_data_worker(
             let mut chunk = vec![0.0f32; 1024];
             let zeros = [0.0f32; 1024];
             let mut last_aec_poll = Instant::now();
+            let mut last_xrun_sync = Instant::now();
+            let mut last_synced_xruns = (0u64, 0u64);
+            let mut last_peer_activity = Instant::now();
+            let carrier_loss_timeout =
+                if !is_loopback && !half_duplex && v42_link.is_some() && carrier_loss_ds > 0 {
+                    Some(Duration::from_millis(
+                        ((carrier_loss_ds as u64) * 100).max(8_000),
+                    ))
+                } else {
+                    None
+                };
             let mut last_carrier_detect = false;
             let mut last_aec_erle = -1.0f32;
             let mut last_aec_delay = -1.0f32;
 
             while !stop.load(Ordering::Relaxed) {
+                if last_xrun_sync.elapsed() >= Duration::from_millis(250) {
+                    last_xrun_sync = Instant::now();
+                    let cur_xruns = (
+                        audio_params.get_tx_underruns(),
+                        audio_params.get_rx_overruns(),
+                    );
+                    if cur_xruns != last_synced_xruns {
+                        last_synced_xruns = cur_xruns;
+                        telemetry.set_audio_xruns(cur_xruns.0, cur_xruns.1);
+                    }
+                }
+
+                if let Some(timeout) = carrier_loss_timeout {
+                    if last_peer_activity.elapsed() >= timeout {
+                        telemetry.push_log(format!(
+                            "Carrier lost (S10={}ds / {:.1}s silence) — NO CARRIER",
+                            carrier_loss_ds,
+                            timeout.as_secs_f32()
+                        ));
+                        telemetry.set_link_state(LinkState::NoCarrier);
+                        stop.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
                 if let Some(ref ctrl) = aec_ctrl {
                     if last_aec_poll.elapsed() >= Duration::from_millis(200) {
                         last_aec_poll = Instant::now();
@@ -96,6 +136,7 @@ pub(super) fn spawn_rx_data_worker(
                     if o.carrier_detect || !o.frames.is_empty() {
                         let now_ms = session_epoch.elapsed().as_millis().max(1) as u64;
                         last_rx_activity_ms.store(now_ms, Ordering::Release);
+                        last_peer_activity = Instant::now();
                     }
                     o
                 };
@@ -172,6 +213,23 @@ pub(super) fn spawn_rx_data_worker(
                                 &frame.payload,
                                 Instant::now(),
                             );
+                            if outcome.peer_disconnected {
+                                telemetry.record_packet(
+                                    direction_label,
+                                    "V.42",
+                                    "V.42 DISC (remote hangup)",
+                                    frame.payload.len(),
+                                    frame.airtime_ms,
+                                    true,
+                                );
+                                telemetry.push_log("Remote peer disconnected (V.42 DISC)");
+                                telemetry.set_link_state(LinkState::NoCarrier);
+                                stop.store(true, Ordering::SeqCst);
+                                return;
+                            }
+                            if outcome.peer_keepalive {
+                                last_peer_activity = Instant::now();
+                            }
                             if outcome.acked_frames > 0 {
                                 telemetry.update_node(is_node_b, |n| {
                                     n.record_v42_ack(outcome.acked_frames);

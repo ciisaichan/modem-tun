@@ -390,6 +390,8 @@ pub struct TelemetrySnapshot {
     pub negotiated_vx2_profile: Option<Vx2Profile>,
     pub v42_active: bool,
     pub v42bis_active: bool,
+    pub tx_underruns: u64,
+    pub rx_overruns: u64,
     pub node_a: NodeTelemetry,
     pub node_b: Option<NodeTelemetry>,
     pub wave_ch0: Vec<f32>,
@@ -411,6 +413,8 @@ impl TelemetrySnapshot {
             negotiated_vx2_profile: None,
             v42_active: true,
             v42bis_active: true,
+            tx_underruns: 0,
+            rx_overruns: 0,
             node_a: NodeTelemetry::new("", "", ""),
             node_b: None,
             wave_ch0: vec![0.0; WAVEFORM_CAPACITY],
@@ -432,6 +436,8 @@ struct TelemetryInner {
     negotiated_vx2_profile: Option<Vx2Profile>,
     v42_active: bool,
     v42bis_active: bool,
+    tx_underruns: u64,
+    rx_overruns: u64,
     node_a: NodeTelemetry,
     node_b: Option<NodeTelemetry>,
     wave_ch0: WaveRing,
@@ -461,6 +467,8 @@ impl SharedTelemetry {
             negotiated_vx2_profile: None,
             v42_active: true,
             v42bis_active: true,
+            tx_underruns: 0,
+            rx_overruns: 0,
             node_a,
             node_b,
             wave_ch0: WaveRing::new(),
@@ -525,10 +533,19 @@ impl SharedTelemetry {
         }
     }
 
+    pub fn set_audio_xruns(&self, tx_underruns: u64, rx_overruns: u64) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.tx_underruns = tx_underruns;
+            g.rx_overruns = rx_overruns;
+        }
+    }
+
     pub fn reset_nodes(&self, node_a: NodeTelemetry, node_b: Option<NodeTelemetry>) {
         if let Ok(mut g) = self.inner.lock() {
             g.node_a = node_a;
             g.node_b = node_b;
+            g.tx_underruns = 0;
+            g.rx_overruns = 0;
         }
     }
 
@@ -660,6 +677,8 @@ impl SharedTelemetry {
             dst.negotiated_vx2_profile = g.negotiated_vx2_profile;
             dst.v42_active = g.v42_active;
             dst.v42bis_active = g.v42bis_active;
+            dst.tx_underruns = g.tx_underruns;
+            dst.rx_overruns = g.rx_overruns;
             dst.node_a.copy_from_reusing(&g.node_a);
             match (&mut dst.node_b, &g.node_b) {
                 (Some(db), Some(sb)) => db.copy_from_reusing(sb),
@@ -692,5 +711,28 @@ impl SharedTelemetry {
         let mut ver = [u64::MAX; 2];
         self.snapshot_into(&mut snap, None, &mut ver);
         snap
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_tracks_audio_xrun_counters() {
+        let empty = TelemetrySnapshot::empty();
+        assert_eq!(empty.tx_underruns, 0);
+        assert_eq!(empty.rx_overruns, 0);
+
+        let tel = SharedTelemetry::new(NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"), None);
+        tel.set_audio_xruns(3, 7);
+        let snap = tel.snapshot();
+        assert_eq!(snap.tx_underruns, 3);
+        assert_eq!(snap.rx_overruns, 7);
+
+        tel.reset_nodes(NodeTelemetry::new("A", "10.66.0.1", "10.66.0.2"), None);
+        let reset_snap = tel.snapshot();
+        assert_eq!(reset_snap.tx_underruns, 0);
+        assert_eq!(reset_snap.rx_overruns, 0);
     }
 }

@@ -10,19 +10,26 @@ mod tx_worker;
 mod tests;
 
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Sender};
 
+use crate::at::bridge::AtBridge;
 use crate::at::{AtMode, AtProcessor};
-use crate::audio::coreaudio::{list_audio_devices, start_coreaudio, AudioDeviceInventory};
-use crate::audio::virtual_wire::start_virtual_wire;
+use crate::audio::coreaudio::{list_audio_devices, start_coreaudio_with_tap, AudioDeviceInventory};
+use crate::audio::exec_pipe::start_exec_pipe;
+use crate::audio::udp_pcm::start_udp_pcm;
+use crate::audio::virtual_wire::start_virtual_wire_with_tap;
+use crate::audio::wav_recorder::{start_wav_recorder, WavRecorder};
 use crate::audio::{ActiveAudioHandle, LiveAudioParams};
+use crate::config::profile_store;
 use crate::config::{
-    AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole, ValidatedNetworkConfig, Vx1Tier,
-    Vx2Profile,
+    AppConfig, DuplexMode, HandshakeStyle, ModemPreset, NodeRole, RegionCode,
+    ValidatedNetworkConfig, Vx1Tier, Vx2Profile,
 };
 use crate::dsp::framing::FLAG_TEST;
 use crate::dsp::handshake::DIAL_NUMBER;
@@ -43,6 +50,12 @@ pub(crate) struct LinkOptions {
     pub(crate) v42_enabled: bool,
     pub(crate) v42bis_enabled: bool,
     pub(crate) sra_enabled: bool,
+    pub(crate) region: RegionCode,
+    pub(crate) pulse_dial: bool,
+    pub(crate) s8_pause_secs: u8,
+    pub(crate) carrier_loss_ds: u8,
+    pub(crate) hangup_disc_requested: Option<Arc<AtomicBool>>,
+    pub(crate) disc_sent_ack: Option<Arc<AtomicBool>>,
 }
 
 impl Default for LinkOptions {
@@ -55,6 +68,12 @@ impl Default for LinkOptions {
             v42_enabled: true,
             v42bis_enabled: true,
             sra_enabled: true,
+            region: RegionCode::Usa,
+            pulse_dial: false,
+            s8_pause_secs: 2,
+            carrier_loss_ds: 14,
+            hangup_disc_requested: None,
+            disc_sent_ack: None,
         }
     }
 }
@@ -68,18 +87,31 @@ pub struct TxPacket {
 
 struct RunningSession {
     stop: Arc<AtomicBool>,
-    _audio: ActiveAudioHandle,
+    hangup_disc_requested: Arc<AtomicBool>,
+    disc_sent_ack: Arc<AtomicBool>,
+    audio: Option<ActiveAudioHandle>,
+    wav_recorder: Option<WavRecorder>,
     tx_a_sender: Sender<TxPacket>,
     tx_b_sender: Option<Sender<TxPacket>>,
     workers: Vec<JoinHandle<()>>,
 }
 
 impl RunningSession {
-    fn shutdown(mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+    fn shutdown(mut self, send_v42_disc: bool) {
+        if send_v42_disc {
+            self.hangup_disc_requested.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_millis(180);
+            while !self.disc_sent_ack.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        self.stop.store(true, Ordering::SeqCst);
         for h in self.workers.drain(..) {
             let _ = h.join();
         }
+        // Drop audio backend before WAV recorder so all taps close before RIFF header finalization.
+        drop(self.audio.take());
+        drop(self.wav_recorder.take());
     }
 }
 
@@ -91,6 +123,7 @@ pub struct ModemEngine {
     pub filter_multicast: Arc<AtomicBool>,
     pub devices: AudioDeviceInventory,
     pub auto_virtual_wire_notice: Option<String>,
+    pub at_bridge: Option<AtBridge>,
     session: Option<RunningSession>,
     headless_at: Option<AtProcessor>,
     test_seq: u64,
@@ -112,6 +145,7 @@ impl ModemEngine {
         audio_params.set_echo_blank_ms(config.echo_blank_ms);
         audio_params.set_room_echo_enabled(config.room_echo_enabled);
         audio_params.set_room_echo_delay_ms(config.room_echo_delay_ms.round().clamp(0.0, 80.0) as u32);
+        audio_params.set_voip_g711(config.voip_g711);
         let filter_multicast = Arc::new(AtomicBool::new(config.filter_multicast));
         let devices = list_audio_devices();
 
@@ -149,6 +183,7 @@ impl ModemEngine {
             filter_multicast,
             devices,
             auto_virtual_wire_notice,
+            at_bridge: None,
             session: None,
             headless_at: None,
             test_seq: 0,
@@ -193,6 +228,101 @@ impl ModemEngine {
         ));
     }
 
+    /// Toggle Virtual Wire ITU-T G.711 mu-law (8 kHz VoIP) impairment live.
+    #[allow(dead_code)]
+    pub fn set_voip_g711(&mut self, enabled: bool) {
+        self.config.voip_g711 = enabled;
+        self.audio_params.set_voip_g711(enabled);
+        self.telemetry.push_log(format!(
+            "Virtual Wire G.711 VoIP (8 kHz mu-law): {}",
+            if enabled { "ON" } else { "OFF" }
+        ));
+    }
+
+    /// Set the active PSTN country/region tone profile (`AT+GCI`).
+    #[allow(dead_code)]
+    pub fn set_region(&mut self, region: RegionCode) {
+        self.config.region = region;
+        self.telemetry
+            .push_log(format!("PSTN Region (+GCI): {}", region.label()));
+    }
+
+    /// Persist the active modem/network profile to disk (`AT&W` / GUI `Save`).
+    #[allow(dead_code)]
+    pub fn save_profile(&self) -> Result<PathBuf, String> {
+        let path = profile_store::save_profile(&self.config)?;
+        self.telemetry
+            .push_log(format!("Saved profile (&W) to {}", path.display()));
+        Ok(path)
+    }
+
+    /// Reset editable modem/network configuration to factory defaults (`AT&F` / GUI `Reset`).
+    #[allow(dead_code)]
+    pub fn reset_factory_defaults(&mut self) {
+        self.hang_up();
+        profile_store::reset_factory_config(&mut self.config);
+        self.audio_params
+            .set_monitor_enabled(self.config.monitor_enabled);
+        self.audio_params
+            .set_monitor_volume(self.config.monitor_volume);
+        self.audio_params.set_snr_db(self.config.snr_db);
+        self.audio_params.set_pstn_filter(self.config.pstn_filter);
+        self.audio_params.set_voip_g711(self.config.voip_g711);
+        self.audio_params.set_rx_gain(self.config.rx_gain);
+        self.audio_params.set_rx_agc(self.config.rx_agc);
+        self.audio_params
+            .set_echo_blank_ms(self.config.echo_blank_ms);
+        self.audio_params
+            .set_room_echo_enabled(self.config.room_echo_enabled);
+        self.audio_params.set_room_echo_delay_ms(
+            self.config.room_echo_delay_ms.round().clamp(0.0, 80.0) as u32,
+        );
+        self.filter_multicast
+            .store(self.config.filter_multicast, Ordering::Relaxed);
+        self.telemetry
+            .set_v42_mode(self.config.v42_enabled, self.config.v42bis_enabled);
+        self.apply_topology_change();
+        self.telemetry
+            .push_log("Reset modem configuration to factory defaults (&F)");
+    }
+
+    /// Start the configured external TCP / Unix PTY AT control bridge (`--at-tcp` / `--pty`).
+    pub fn start_at_bridge(&mut self) -> Result<(), String> {
+        if self.config.at_tcp.is_none() && self.config.pty_path.is_none() {
+            return Ok(());
+        }
+        let bridge = AtBridge::start(
+            self.config.at_tcp.as_deref(),
+            self.config.pty_path.as_deref(),
+        )?;
+        self.telemetry
+            .push_log(format!("External AT Bridge active: {}", bridge.summary()));
+        self.at_bridge = Some(bridge);
+        Ok(())
+    }
+
+    /// Poll and execute any queued external AT commands (TCP / PTY) against `at` and `self`.
+    /// Returns `true` if any external request or unsolicited link-state transition was processed.
+    #[allow(dead_code)]
+    pub fn poll_at_bridge(&mut self, at: &mut AtProcessor) -> bool {
+        let Some(bridge) = self.at_bridge.take() else {
+            return false;
+        };
+        let activity = bridge.poll_and_execute(at, self);
+        self.at_bridge = Some(bridge);
+        activity
+    }
+
+    /// True if an external TCP or Unix PTY AT control bridge is currently active.
+    pub fn has_at_bridge(&self) -> bool {
+        self.at_bridge.is_some()
+    }
+
+    /// Human-readable description of active external AT bridge endpoints (if any).
+    pub fn at_bridge_summary(&self) -> Option<String> {
+        self.at_bridge.as_ref().map(|b| b.summary())
+    }
+
     /// Reset configured TUN IPv4 addresses to defaults for the active topology/role and refresh telemetry.
     #[allow(dead_code)]
     pub fn reset_default_ips(&mut self) {
@@ -220,6 +350,8 @@ impl ModemEngine {
             p.echo = false;
             p
         });
+        at.s_regs.s8_pause_secs = self.config.s8_pause_secs.min(60);
+        at.s_regs.s10_carrier_loss_ds = self.config.carrier_loss_ds;
         at.s_regs.s11_dtmf_ms = self.config.dtmf_duration_ms.clamp(40, 200) as u8;
         at.s_regs.s7_carrier_wait_secs = self.config.carrier_wait_secs.clamp(3, 90) as u8;
         if !self.config.dial_number.is_empty() {
@@ -332,6 +464,8 @@ impl ModemEngine {
             }
         };
 
+        self.audio_params.reset_xruns();
+        self.telemetry.set_audio_xruns(0, 0);
         self.telemetry.reset_nodes(node_a_tel, node_b_tel);
         self.telemetry
             .set_v42_mode(self.config.v42_enabled, self.config.v42bis_enabled);
@@ -354,21 +488,66 @@ impl ModemEngine {
             },
         );
 
-        // 2. Start audio backend (Host OS Audio or Virtual Wire simulator).
-        let (audio_handle, endpoints) = if self.config.virtual_wire {
+        // 2. Start optional stereo WAV recorder and active audio transport backend.
+        let (wav_recorder, wav_tap) = if let Some(ref wav_path) = self.config.record_wav {
+            let (rec, tap) = start_wav_recorder(wav_path)?;
+            self.telemetry
+                .push_log(format!("Recording stereo WAV to {}", wav_path.display()));
+            (Some(rec), Some(tap))
+        } else {
+            (None, None)
+        };
+
+        let (audio_handle, endpoints) = if let (Some(ref bind_addr), Some(ref peer_addr)) = (
+            self.config.audio_udp_bind.as_ref(),
+            self.config.audio_udp_peer.as_ref(),
+        ) {
+            let (udp, eps) = start_udp_pcm(
+                bind_addr,
+                peer_addr,
+                self.config.duplex,
+                self.config.is_loopback,
+                self.config.udp_g711,
+                self.audio_params.clone(),
+                wav_tap,
+            )?;
+            self.telemetry.set_active_backend(udp.device_label.clone());
+            self.telemetry.push_log(format!("Audio: {}", udp.device_label));
+            (ActiveAudioHandle::UdpPcm(udp), eps)
+        } else if self.config.audio_udp_bind.is_some() || self.config.audio_udp_peer.is_some() {
+            return Err(
+                "UDP PCM transport requires both --audio-udp-bind and --audio-udp-peer".to_string(),
+            );
+        } else if let Some(ref exec_cmd) = self.config.audio_exec {
+            let (exec, eps) = start_exec_pipe(
+                exec_cmd,
+                self.config.duplex,
+                self.config.is_loopback,
+                self.audio_params.clone(),
+                wav_tap,
+            )?;
+            self.telemetry.set_active_backend(exec.device_label.clone());
+            self.telemetry.push_log(format!("Audio: {}", exec.device_label));
+            (ActiveAudioHandle::ExecPipe(exec), eps)
+        } else if self.config.virtual_wire {
             let enable_mon = !self.config.headless || self.config.monitor_enabled;
-            let (vw, eps) =
-                start_virtual_wire(self.config.duplex, self.audio_params.clone(), enable_mon);
+            let (vw, eps) = start_virtual_wire_with_tap(
+                self.config.duplex,
+                self.audio_params.clone(),
+                enable_mon,
+                wav_tap,
+            );
             self.telemetry.set_active_backend(vw.label.clone());
             self.telemetry.push_log(format!("Audio: {}", vw.label));
             (ActiveAudioHandle::VirtualWire(vw), eps)
         } else {
-            let (ca, eps) = start_coreaudio(
+            let (ca, eps) = start_coreaudio_with_tap(
                 self.config.preferred_output_device.as_deref(),
                 self.config.preferred_input_device.as_deref(),
                 self.config.duplex,
                 self.config.is_loopback,
                 self.audio_params.clone(),
+                wav_tap,
             )?;
             self.telemetry.set_active_backend(ca.device_label.clone());
             self.telemetry.push_log(format!("Audio: {}", ca.device_label));
@@ -379,6 +558,8 @@ impl ModemEngine {
         };
 
         let stop = Arc::new(AtomicBool::new(false));
+        let hangup_disc_requested = Arc::new(AtomicBool::new(false));
+        let disc_sent_ack = Arc::new(AtomicBool::new(false));
         let (tx_a_sender, tx_a_receiver) = bounded::<TxPacket>(32);
         let (tx_b_sender, tx_b_receiver) = if self.config.is_loopback {
             let (s, r) = bounded::<TxPacket>(32);
@@ -417,6 +598,13 @@ impl ModemEngine {
             v42_enabled: self.config.v42_enabled,
             v42bis_enabled: self.config.v42bis_enabled,
             sra_enabled: self.config.sra_enabled,
+            region: self.config.region,
+            pulse_dial: self.config.pulse_dial,
+            s8_pause_secs: self.config.s8_pause_secs,
+            carrier_loss_ds: self.config.carrier_loss_ds,
+            hangup_disc_requested: (!self.config.is_loopback)
+                .then(|| Arc::clone(&hangup_disc_requested)),
+            disc_sent_ack: (!self.config.is_loopback).then(|| Arc::clone(&disc_sent_ack)),
         };
 
         // 3. Spawn per-node lifecycle workers (Handshake -> Online TX/RX).
@@ -562,7 +750,10 @@ impl ModemEngine {
 
         self.session = Some(RunningSession {
             stop,
-            _audio: audio_handle,
+            hangup_disc_requested,
+            disc_sent_ack,
+            audio: Some(audio_handle),
+            wav_recorder,
             tx_a_sender,
             tx_b_sender,
             workers,
@@ -574,8 +765,15 @@ impl ModemEngine {
     /// Gracefully tear down threads, audio streams, and `utun` interfaces.
     pub fn hang_up(&mut self) {
         if let Some(sess) = self.session.take() {
+            let send_disc = !self.config.is_loopback
+                && self.config.v42_enabled
+                && self.telemetry.snapshot().link_state == LinkState::Online;
             self.telemetry.push_log("Hanging up modem link...");
-            sess.shutdown();
+            sess.shutdown(send_disc);
+            self.telemetry.set_audio_xruns(
+                self.audio_params.get_tx_underruns(),
+                self.audio_params.get_rx_overruns(),
+            );
             self.telemetry.set_link_state(LinkState::Idle);
             self.telemetry.set_active_backend("Disconnected");
             self.telemetry.set_negotiated_vx1_tier(None);
@@ -724,6 +922,8 @@ fn devices_have_virtual_loopback(devices: &AudioDeviceInventory) -> bool {
 fn should_auto_enable_virtual_wire(config: &AppConfig, devices: &AudioDeviceInventory) -> bool {
     !config.virtual_wire
         && !config.explicit_audio_selection
+        && config.audio_udp_bind.is_none()
+        && config.audio_exec.is_none()
         && config.is_loopback
         && !devices_have_virtual_loopback(devices)
 }
@@ -871,5 +1071,179 @@ mod engine_unit_tests {
         let resp = engine.execute_at_command("AT+SRA?");
         assert!(resp.contains("+SRA: 0"), "unexpected AT+SRA? resp: {}", resp);
         assert!(resp.contains("OK"));
+
+        // G.711 VoIP & Region helpers.
+        engine.set_voip_g711(true);
+        assert!(engine.config.voip_g711);
+        assert!(engine.audio_params.get_voip_g711());
+        engine.set_region(RegionCode::Europe);
+        assert_eq!(engine.config.region, RegionCode::Europe);
+    }
+
+    #[test]
+    fn wav_recording_finalizes_valid_riff_header_on_hang_up() {
+        let wav_path = std::env::temp_dir().join(format!(
+            "modem_tun_engine_wav_{}_{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cli = CliArgs::parse_from([
+            "modem-tun",
+            "--virtual-wire",
+            "--no-tun",
+            "--no-handshake",
+            "--no-profile",
+            "--record-wav",
+            wav_path.to_str().unwrap(),
+        ]);
+        let mut engine = ModemEngine::new(AppConfig::from_cli(cli));
+        engine.connect().expect("connect with WAV recording");
+        std::thread::sleep(Duration::from_millis(80));
+        engine.send_test_frame(false);
+        std::thread::sleep(Duration::from_millis(120));
+        engine.hang_up();
+
+        let bytes = std::fs::read(&wav_path).expect("read recorded WAV");
+        let _ = std::fs::remove_file(&wav_path);
+        assert!(bytes.len() > 44, "WAV file should contain PCM frames, got {}B", bytes.len());
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[36..40], b"data");
+        let riff_size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let data_size = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+        assert_eq!(riff_size + 8, bytes.len(), "RIFF chunk size mismatch");
+        assert_eq!(data_size + 44, bytes.len(), "WAV data chunk size mismatch");
+        assert!(data_size > 0, "expected non-empty recorded PCM data");
+    }
+
+    #[test]
+    fn udp_pcm_two_node_handshake_transfer_and_v42_disc_remote_hangup() {
+        // Reserve two distinct ephemeral localhost UDP ports, then hand them to Caller & Answerer.
+        let sock_a = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral port A");
+        let sock_b = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind ephemeral port B");
+        let addr_a = sock_a.local_addr().unwrap().to_string();
+        let addr_b = sock_b.local_addr().unwrap().to_string();
+        drop(sock_a);
+        drop(sock_b);
+
+        let cli_ans = CliArgs::parse_from([
+            "modem-tun",
+            "node",
+            "--role",
+            "answerer",
+            "--no-tun",
+            "--no-profile",
+            "--preset",
+            "v29-9600",
+            "--audio-udp-bind",
+            &addr_b,
+            "--audio-udp-peer",
+            &addr_a,
+        ]);
+        let cli_cal = CliArgs::parse_from([
+            "modem-tun",
+            "node",
+            "--role",
+            "caller",
+            "--no-tun",
+            "--no-profile",
+            "--preset",
+            "v29-9600",
+            "--dial-number",
+            "12",
+            "--audio-udp-bind",
+            &addr_a,
+            "--audio-udp-peer",
+            &addr_b,
+        ]);
+
+        let mut answerer = ModemEngine::new(AppConfig::from_cli(cli_ans));
+        let mut caller = ModemEngine::new(AppConfig::from_cli(cli_cal));
+
+        answerer.connect().expect("start UDP Answerer");
+        std::thread::sleep(Duration::from_millis(80));
+        caller.connect().expect("start UDP Caller");
+
+        // 1. Wait for live two-way V.8/V.34 handshake over localhost UDP PCM to reach ONLINE.
+        let hs_deadline = Instant::now() + Duration::from_secs(18);
+        while Instant::now() < hs_deadline {
+            let sa = caller.telemetry.snapshot().link_state;
+            let sb = answerer.telemetry.snapshot().link_state;
+            if sa == LinkState::Online && sb == LinkState::Online {
+                break;
+            }
+            if sa == LinkState::NoCarrier || sb == LinkState::NoCarrier {
+                panic!(
+                    "UDP handshake failed: caller={:?} logs={:?} | answerer={:?} logs={:?}",
+                    sa,
+                    caller.telemetry.snapshot().logs,
+                    sb,
+                    answerer.telemetry.snapshot().logs
+                );
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert_eq!(caller.telemetry.snapshot().link_state, LinkState::Online);
+        assert_eq!(answerer.telemetry.snapshot().link_state, LinkState::Online);
+
+        // 2. Exchange bidirectional test frames over the live UDP PCM V.29 link.
+        caller.send_test_frame(false);
+        answerer.send_test_frame(false);
+        std::thread::sleep(Duration::from_millis(120));
+        caller.send_test_frame(false);
+        answerer.send_test_frame(false);
+
+        let rx_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < rx_deadline {
+            let ca = caller.telemetry.snapshot().node_a.rx_packets;
+            let cb = answerer.telemetry.snapshot().node_a.rx_packets;
+            if ca >= 2 && cb >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let snap_cal = caller.telemetry.snapshot();
+        let snap_ans = answerer.telemetry.snapshot();
+        assert!(
+            snap_cal.node_a.rx_packets >= 2,
+            "caller expected >=2 RX packets over UDP PCM, got {}",
+            snap_cal.node_a.rx_packets
+        );
+        assert!(
+            snap_ans.node_a.rx_packets >= 2,
+            "answerer expected >=2 RX packets over UDP PCM, got {}",
+            snap_ans.node_a.rx_packets
+        );
+        assert_eq!(snap_cal.node_a.crc_errors, 0);
+        assert_eq!(snap_ans.node_a.crc_errors, 0);
+
+        // 3. Graceful V.42 DISC hangup on Caller must promptly transition Answerer to NoCarrier!
+        caller.hang_up();
+        let disc_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < disc_deadline {
+            if answerer.telemetry.snapshot().link_state == LinkState::NoCarrier {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let ans_after = answerer.telemetry.snapshot();
+        assert_eq!(
+            ans_after.link_state,
+            LinkState::NoCarrier,
+            "expected Answerer to reach NoCarrier via V.42 DISC; logs={:?}",
+            ans_after.logs
+        );
+        assert!(
+            ans_after
+                .logs
+                .iter()
+                .any(|l| l.contains("Remote peer disconnected (V.42 DISC)")),
+            "expected V.42 DISC log message on Answerer; logs={:?}",
+            ans_after.logs
+        );
+        answerer.hang_up();
     }
 }

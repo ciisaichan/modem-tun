@@ -12,7 +12,13 @@ mod tests;
 use crate::config::{HandshakeStyle, ModemPreset, Vx1Tier, Vx2Profile};
 
 pub use self::answerer::run_answerer_handshake;
-pub use self::caller::run_caller_handshake;
+#[allow(unused_imports)]
+pub use self::caller::{run_caller_handshake, run_caller_handshake_with_dial_opts};
+#[allow(unused_imports)]
+pub use self::signals::{
+    gen_dial_sequence, gen_dial_tone, gen_dial_tone_for_region, gen_dtmf_string,
+    gen_dtmf_string_with_modifiers, gen_pulse_dial_string, gen_ringback_for_region, DialOptions,
+};
 #[cfg(test)]
 pub use self::detectors::{
     analyze_v34_comb_block, analyze_vx1_comb_samples, block_matches_dtmf,

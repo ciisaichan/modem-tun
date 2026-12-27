@@ -1,7 +1,7 @@
 //! Hayes AT dialing, extended `+` modem controls, standard command-chain parser,
 //! and S-register read/write handlers.
 
-use crate::config::{DuplexMode, HandshakeStyle, ModemPreset};
+use crate::config::{DuplexMode, HandshakeStyle, ModemPreset, RegionCode};
 use crate::dsp::handshake::DIAL_NUMBER;
 use crate::engine::ModemEngine;
 use crate::telemetry::LinkState;
@@ -15,16 +15,30 @@ impl AtProcessor {
         let dial_str = if upper == "L" {
             self.last_dialed.clone()
         } else {
-            let digits = trimmed
-                .strip_prefix(['T', 't', 'P', 'p'])
-                .unwrap_or(trimmed)
-                .trim();
+            let digits = if let Some(rest_p) = trimmed.strip_prefix(['P', 'p']) {
+                engine.config.pulse_dial = true;
+                rest_p.trim()
+            } else if let Some(rest_t) = trimmed.strip_prefix(['T', 't']) {
+                engine.config.pulse_dial = false;
+                rest_t.trim()
+            } else {
+                trimmed
+            };
             if digits.is_empty() {
                 self.last_dialed.clone()
             } else {
                 digits
                     .chars()
-                    .filter(|c| c.is_ascii_digit() || *c == '*' || *c == '#')
+                    .filter_map(|c| {
+                        let u = c.to_ascii_uppercase();
+                        if u.is_ascii_digit()
+                            || matches!(u, '*' | '#' | ',' | 'A' | 'B' | 'C' | 'D')
+                        {
+                            Some(u)
+                        } else {
+                            None
+                        }
+                    })
                     .collect()
             }
         };
@@ -36,6 +50,8 @@ impl AtProcessor {
         };
         self.last_dialed = effective.clone();
         engine.config.dial_number = effective.clone();
+        engine.config.s8_pause_secs = self.s_regs.s8_pause_secs;
+        engine.config.carrier_loss_ds = self.s_regs.s10_carrier_loss_ds;
         engine.config.dtmf_duration_ms = self.s_regs.s11_dtmf_ms as u32;
         engine.config.carrier_wait_secs = self.s_regs.s7_carrier_wait_secs as u32;
 
@@ -44,13 +60,19 @@ impl AtProcessor {
             engine.audio_params.set_monitor_enabled(true);
         }
 
+        let dial_tag = if engine.config.pulse_dial {
+            " | PULSE"
+        } else {
+            ""
+        };
         self.push_line(
             AtLineKind::Info,
             format!(
-                "DIALING {} ({} | {})...",
+                "DIALING {} ({} | {}{})...",
                 effective,
                 engine.config.preset.label(),
-                engine.config.duplex.label()
+                engine.config.duplex.label(),
+                dial_tag
             ),
         );
         match engine.connect() {
@@ -68,6 +90,73 @@ impl AtProcessor {
 
     pub(super) fn handle_plus_command(&mut self, body: &str, engine: &mut ModemEngine) {
         let upper = body.trim().to_ascii_uppercase();
+
+        // Standard ITU-T V.250 identification commands: +GMI, +GMM, +GMR.
+        if let Some(arg) = upper.strip_prefix("+GMI") {
+            let arg = arg.trim();
+            if arg.is_empty() || arg == "?" || arg == "=?" {
+                self.push_line(AtLineKind::Info, "ciisaichan & Gemini Neon");
+                self.emit_ok();
+            } else {
+                self.emit_error();
+            }
+            return;
+        }
+        if let Some(arg) = upper.strip_prefix("+GMM") {
+            let arg = arg.trim();
+            if arg.is_empty() || arg == "?" || arg == "=?" {
+                self.push_line(AtLineKind::Info, "MODEM-TUN IP-over-Audio");
+                self.emit_ok();
+            } else {
+                self.emit_error();
+            }
+            return;
+        }
+        if let Some(arg) = upper.strip_prefix("+GMR") {
+            let arg = arg.trim();
+            if arg.is_empty() || arg == "?" || arg == "=?" {
+                self.push_line(AtLineKind::Info, format!("v{}", env!("CARGO_PKG_VERSION")));
+                self.emit_ok();
+            } else {
+                self.emit_error();
+            }
+            return;
+        }
+
+        // ITU-T T.35 country/region code (`AT+GCI?`, `AT+GCI=?`, `AT+GCI=<hex|name>`).
+        if let Some(arg) = upper.strip_prefix("+GCI") {
+            let arg = arg.trim();
+            if arg.is_empty() || arg == "?" {
+                self.push_line(
+                    AtLineKind::Info,
+                    format!(
+                        "+GCI: {} ({})",
+                        engine.config.region.code_hex(),
+                        engine.config.region.label()
+                    ),
+                );
+                self.emit_ok();
+                return;
+            }
+            if arg == "=?" {
+                self.push_line(AtLineKind::Info, "+GCI: (B5,26,FD,B4,00)");
+                self.emit_ok();
+                return;
+            }
+            let val = arg.strip_prefix('=').unwrap_or(arg).trim();
+            if let Some(region) = RegionCode::from_str_or_hex(val) {
+                engine.set_region(region);
+                self.push_line(
+                    AtLineKind::Info,
+                    format!("+GCI: {} ({})", region.code_hex(), region.label()),
+                );
+                self.emit_ok();
+            } else {
+                self.emit_error();
+            }
+            return;
+        }
+
         if let Some(arg) = upper.strip_prefix("+MS") {
             let arg = arg.trim();
             if arg.is_empty() || arg == "?" {
@@ -85,7 +174,7 @@ impl AtProcessor {
             if arg == "=?" {
                 self.push_line(
                     AtLineKind::Info,
-                    "+MS: (BELL103,V21,BELL202,V22,V22BIS,V32-4800,V29,V32,VX1,VX2)",
+                    "+MS: (BELL103/103,V21/21,BELL202/202,V22/22,V22BIS/122,V32-4800,V29/29,V32/32,VX1,VX2)",
                 );
                 self.emit_ok();
                 return;
@@ -310,6 +399,31 @@ impl AtProcessor {
             return;
         }
 
+        if let Some(arg) = upper.strip_prefix("+VOIP") {
+            let arg = arg.trim();
+            if arg.is_empty() || arg == "?" {
+                self.push_line(
+                    AtLineKind::Info,
+                    format!("+VOIP: {}", u8::from(engine.audio_params.get_voip_g711())),
+                );
+                self.emit_ok();
+                return;
+            }
+            let val = arg.strip_prefix('=').unwrap_or(arg).trim();
+            match val {
+                "0" | "OFF" => {
+                    engine.set_voip_g711(false);
+                    self.emit_ok();
+                }
+                "1" | "ON" => {
+                    engine.set_voip_g711(true);
+                    self.emit_ok();
+                }
+                _ => self.emit_error(),
+            }
+            return;
+        }
+
         if upper == "+TEST" {
             engine.send_test_frame(false);
             self.emit_ok();
@@ -341,7 +455,7 @@ impl AtProcessor {
             i += 1;
 
             match c {
-                // Extended `&` commands: &F (factory reset), &V (view profile), &Q (V.42 mode)
+                // Extended `&` commands: &F (factory reset), &W (save profile), &V (view profile), &Q (V.42 mode)
                 '&' => {
                     if i >= chars.len() {
                         self.emit_error();
@@ -354,6 +468,28 @@ impl AtProcessor {
                         'F' => {
                             self.reset_factory(engine);
                         }
+                        'W' => match num.unwrap_or(0) {
+                            0 => match engine.save_profile() {
+                                Ok(path) => {
+                                    self.push_line(
+                                        AtLineKind::Info,
+                                        format!("PROFILE SAVED: {}", path.display()),
+                                    );
+                                }
+                                Err(e) => {
+                                    self.push_line(
+                                        AtLineKind::Error,
+                                        format!("PROFILE SAVE FAILED: {}", e),
+                                    );
+                                    self.emit_error();
+                                    return;
+                                }
+                            },
+                            _ => {
+                                self.emit_error();
+                                return;
+                            }
+                        },
                         'V' => {
                             self.print_active_profile(engine);
                         }
@@ -406,7 +542,7 @@ impl AtProcessor {
                         return;
                     }
                 }
-                // Extended `\` commands (Microcom/Hayes V.42 error control alias: \N0=direct, \N3=V.42)
+                // Extended `\` commands (Microcom/Hayes V.42 error control alias: \N0=direct, \N3..\N5=V.42)
                 '\\' => {
                     if i >= chars.len() {
                         self.emit_error();
@@ -421,7 +557,7 @@ impl AtProcessor {
                                 engine.config.v42_enabled = false;
                                 self.push_line(AtLineKind::Info, "V.42 Error Control -> OFF");
                             }
-                            2 | 3 | 4 => {
+                            2 | 3 | 4 | 5 => {
                                 engine.config.v42_enabled = true;
                                 self.push_line(AtLineKind::Info, "V.42 Error Control -> ON (LAPM ARQ)");
                             }
@@ -474,7 +610,7 @@ impl AtProcessor {
                     if snap.link_state == LinkState::Online {
                         self.mode = AtMode::OnlineData;
                         let banner = if self.verbose {
-                            Self::format_connect_banner(engine, &snap)
+                            self.format_connect_banner_for_mode(engine, &snap)
                         } else {
                             "1".to_string()
                         };
@@ -485,6 +621,16 @@ impl AtProcessor {
                         return;
                     }
                 }
+                // Extended result code & blind-dial mode (`ATX0`..`ATX4`)
+                'X' => match parse_opt_u32(&chars, &mut i).unwrap_or(0) {
+                    v @ 0..=4 => {
+                        self.x_result_mode = v as u8;
+                    }
+                    _ => {
+                        self.emit_error();
+                        return;
+                    }
+                },
                 // Local echo (`ATE0`/`ATE1`)
                 'E' => match parse_opt_u32(&chars, &mut i).unwrap_or(0) {
                     0 => self.echo = false,
@@ -600,18 +746,16 @@ impl AtProcessor {
     }
 
     fn reset_factory(&mut self, engine: &mut ModemEngine) {
-        engine.hang_up();
+        engine.reset_factory_defaults();
         self.mode = AtMode::Command;
         self.last_observed_link = LinkState::Idle;
         self.echo = true;
         self.verbose = true;
         self.quiet = false;
+        self.x_result_mode = 4;
+        self.speaker_mode = if engine.config.monitor_enabled { 2 } else { 0 };
+        self.speaker_vol = 1;
         self.s_regs = SRegisters::default();
-        engine.config.dtmf_duration_ms = self.s_regs.s11_dtmf_ms as u32;
-        engine.config.carrier_wait_secs = self.s_regs.s7_carrier_wait_secs as u32;
-        engine.config.v42_enabled = true;
-        engine.config.v42bis_enabled = true;
-        engine.config.dial_number = DIAL_NUMBER.to_string();
         self.last_dialed = DIAL_NUMBER.to_string();
         self.push_line(AtLineKind::Info, "MODEM RESET TO FACTORY PROFILE (&F)");
     }
@@ -621,6 +765,7 @@ impl AtProcessor {
             0 => Some(self.s_regs.s0_auto_answer),
             2 => Some(self.s_regs.s2_escape_char),
             7 => Some(self.s_regs.s7_carrier_wait_secs),
+            8 => Some(self.s_regs.s8_pause_secs),
             10 => Some(self.s_regs.s10_carrier_loss_ds),
             11 => Some(self.s_regs.s11_dtmf_ms),
             12 => Some(self.s_regs.s12_guard_50ths),
@@ -650,7 +795,15 @@ impl AtProcessor {
                 self.s_regs.s7_carrier_wait_secs = c;
                 engine.config.carrier_wait_secs = c as u32;
             }
-            10 => self.s_regs.s10_carrier_loss_ds = v.max(1),
+            8 => {
+                let c = v.min(60);
+                self.s_regs.s8_pause_secs = c;
+                engine.config.s8_pause_secs = c;
+            }
+            10 => {
+                self.s_regs.s10_carrier_loss_ds = v;
+                engine.config.carrier_loss_ds = v;
+            }
             11 => {
                 let c = v.clamp(40, 200);
                 self.s_regs.s11_dtmf_ms = c;
@@ -682,13 +835,13 @@ fn parse_opt_u32(chars: &[char], idx: &mut usize) -> Option<u32> {
 fn parse_preset_code(s: &str) -> Option<ModemPreset> {
     match s.trim().to_ascii_uppercase().as_str() {
         "BELL103" | "B103" | "103" => Some(ModemPreset::Bell103),
-        "V21" | "V.21" => Some(ModemPreset::V21),
+        "V21" | "V.21" | "21" => Some(ModemPreset::V21),
         "BELL202" | "B202" | "202" => Some(ModemPreset::Bell202),
-        "V22" | "V.22" => Some(ModemPreset::V22),
-        "V22BIS" | "V.22BIS" => Some(ModemPreset::V22bis),
+        "V22" | "V.22" | "22" => Some(ModemPreset::V22),
+        "V22BIS" | "V.22BIS" | "122" => Some(ModemPreset::V22bis),
         "V32-4800" | "V.32-4800" | "V32_4800" => Some(ModemPreset::V32_4800),
-        "V29" | "V.29" | "V29-9600" => Some(ModemPreset::V29_9600),
-        "V32" | "V.32" | "V32-9600" | "V32BIS" => Some(ModemPreset::V32_9600),
+        "V29" | "V.29" | "V29-9600" | "29" => Some(ModemPreset::V29_9600),
+        "V32" | "V.32" | "V32-9600" | "V32BIS" | "32" => Some(ModemPreset::V32_9600),
         "VX1" | "V.X1" | "HYPERBAND" => Some(ModemPreset::Vx1HyperBand),
         "VX2" | "V.X2" | "HYPEROFDM" => Some(ModemPreset::Vx2HyperOfdm),
         _ => None,

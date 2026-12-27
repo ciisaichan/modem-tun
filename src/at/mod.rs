@@ -7,6 +7,7 @@
 //! `CONNECT` / `NO CARRIER` / `RING` result codes.
 
 
+pub mod bridge;
 mod commands;
 mod diagnostics;
 
@@ -70,7 +71,9 @@ pub struct SRegisters {
     pub s2_escape_char: u8,
     /// `S7`: Wait time for carrier after dialing (seconds, `3..=90`).
     pub s7_carrier_wait_secs: u8,
-    /// `S10`: Carrier loss disconnect delay (tenths of a second, default `14`).
+    /// `S8`: Pause time for dial comma modifier `,` (seconds, `0..=60`, default `2`).
+    pub s8_pause_secs: u8,
+    /// `S10`: Carrier loss disconnect delay (tenths of a second, default `14`, `0` = disabled).
     pub s10_carrier_loss_ds: u8,
     /// `S11`: DTMF tone duration in milliseconds (`40..=200`, default `68`).
     pub s11_dtmf_ms: u8,
@@ -84,6 +87,7 @@ impl Default for SRegisters {
             s0_auto_answer: 1,
             s2_escape_char: b'+',
             s7_carrier_wait_secs: 15,
+            s8_pause_secs: 2,
             s10_carrier_loss_ds: 14,
             s11_dtmf_ms: 68,
             s12_guard_50ths: 50,
@@ -97,6 +101,8 @@ pub struct AtProcessor {
     pub echo: bool,
     pub verbose: bool,
     pub quiet: bool,
+    /// `ATX0..X4`: Result code verbosity & blind-dial mode (default `4`).
+    pub x_result_mode: u8,
     pub speaker_mode: u8, // M0=off, M1=on during connect, M2=always on
     pub speaker_vol: u8,  // L0..L3
     pub last_dialed: String,
@@ -104,6 +110,7 @@ pub struct AtProcessor {
     pub lines: VecDeque<AtTerminalLine>,
     pub history: Vec<String>,
     last_observed_link: LinkState,
+    capture_reply: Option<Vec<String>>,
 }
 
 impl AtProcessor {
@@ -122,6 +129,7 @@ impl AtProcessor {
             echo: true,
             verbose: true,
             quiet: false,
+            x_result_mode: 4,
             speaker_mode: if monitor_enabled { 2 } else { 0 },
             speaker_vol,
             last_dialed: if initial_dial_number.trim().is_empty() {
@@ -133,6 +141,7 @@ impl AtProcessor {
             lines: VecDeque::with_capacity(MAX_TERMINAL_LINES),
             history: Vec::with_capacity(MAX_CMD_HISTORY),
             last_observed_link: LinkState::Idle,
+            capture_reply: None,
         };
         p.push_line(
             AtLineKind::Banner,
@@ -146,13 +155,23 @@ impl AtProcessor {
     }
 
     pub fn push_line(&mut self, kind: AtLineKind, text: impl Into<String>) {
+        let text = text.into();
+        if let Some(ref mut cap) = self.capture_reply {
+            if kind != AtLineKind::Command {
+                cap.push(text.clone());
+            }
+        }
         if self.lines.len() >= MAX_TERMINAL_LINES {
             self.lines.pop_front();
         }
-        self.lines.push_back(AtTerminalLine {
-            kind,
-            text: text.into(),
-        });
+        self.lines.push_back(AtTerminalLine { kind, text });
+    }
+
+    /// Execute one AT command line and return the response lines produced (excluding local `> ` echo).
+    pub fn execute_line_capturing(&mut self, raw: &str, engine: &mut ModemEngine) -> Vec<String> {
+        self.capture_reply = Some(Vec::new());
+        self.execute_line(raw, engine);
+        self.capture_reply.take().unwrap_or_default()
     }
 
     pub fn clear(&mut self) {
@@ -177,6 +196,33 @@ impl AtProcessor {
         if !self.quiet {
             let txt = if self.verbose { "NO CARRIER" } else { "3" };
             self.push_line(AtLineKind::Error, txt);
+        }
+    }
+
+    fn effective_connect_bps(engine: &ModemEngine, snap: &TelemetrySnapshot) -> u32 {
+        if engine.config.preset == ModemPreset::Vx2HyperOfdm {
+            snap.negotiated_vx2_profile
+                .map(|p| p.net_bitrate_bps())
+                .unwrap_or_else(|| engine.config.preset.bitrate_bps())
+        } else if engine.config.preset == ModemPreset::Vx1HyperBand {
+            snap.negotiated_vx1_tier
+                .map(|t| t.bitrate_bps())
+                .unwrap_or_else(|| engine.config.preset.bitrate_bps())
+        } else {
+            engine.config.preset.bitrate_bps()
+        }
+    }
+
+    /// Format the Hayes `CONNECT` banner honoring `ATX0..X4` result-code verbosity.
+    pub fn format_connect_banner_for_mode(
+        &self,
+        engine: &ModemEngine,
+        snap: &TelemetrySnapshot,
+    ) -> String {
+        match self.x_result_mode {
+            0 => "CONNECT".to_string(),
+            1 => format!("CONNECT {}", Self::effective_connect_bps(engine, snap)),
+            _ => Self::format_connect_banner(engine, snap),
         }
     }
 
@@ -247,7 +293,7 @@ impl AtProcessor {
                 self.mode = AtMode::OnlineData;
                 if !self.quiet {
                     let banner = if self.verbose {
-                        Self::format_connect_banner(engine, snap)
+                        self.format_connect_banner_for_mode(engine, snap)
                     } else {
                         "1".to_string()
                     };

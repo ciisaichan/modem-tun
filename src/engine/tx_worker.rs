@@ -13,7 +13,7 @@ use crate::audio::LiveAudioParams;
 use crate::config::{NodeRole, Vx2Profile};
 use crate::dsp::framing::FLAG_CTRL;
 use crate::dsp::modem::ModemModulator;
-use crate::dsp::v42::{V42Link, V42_I_HDR_LEN};
+use crate::dsp::v42::{build_disc_frame, build_keepalive_frame, V42Link, V42_I_HDR_LEN};
 use crate::dsp::SAMPLE_RATE;
 use crate::telemetry::SharedTelemetry;
 
@@ -24,11 +24,16 @@ use super::TxPacket;
 /// ring-buffer bloat so V.42 `T401` timers, `RR`/`REJ` ACKs, SRA updates, and TCP RTT stay crisp.
 const TX_PACING_LOW_WATER_SAMPLES: usize = 3_200;
 
+/// Idle interval before transmitting a V.42 `T403` keepalive supervisory frame in full-duplex Node mode.
+const V42_T403_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(3_500);
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_tx_data_loop(
     is_node_b: bool,
     role: NodeRole,
+    is_loopback: bool,
     half_duplex: bool,
+    carrier_loss_ds: u8,
     session_epoch: Instant,
     mut modulator: Box<dyn ModemModulator>,
     rx_packets: Receiver<TxPacket>,
@@ -39,6 +44,8 @@ pub(super) fn run_tx_data_loop(
     v42_link: Option<Arc<Mutex<V42Link>>>,
     pending_sra_to_peer: Arc<Mutex<Option<Vx2Profile>>>,
     pending_local_tx_profile: Arc<Mutex<Option<Vx2Profile>>>,
+    hangup_disc_requested: Option<Arc<AtomicBool>>,
+    disc_sent_ack: Option<Arc<AtomicBool>>,
     audio_params: LiveAudioParams,
     telemetry: SharedTelemetry,
     stop: Arc<AtomicBool>,
@@ -46,6 +53,11 @@ pub(super) fn run_tx_data_loop(
     let gap = vec![0.0f32; 480];
     let mut last_tx_end: Option<Instant> = None;
     let mut last_reported_depth: usize = usize::MAX;
+    let mut last_tx_activity = Instant::now();
+    let mut last_xrun_sync = Instant::now();
+    let mut last_synced_xruns = (0u64, 0u64);
+    let keepalive_enabled =
+        !is_loopback && !half_duplex && carrier_loss_ds > 0 && v42_link.is_some();
 
     // Helper: transmit one framed payload over audio with Half-Duplex CSMA/echo-blanking protection.
     // When `v42_seq` is present, stamps exact physical wire-completion onto `V42Link` both before
@@ -146,17 +158,65 @@ pub(super) fn run_tx_data_loop(
     };
 
     while !stop.load(Ordering::Relaxed) {
+        // Periodically sync live audio XRUN counters into shared telemetry.
+        if last_xrun_sync.elapsed() >= Duration::from_millis(250) {
+            last_xrun_sync = Instant::now();
+            let cur_xruns = (
+                audio_params.get_tx_underruns(),
+                audio_params.get_rx_overruns(),
+            );
+            if cur_xruns != last_synced_xruns {
+                last_synced_xruns = cur_xruns;
+                telemetry.set_audio_xruns(cur_xruns.0, cur_xruns.1);
+            }
+        }
+
+        // Graceful V.42 `DISC` hangup burst before tearing down audio streams.
+        if let Some(ref disc_req) = hangup_disc_requested {
+            if disc_req.load(Ordering::Acquire) {
+                if v42_link.is_some() {
+                    let (disc_flags, disc_payload) = build_disc_frame();
+                    let disc_samples = modulator.modulate_frame(disc_flags, &disc_payload);
+                    let flush_gap = vec![0.0f32; 960];
+                    push_samples_blocking(&mut audio_tx, &disc_samples, &stop);
+                    push_samples_blocking(&mut audio_tx, &flush_gap, &stop);
+                    let drain_deadline = Instant::now() + Duration::from_millis(140);
+                    while !audio_tx.is_empty()
+                        && Instant::now() < drain_deadline
+                        && !stop.load(Ordering::Relaxed)
+                    {
+                        thread::sleep(Duration::from_millis(4));
+                    }
+                    // Allow one final audio/UDP playout block to flush onto the wire.
+                    thread::sleep(Duration::from_millis(15));
+                }
+                if let Some(ref ack) = disc_sent_ack {
+                    ack.store(true, Ordering::Release);
+                }
+                break;
+            }
+        }
+
         // Low-water TX audio pacing in full-duplex: wait until <67 ms remains in the DAC ring
         // before pulling/modulating the next frame so wire utilization stays 100% while TX queue
         // bloat stays minimal (allows prompt V.42 ACKs/REJs and SRA control injection).
         if !half_duplex {
             while audio_tx.occupied_len() > TX_PACING_LOW_WATER_SAMPLES
                 && !stop.load(Ordering::Relaxed)
+                && !hangup_disc_requested
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Acquire))
             {
                 thread::sleep(Duration::from_millis(3));
             }
             if stop.load(Ordering::Relaxed) {
                 break;
+            }
+            if hangup_disc_requested
+                .as_ref()
+                .is_some_and(|f| f.load(Ordering::Acquire))
+            {
+                continue;
             }
         }
 
@@ -196,6 +256,7 @@ pub(super) fn run_tx_data_loop(
                 &mut audio_tx,
                 &mut last_tx_end,
             );
+            last_tx_activity = Instant::now();
             continue;
         }
 
@@ -214,6 +275,7 @@ pub(super) fn run_tx_data_loop(
                     &mut audio_tx,
                     &mut last_tx_end,
                 );
+                last_tx_activity = Instant::now();
                 continue;
             }
 
@@ -245,6 +307,7 @@ pub(super) fn run_tx_data_loop(
                     &mut audio_tx,
                     &mut last_tx_end,
                 );
+                last_tx_activity = Instant::now();
                 continue;
             }
 
@@ -262,15 +325,37 @@ pub(super) fn run_tx_data_loop(
                     &mut audio_tx,
                     &mut last_tx_end,
                 );
+                last_tx_activity = Instant::now();
                 continue;
+            }
+
+            // Priority 4: V.42 `T403` idle keepalive probe in non-loopback full-duplex Node mode.
+            if keepalive_enabled && last_tx_activity.elapsed() >= V42_T403_KEEPALIVE_INTERVAL {
+                let (quiescent, nr) = v42_arc
+                    .lock()
+                    .map(|g| (g.is_quiescent(), g.rx_expected_nr()))
+                    .unwrap_or((false, 0));
+                if quiescent {
+                    let (ka_flags, ka_payload) = build_keepalive_frame(nr);
+                    transmit_wire(
+                        ka_flags,
+                        &ka_payload,
+                        None,
+                        &mut modulator,
+                        &mut audio_tx,
+                        &mut last_tx_end,
+                    );
+                    last_tx_activity = Instant::now();
+                    continue;
+                }
             }
 
             // Idle wait: sleep briefly or wake immediately when a new outbound packet arrives.
             if can_send {
                 let wait_dur = if v42_arc.lock().map(|g| g.is_quiescent()).unwrap_or(true) {
-                    Duration::from_millis(30)
+                    Duration::from_millis(20)
                 } else {
-                    Duration::from_millis(12)
+                    Duration::from_millis(10)
                 };
                 if let Ok(pkt) = rx_packets.recv_timeout(wait_dur) {
                     let wf = v42_arc.lock().unwrap().enqueue_new_i_frame(
@@ -294,6 +379,7 @@ pub(super) fn run_tx_data_loop(
                         &mut audio_tx,
                         &mut last_tx_end,
                     );
+                    last_tx_activity = Instant::now();
                 } else {
                     let depth = rx_packets.len();
                     if depth != last_reported_depth {

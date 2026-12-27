@@ -18,9 +18,9 @@ https://github.com/user-attachments/assets/32371018-92c3-4cb0-a819-8c5d0ffc76bc
 ## 主要功能
 
 - **10 种调制协议（`300 bps` – `169.3 kbps`）**：涵盖 8 种经典窄带标准（`Bell 103` 至 `V.32 9600`），以及自研宽带 `V.X1 HyperBand`（80k 32-Cross QAM）与 `V.X2 HyperOFDM`（169.3k 净速率 DMT-OFDM 1024-QAM + QC-LDPC + 动态 SRA）。
-- **实时声学握手与多双工模式**：内置各时代 DTMF 拨号与握手音；支持 `Stereo Split`（四线立体声）、`FDD Mono`（频分单声道全双工）、`Half-Duplex Mono`（回声消隐半双工）及 `AEC Full-Duplex Mono`（实验性功能，PBFDAF-MDF 自适应回声抵消二线全双工）。
-- **链路层与 Hayes AT 终端**：可自由开关 `V.42` LAPM 重传纠错与 `V.42bis` LZ77 压缩，内置交互式 Hayes / V.250 `AT` 终端（`ATDT`、`ATH`、`ATI6`、`AT&V`、`AT+MS`、`AT+SRA`）。
-- **开箱即用 GUI 与无头模式**：零参数启动默认进入可自由停靠的 GUI 界面（Loopback 模式下未检测到虚拟声卡时，自动切换为内置 `Virtual Wire` 信道仿真并提示）；无显示器服务器可通过 `--headless` 与 `--list-devices` 完整运行，支持 stdin 交互式 `AT` 指令及 `Ctrl+C`/`SIGTERM` 优雅释放网卡。
+- **实时声学握手与多信道模式**：支持多国家/地区拨号与回铃音（`AT+GCI`）及旋转脉冲拨号（`ATDP`）；提供 `Stereo Split`、`FDD Mono`、`Half-Duplex Mono` 与实验性 `AEC Full-Duplex Mono`（PBFDAF-MDF），内置 RX 直流偏移消除及 Virtual Wire `PSTN` / `G.711 VoIP`（8 kHz μ-law）信道仿真。
+- **链路层、配置持久化与 Hayes AT**：可开关 `V.42` LAPM 重传纠错（支持优雅 `DISC` 远端挂断）与 `V.42bis` LZ77 压缩；内置 Hayes / V.250 `AT` 终端（`ATDT`、`ATDP`、`ATH`、`ATI6`、`AT+GCI`、`AT&V`、`AT&W` 配置持久化、`AT+MS`、`AT+SRA`），并支持 `--at-tcp` 与 Unix `--pty` 外部串口/网络 AT 控制。
+- **解耦音频传输、GUI 与无头模式**：零参数启动默认进入可自由停靠的 GUI（无虚拟声卡时自动启用内置 `Virtual Wire`）；`--headless` 完整支持免声卡 UDP PCM（`--audio-udp-bind`/`--audio-udp-peer`/`--udp-g711`）、外部音频管道（`--audio-exec`）、立体声 WAV 录音（`--record-wav`）、`--list-devices` 及 `Ctrl+C`/`SIGTERM` 优雅释放网卡。
 - **跨平台支持**：原生适配 **macOS**（`utun` + CoreAudio）、**Windows**（`wintun.dll` + WASAPI）与 **Linux**（`/dev/net/tun` + ALSA/PipeWire/PulseAudio）。
 
 ## 支持协议一览
@@ -89,7 +89,7 @@ modem-tun
 
 - 默认直接启动 GUI 界面，无需管理员权限或虚拟声卡即可完整体验 DSP 与可视化。
 - 若 Loopback 模式下未检测到虚拟声卡，程序会自动启用内置 **Virtual Wire** 仿真信道并在 `Control` 顶部显示提示条。
-- 协议预设、双工模式、音频设备、Virtual Wire（`SNR` / `PSTN` / `Room Echo`）、拓扑切换（`Loopback` / `Node`）、角色（`Caller` / `Answerer`）、TUN IP 与 MTU 均可在 **`Control -> Modem`** 与 **`Control -> Net & Link`** 中直接调整。
+- 协议预设、双工模式、音频设备、Virtual Wire（`SNR` / `PSTN` / `G.711 VoIP` / `Room Echo`）、拓扑（`Loopback` / `Node`）、角色（`Caller` / `Answerer`）、TUN IP、MTU、区域拨号音/脉冲拨号及 **`Save`/`Reset`** 配置保存均可在 **`Control -> Modem`** 与 **`Control -> Net & Link`** 中直接调整。
 - 点击 **`DIAL / CONNECT`** 握手上线后，点击 **`Burst x4`** 即可观察实时示波器、FFT 频谱、星座图与解码报文。
 
 ### 2. 单机真实 IP 回环（Loopback + 虚拟声卡）
@@ -124,11 +124,18 @@ modem-tun --list-devices
 # 无界面零硬件体验 V.X2（Virtual Wire 仿真）
 modem-tun --headless --preset vx2 --virtual-wire --no-tun
 
-# 无头 Linux 服务器真实 TUN 回环 + 断线自动重拨
-sudo modem-tun loopback --headless --preset vx2 --mtu 1500 --auto-redial
+# 无头 Linux 服务器真实 TUN 回环 + 断线自动重拨 + 立体声 WAV 录音
+sudo modem-tun loopback --headless --preset vx2 --mtu 1500 --auto-redial --record-wav session.wav
+
+# 免声卡双进程 UDP PCM 互联（可加 --udp-g711 启用 8 kHz VoIP）+ TCP AT 远控
+modem-tun node --role answerer --headless --no-tun --audio-udp-bind 127.0.0.1:19402 --audio-udp-peer 127.0.0.1:19401 --no-stdin
+modem-tun node --role caller --headless --no-tun --audio-udp-bind 127.0.0.1:19401 --audio-udp-peer 127.0.0.1:19402 --at-tcp 127.0.0.1:2323
+
+# 桥接外部 48 kHz s16le PCM 进程（SIP/ffmpeg/SDR）或暴露 Unix PTY 虚拟串口
+modem-tun --headless --no-tun --audio-exec "./pcm-bridge" --pty /tmp/ttyModem0
 ```
 
-交互终端中可直接向 stdin 输入 **`AT`** 指令（如 `ATI6`、`AT&V`、`AT+MS=VX2`、`ATDT 1145141919`、`ATH`）或快捷命令（`status`、`test`、`burst`、`redial`、`hangup`、`quit`）；按 `Ctrl+C` 或发送 `SIGTERM` 会优雅挂断并自动清理虚拟网卡路由。
+交互终端中（或通过 `--at-tcp` / `--pty`）可直接发送 **`AT`** 指令（如 `ATI6`、`AT&V`、`AT&W`、`AT+GCI=26`、`AT+MS=VX2`、`ATDT 1145141919`、`ATDP 555,1234`、`ATH`）或 stdin 快捷命令（`status`、`test`、`burst`、`redial`、`hangup`、`quit`）；按 `Ctrl+C` 或发送 `SIGTERM` 会优雅挂断并自动清理虚拟网卡路由。
 
 ## 从源码编译
 

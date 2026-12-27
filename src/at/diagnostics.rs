@@ -70,6 +70,32 @@ impl AtProcessor {
                     AtLineKind::Info,
                     format!("Protocol   : {}   Compression: {}", ec_str, dc_str),
                 );
+                let transport = configured_audio_transport(engine);
+                let tx_u = snap
+                    .tx_underruns
+                    .max(engine.audio_params.get_tx_underruns());
+                let rx_o = snap
+                    .rx_overruns
+                    .max(engine.audio_params.get_rx_overruns());
+                self.push_line(
+                    AtLineKind::Info,
+                    format!(
+                        "Region     : {} (+GCI={})   X={}   S8={}s   S10={}ds   Dial={}",
+                        engine.config.region.label(),
+                        engine.config.region.code_hex(),
+                        self.x_result_mode,
+                        self.s_regs.s8_pause_secs,
+                        self.s_regs.s10_carrier_loss_ds,
+                        if engine.config.pulse_dial { "PULSE" } else { "DTMF" }
+                    ),
+                );
+                self.push_line(
+                    AtLineKind::Info,
+                    format!(
+                        "Audio I/O  : {}   Audio XRUNs (TX/RX): {}/{}",
+                        transport, tx_u, rx_o
+                    ),
+                );
                 self.push_line(
                     AtLineKind::Info,
                     format!(
@@ -131,20 +157,30 @@ impl AtProcessor {
     }
 
     pub(super) fn print_active_profile(&mut self, engine: &ModemEngine) {
+        let snap = engine.telemetry.snapshot();
+        let tx_u = snap
+            .tx_underruns
+            .max(engine.audio_params.get_tx_underruns());
+        let rx_o = snap
+            .rx_overruns
+            .max(engine.audio_params.get_rx_overruns());
         self.push_line(AtLineKind::Banner, "ACTIVE PROFILE (AT&V):");
         self.push_line(
             AtLineKind::Info,
             format!(
-                "E{} Q{} V{} M{} L{} &Q{} %C{} SRA={} DIAL={} MS={} DUP={}",
+                "E{} Q{} V{} X{} M{} L{} &Q{} %C{} SRA={} +GCI={} DIAL={}({}) MS={} DUP={}",
                 u8::from(self.echo),
                 u8::from(self.quiet),
                 u8::from(self.verbose),
+                self.x_result_mode,
                 self.speaker_mode,
                 self.speaker_vol,
                 if engine.config.v42_enabled { 5 } else { 0 },
                 if engine.config.v42bis_enabled { 1 } else { 0 },
                 u8::from(engine.config.sra_enabled),
+                engine.config.region.code_hex(),
                 engine.config.dial_number,
+                if engine.config.pulse_dial { "P" } else { "T" },
                 preset_short_code(engine.config.preset),
                 match engine.config.duplex {
                     DuplexMode::StereoSplit => "STEREO",
@@ -157,14 +193,25 @@ impl AtProcessor {
         self.push_line(
             AtLineKind::Info,
             format!(
-                "S00:{:03}  S02:{:03}  S07:{:03}  S10:{:03}  S11:{:03}  S12:{:03}  S37:{:03}",
+                "S00:{:03}  S02:{:03}  S07:{:03}  S08:{:03}  S10:{:03}  S11:{:03}  S12:{:03}  S37:{:03}",
                 self.s_regs.s0_auto_answer,
                 self.s_regs.s2_escape_char,
                 self.s_regs.s7_carrier_wait_secs,
+                self.s_regs.s8_pause_secs,
                 self.s_regs.s10_carrier_loss_ds,
                 self.s_regs.s11_dtmf_ms,
                 self.s_regs.s12_guard_50ths,
                 self.read_s_reg(37, engine).unwrap_or(0),
+            ),
+        );
+        self.push_line(
+            AtLineKind::Info,
+            format!(
+                "Region: {}  Transport: {}  Audio XRUNs (TX/RX): {}/{}",
+                engine.config.region.label(),
+                configured_audio_transport(engine),
+                tx_u,
+                rx_o
             ),
         );
     }
@@ -173,23 +220,27 @@ impl AtProcessor {
         self.push_line(AtLineKind::Banner, "SUPPORTED HAYES / V.250 AT COMMANDS:");
         self.push_line(
             AtLineKind::Info,
-            "  ATDT <num> / ATDL / ATA / ATH   Dial DTMF / Redial / Answer / Hang up",
+            "  ATDT/ATDP <num> / ATDL / ATA / ATH  Dial DTMF(,A-D)/Pulse / Redial / Answer / Hang up",
         );
         self.push_line(
             AtLineKind::Info,
-            "  +++ / ATO                       Escape to command mode / Return online",
+            "  +++ / ATO                           Escape to command mode / Return online",
         );
         self.push_line(
             AtLineKind::Info,
-            "  ATZ / AT&F / AT&V / ATI6        Reset / Factory / Profile / Link stats",
+            "  ATZ / AT&W / AT&F / AT&V / ATI6     Reset / Save / Factory / Profile / Link stats",
         );
         self.push_line(
             AtLineKind::Info,
-            "  AT&Q5 / AT&Q0  |  AT%C1 / AT%C0 Toggle V.42 LAPM ARQ | V.42bis LZ77",
+            "  AT+GMI / AT+GMM / AT+GMR / AT+GCI   ID strings & Country tones (B5,26,FD,B4,00)",
         );
         self.push_line(
             AtLineKind::Info,
-            "  AT+MS=<mod>  (BELL103,V21,BELL202,V22,V22BIS,V29,V32-4800,V32,VX1,VX2)",
+            "  AT&Q5|0 / AT\\N0..5 / AT%C1|0        Toggle V.42 LAPM ARQ | V.42bis LZ77",
+        );
+        self.push_line(
+            AtLineKind::Info,
+            "  AT+MS=<mod|code>  (103,21,202,22,122,29,32,V32-4800,VX1,VX2)",
         );
         self.push_line(
             AtLineKind::Info,
@@ -197,11 +248,33 @@ impl AtProcessor {
         );
         self.push_line(
             AtLineKind::Info,
-            "  ATM0..2 / ATL0..3 / ATE0..1 / ATV0..1 / ATS11=<ms> / ATS7=<s>",
+            "  ATX0..4 / ATM0..2 / ATL0..3 / ATE0..1 / ATV0..1 / ATS7/S8/S10/S11",
         );
         self.push_line(
             AtLineKind::Info,
-            "  AT+TEST / AT+BURST / AT+SNR=<dB> / AT+PSTN=<0|1>",
+            "  AT+TEST / AT+BURST / AT+SNR=<dB> / AT+PSTN=<0|1> / AT+VOIP=<0|1>",
         );
+    }
+}
+
+fn configured_audio_transport(engine: &ModemEngine) -> String {
+    let cfg = &engine.config;
+    if let (Some(ref bind), Some(ref peer)) = (&cfg.audio_udp_bind, &cfg.audio_udp_peer) {
+        format!(
+            "UDP PCM ({} -> {}{})",
+            bind,
+            peer,
+            if cfg.udp_g711 { ", G.711" } else { "" }
+        )
+    } else if let Some(ref cmd) = cfg.audio_exec {
+        format!("Exec Pipe ({})", cmd)
+    } else if cfg.virtual_wire {
+        if engine.audio_params.get_voip_g711() {
+            "Virtual Wire [G.711]".to_string()
+        } else {
+            "Virtual Wire".to_string()
+        }
+    } else {
+        "CoreAudio / Host Audio".to_string()
     }
 }

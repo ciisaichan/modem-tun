@@ -17,12 +17,27 @@ fn render_copyable_cmd(
     state: &mut DashboardState,
 ) {
     let avail_w = ui.content_region_avail()[0];
-    let label_w = 68.0;
-    let btn_w = 48.0;
-    let input_w = (avail_w - label_w - btn_w - 12.0).max(120.0);
+    let start_x = ui.cursor_pos()[0];
+    render_copyable_cmd_at(ui, start_x, avail_w, 68.0, 48.0, id, label, cmd, state);
+}
 
-    ui.text_colored(EL_MUTED, format!("{:<8}", label));
-    ui.same_line_with_pos(label_w);
+#[allow(clippy::too_many_arguments)]
+fn render_copyable_cmd_at(
+    ui: &Ui,
+    start_x: f32,
+    col_w: f32,
+    label_w: f32,
+    btn_w: f32,
+    id: &'static str,
+    label: &str,
+    cmd: &str,
+    state: &mut DashboardState,
+) {
+    let input_w = (col_w - label_w - btn_w - 12.0).max(80.0);
+
+    ui.align_text_to_frame_padding();
+    ui.text_colored(EL_MUTED, label);
+    ui.same_line_with_pos(start_x + label_w);
 
     let mut buf = cmd.to_string();
     ui.set_next_item_width(input_w);
@@ -43,6 +58,41 @@ fn render_copyable_cmd(
     if ui.button_with_size(&btn_lbl, [btn_w, 0.0]) {
         ui.set_clipboard_text(cmd);
         state.copied_hint = Some((id, Instant::now() + std::time::Duration::from_millis(1200)));
+    }
+}
+
+fn render_copyable_cmd_grid(
+    ui: &Ui,
+    items: &[(&'static str, &str, &str)],
+    state: &mut DashboardState,
+) {
+    let avail_w = ui.content_region_avail()[0];
+    if avail_w < 500.0 {
+        for &(id, label, cmd) in items {
+            render_copyable_cmd(ui, id, label, cmd, state);
+        }
+        return;
+    }
+    let gap = 12.0;
+    let col_w = (avail_w - gap) * 0.5;
+    let base_x = ui.cursor_pos()[0];
+    for pair in items.chunks(2) {
+        let (id0, lbl0, cmd0) = pair[0];
+        render_copyable_cmd_at(ui, base_x, col_w, 60.0, 44.0, id0, lbl0, cmd0, state);
+        if let Some(&(id1, lbl1, cmd1)) = pair.get(1) {
+            ui.same_line_with_pos(base_x + col_w + gap);
+            render_copyable_cmd_at(
+                ui,
+                base_x + col_w + gap,
+                col_w,
+                60.0,
+                44.0,
+                id1,
+                lbl1,
+                cmd1,
+                state,
+            );
+        }
     }
 }
 
@@ -132,30 +182,82 @@ pub(super) fn render_help_content(ui: &Ui, engine: &ModemEngine, state: &mut Das
                 "sudo modem-tun --headless node --role answerer --preset v22bis --duplex fdd-mono --auto-redial --no-stdin",
                 state,
             );
+            render_copyable_cmd(
+                ui,
+                "hl_udp",
+                "UDP PCM",
+                "modem-tun node --role caller --headless --no-tun --audio-udp-bind 127.0.0.1:19401 --audio-udp-peer 127.0.0.1:19402 --udp-g711",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "hl_exec",
+                "ExtPipe",
+                "modem-tun --headless --no-tun --audio-exec \"./pcm-bridge\"",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "hl_wav",
+                "Rec WAV",
+                "modem-tun --headless --virtual-wire --no-tun --voip-g711 --record-wav call.wav",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "hl_tcp",
+                "AT TCP",
+                "modem-tun --headless --virtual-wire --no-tun --at-tcp 127.0.0.1:2323",
+                state,
+            );
+            render_copyable_cmd(
+                ui,
+                "hl_pty",
+                "Unix PTY",
+                "modem-tun --headless --virtual-wire --no-tun --pty /tmp/ttyModem0",
+                state,
+            );
             ui.spacing();
             ui.text_wrapped(
-                "Tip: Pass --no-stdin for systemd/background daemons and --auto-redial to retry automatically after NO CARRIER.",
+                "Tip: Pass --no-stdin for daemons, --auto-redial to retry after NO CARRIER, and --no-profile to skip saved profile.ini.",
             );
         }
 
         if let Some(_t) = ui.tab_item("AT Commands") {
             ui.text_colored(EL_HOT, "Hayes / ITU-T V.250 AT Command Reference");
             ui.text_wrapped(
-                "Open the dockable 'AT Terminal' window to control the modem like a real serial DCE. Compound chains (e.g. ATZ E1 V1 M1 L2 &Q5 %C1) are supported.",
+                "Use the 'AT Terminal' window, stdin in --headless, or external --at-tcp / --pty bridges. Regions (+GCI): B5=USA, 26=CN, FD=EU, B4=UK, 00=JP.",
             );
             ui.spacing();
-            render_copyable_cmd(ui, "at_dial", "Dial", "ATDT 1145141919", state);
-            render_copyable_cmd(ui, "at_vx2", "Set V.X2", "AT+MS=VX2", state);
-            render_copyable_cmd(ui, "at_vx1", "Set V.X1", "AT+MS=VX1", state);
-            render_copyable_cmd(ui, "at_aec", "AEC 2W", "AT+DUP=AEC", state);
-            render_copyable_cmd(ui, "at_aecq", "AEC Info", "AT+AEC?", state);
-            render_copyable_cmd(ui, "at_sra", "SRA On", "AT+SRA=1", state);
-            render_copyable_cmd(ui, "at_v42", "V.42+DC", "AT&Q5 %C1", state);
-            render_copyable_cmd(ui, "at_diag", "Link Info", "ATI6", state);
-            render_copyable_cmd(ui, "at_prof", "Profile", "AT&V", state);
-            render_copyable_cmd(ui, "at_sreg", "S-Regs", "ATS11=68 S7=15", state);
-            render_copyable_cmd(ui, "at_esc", "Escape", "+++", state);
-            render_copyable_cmd(ui, "at_hup", "Hang Up", "ATH", state);
+            render_copyable_cmd_grid(
+                ui,
+                &[
+                    ("at_dial", "ToneDial", "ATDT 1145141919"),
+                    ("at_pulse", "PulseDial", "ATDP 555,1234"),
+                    ("at_gci", "Region", "AT+GCI=26"),
+                    ("at_gmi", "Ident", "AT+GMI"),
+                    ("at_vx2", "Set V.X2", "AT+MS=VX2"),
+                    ("at_vx1", "Set V.X1", "AT+MS=VX1"),
+                    ("at_aec", "AEC 2W", "AT+DUP=AEC"),
+                    ("at_aecq", "AEC Info", "AT+AEC?"),
+                    ("at_sra", "SRA On", "AT+SRA=1"),
+                    ("at_v42", "V.42+DC", "AT&Q5 %C1"),
+                    ("at_diag", "Link Info", "ATI6"),
+                    ("at_prof", "Profile", "AT&V"),
+                    ("at_save", "Save Cfg", "AT&W"),
+                    ("at_fact", "Defaults", "AT&F"),
+                    ("at_sreg", "S-Regs", "ATS11=68 S7=15 S8=2"),
+                    ("at_hup", "Hang Up", "ATH"),
+                ],
+                state,
+            );
+            ui.spacing();
+            {
+                let _muted = ui.push_style_color(imgui::StyleColor::Text, EL_MUTED);
+                ui.text_wrapped(
+                    "Online escape: send '+++' to enter command mode; AT\\N0..5 aliases V.42 error control; ATX0..4 sets result codes.",
+                );
+            }
         }
 
         if let Some(_t) = ui.tab_item("macOS") {

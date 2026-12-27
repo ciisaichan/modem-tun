@@ -16,9 +16,9 @@ https://github.com/user-attachments/assets/32371018-92c3-4cb0-a819-8c5d0ffc76bc
 ## Features
 
 - **10 Modulation Standards (`300 bps` – `169.3 kbps`)**: 8 historical Bell / ITU-T voiceband presets (`Bell 103` through `V.32 9600`) plus wideband `V.X1 HyperBand` (80k 32-Cross QAM) and `V.X2 HyperOFDM` (169.3k net DMT-OFDM 1024-QAM + QC-LDPC + Dynamic SRA).
-- **Live Acoustic Handshakes & Audio Modes**: Era-specific DTMF + handshake tones; supports `Stereo Split` (4-wire), `FDD Mono`, `Half-Duplex Mono`, and experimental 2-wire simultaneous `AEC Full-Duplex Mono` (PBFDAF-MDF).
-- **Link Layer & Hayes AT**: Toggleable `V.42` LAPM ARQ, `V.42bis` LZ77 compression, and an interactive Hayes / V.250 `AT` terminal (`ATDT`, `ATH`, `ATI6`, `AT&V`, `AT+MS`, `AT+SRA`).
-- **Out-of-the-Box GUI & Headless CLI**: Zero-flag launch opens the dockable GUI (auto-activates the built-in Virtual Wire simulator with a notice when no virtual audio cable is installed); `--headless` provides full server/CLI operation with `--list-devices`, interactive stdin AT/commands, and clean `Ctrl+C`/`SIGTERM` TUN teardown.
+- **Live Acoustic Handshakes & Channel Modes**: Regional dial/ringback tones (`AT+GCI`) & rotary pulse dialing (`ATDP`); `Stereo Split`, `FDD Mono`, `Half-Duplex Mono`, experimental `AEC Full-Duplex Mono` (PBFDAF-MDF), RX DC-offset removal, and Virtual Wire `PSTN` / `G.711 VoIP` (8 kHz μ-law) simulation.
+- **Link Layer, Profiles & Hayes AT**: Toggleable `V.42` LAPM ARQ (with graceful `DISC` remote hangup) and `V.42bis` LZ77 compression; interactive Hayes / V.250 `AT` terminal (`ATDT`, `ATDP`, `ATH`, `ATI6`, `AT+GCI`, `AT&V`, `AT&W` persistent profile, `AT+MS`, `AT+SRA`) plus external `--at-tcp` and Unix `--pty` control bridges.
+- **Flexible Audio Transports, GUI & Headless CLI**: Zero-flag launch opens the dockable GUI (auto-enabling Virtual Wire when no virtual cable is installed); `--headless` supports soundcard-less UDP PCM (`--audio-udp-bind`/`--audio-udp-peer`/`--udp-g711`), external PCM helper pipes (`--audio-exec`), stereo WAV capture (`--record-wav`), `--list-devices`, and clean `Ctrl+C`/`SIGTERM` TUN teardown.
 - **Cross-Platform**: Native TUN and audio support on **macOS** (`utun` + CoreAudio), **Windows** (`wintun.dll` + WASAPI), and **Linux** (`/dev/net/tun` + ALSA/PipeWire/PulseAudio).
 
 ## Supported Protocols
@@ -87,7 +87,7 @@ modem-tun
 
 - Opens GUI mode by default (no admin privileges or virtual audio cable required to try DSP).
 - If no virtual audio cable is detected in Loopback mode, `modem-tun` automatically enables its built-in **Virtual Wire** simulator with an amber notice in `Control`.
-- Configure Preset, Duplex, Audio Devices, Virtual Wire (`SNR` / `PSTN` / `Room Echo`), Topology (`Loopback` / `Node`), Role (`Caller` / `Answerer`), TUN IPs, and MTU directly in **`Control -> Modem`** and **`Control -> Net & Link`**.
+- Configure Preset, Duplex, Audio Devices, Virtual Wire (`SNR` / `PSTN` / `G.711 VoIP` / `Room Echo`), Topology (`Loopback` / `Node`), Role (`Caller` / `Answerer`), TUN IPs, MTU, Region/Pulse dial, and **`Save`/`Reset`** profiles directly in **`Control -> Modem`** and **`Control -> Net & Link`**.
 - Click **`DIAL / CONNECT`**, then click **`Burst x4`** to inspect live waveforms, FFT spectrum, constellation diagram, and decoded frames.
 
 ### 2. Real IPv4 Traffic (Single-Machine Loopback)
@@ -122,11 +122,18 @@ modem-tun --list-devices
 # Dry-run V.X2 over Virtual Wire (no GUI, no sudo)
 modem-tun --headless --preset vx2 --virtual-wire --no-tun
 
-# Headless TUN loopback with auto-redial
-sudo modem-tun loopback --headless --preset vx2 --mtu 1500 --auto-redial
+# Headless TUN loopback with auto-redial & stereo WAV recording
+sudo modem-tun loopback --headless --preset vx2 --mtu 1500 --auto-redial --record-wav session.wav
+
+# Soundcard-less two-process UDP PCM link (add --udp-g711 for 8 kHz VoIP) + external AT bridge
+modem-tun node --role answerer --headless --no-tun --audio-udp-bind 127.0.0.1:19402 --audio-udp-peer 127.0.0.1:19401 --no-stdin
+modem-tun node --role caller --headless --no-tun --audio-udp-bind 127.0.0.1:19401 --audio-udp-peer 127.0.0.1:19402 --at-tcp 127.0.0.1:2323
+
+# Pipe 48 kHz s16le PCM to an external bridge (SIP/ffmpeg/SDR) or attach Unix PTY serial apps
+modem-tun --headless --no-tun --audio-exec "./pcm-bridge" --pty /tmp/ttyModem0
 ```
 
-While running interactively, type **`AT`** commands (`ATI6`, `AT&V`, `AT+MS=VX2`, `ATDT 1145141919`, `ATH`) or shortcuts (`status`, `test`, `burst`, `redial`, `hangup`, `quit`) directly into stdin. Pressing `Ctrl+C` or sending `SIGTERM` cleanly hangs up and removes TUN routes.
+While running interactively (or over `--at-tcp` / `--pty`), send **`AT`** commands (`ATI6`, `AT&V`, `AT&W`, `AT+GCI=26`, `AT+MS=VX2`, `ATDT 1145141919`, `ATDP 555,1234`, `ATH`) or stdin shortcuts (`status`, `test`, `burst`, `redial`, `hangup`, `quit`). Pressing `Ctrl+C` or sending `SIGTERM` cleanly hangs up and removes TUN routes.
 
 ## Build from Source
 

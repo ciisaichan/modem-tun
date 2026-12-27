@@ -14,19 +14,53 @@ use crate::telemetry::SharedTelemetry;
 use super::detectors::{block_matches_dual_tone, block_matches_single_tone};
 use super::io::HandshakeIo;
 use super::signals::{
-    append_silence, gen_broadband_trn, gen_broadband_trn_for_session,
-    gen_dial_tone_and_dtmf_with_duration, gen_single_tone, gen_v22bis_s1, gen_v34_l1_l2_comb,
-    gen_vx1_chirp, gen_vx1_wake, gen_vx1_wideband_comb, gen_vx2_wake,
+    append_silence, gen_broadband_trn, gen_broadband_trn_for_session, gen_dial_sequence,
+    gen_dtmf_string_with_modifiers, gen_single_tone, gen_v22bis_s1, gen_v34_l1_l2_comb,
+    gen_vx1_chirp, gen_vx1_wake, gen_vx1_wideband_comb, gen_vx2_wake, DialOptions,
 };
 use super::{resolve_handshake_mode, HandshakeMode, HandshakeOutcome, DIAL_NUMBER};
 
-/// Execute the real **Caller (Originate)** two-way over-audio handshake state machine.
-#[allow(clippy::too_many_arguments)]
+/// Execute the real **Caller (Originate)** two-way over-audio handshake state machine
+/// using default USA DTMF dialing options.
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn run_caller_handshake(
     preset: ModemPreset,
     style: HandshakeStyle,
     dial_number: &str,
     dtmf_duration_ms: u32,
+    echo_blank_ms: u64,
+    tx: &mut ringbuf::HeapProd<f32>,
+    rx: &mut ringbuf::HeapCons<f32>,
+    rx_channel_idx: usize,
+    telemetry: &SharedTelemetry,
+    stop: &Arc<AtomicBool>,
+    wait_answer_timeout: Duration,
+) -> Result<HandshakeOutcome, String> {
+    run_caller_handshake_with_dial_opts(
+        preset,
+        style,
+        dial_number,
+        dtmf_duration_ms,
+        DialOptions::default(),
+        echo_blank_ms,
+        tx,
+        rx,
+        rx_channel_idx,
+        telemetry,
+        stop,
+        wait_answer_timeout,
+    )
+}
+
+/// Execute the real **Caller (Originate)** two-way over-audio handshake state machine
+/// with configurable regional tones, pulse/DTMF dialing, and `S8` comma pause (`DialOptions`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_caller_handshake_with_dial_opts(
+    preset: ModemPreset,
+    style: HandshakeStyle,
+    dial_number: &str,
+    dtmf_duration_ms: u32,
+    dial_opts: DialOptions,
     echo_blank_ms: u64,
     tx: &mut ringbuf::HeapProd<f32>,
     rx: &mut ringbuf::HeapCons<f32>,
@@ -46,21 +80,29 @@ pub fn run_caller_handshake(
         stop,
     };
 
-    // Step 0: Dial tone + DTMF digits (default 1145141919, customizable live via ATDT).
+    // Step 0: Regional dial tone + DTMF (`ATDT`) or 10 PPS rotary pulse dialing (`ATDP`).
     let effective_num = if dial_number.trim().is_empty() {
         DIAL_NUMBER
     } else {
         dial_number.trim()
     };
-    telemetry.set_handshake_stage(format!("DTMF {}", effective_num));
+    let dial_mode_tag = if dial_opts.pulse_dial { "PULSE" } else { "DTMF" };
+    telemetry.set_handshake_stage(format!("{} {}", dial_mode_tag, effective_num));
     telemetry.push_log(format!(
-        "Caller: Dialing {} ({:?} handshake for {})...",
+        "Caller: Dialing {} ({}, {}, {:?} handshake for {})...",
         effective_num,
+        dial_mode_tag,
+        dial_opts.region.label(),
         mode,
         preset.label()
     ));
-    let dtmf = gen_dial_tone_and_dtmf_with_duration(effective_num, dtmf_duration_ms);
-    if !io.tx_and_drain(&dtmf) {
+    let mut dial_audio = gen_dial_sequence(effective_num, dtmf_duration_ms, dial_opts);
+    if dial_opts.pulse_dial {
+        // Brief central-office in-band ring-in signaling pulse so acoustic Answerers listening for
+        // DTMF call-setup reliably pick up rotary ATDP calls too.
+        dial_audio.extend_from_slice(&gen_dtmf_string_with_modifiers("1", 70, 30, 0, 0.44));
+    }
+    if !io.tx_and_drain(&dial_audio) {
         return Err("Aborted during dialing".to_string());
     }
 

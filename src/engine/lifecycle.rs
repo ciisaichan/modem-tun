@@ -12,7 +12,9 @@ use ringbuf::traits::Consumer;
 use crate::audio::LiveAudioParams;
 use crate::config::{DuplexMode, HandshakeStyle, ModemPreset, NodeRole, Vx1Tier, Vx2Profile};
 use crate::dsp::aec::AecControl;
-use crate::dsp::handshake::{run_answerer_handshake, run_caller_handshake};
+use crate::dsp::handshake::{
+    run_answerer_handshake, run_caller_handshake_with_dial_opts, DialOptions,
+};
 use crate::dsp::modem::build_tx_rx_modems_for_session;
 use crate::dsp::ofdm::SraController;
 use crate::dsp::v42::V42Link;
@@ -141,11 +143,16 @@ pub(super) fn spawn_node_lifecycle_with_options(
                     Duration::from_secs(options.carrier_wait_secs.clamp(3, 90) as u64)
                 };
                 let hs_res = match role {
-                    NodeRole::Caller => run_caller_handshake(
+                    NodeRole::Caller => run_caller_handshake_with_dial_opts(
                         preset,
                         handshake_style,
                         &options.dial_number,
                         options.dtmf_duration_ms,
+                        DialOptions {
+                            region: options.region,
+                            pulse_dial: options.pulse_dial,
+                            s8_pause_secs: options.s8_pause_secs,
+                        },
                         hs_echo_blank_ms,
                         &mut audio_tx,
                         &mut audio_rx,
@@ -304,6 +311,9 @@ pub(super) fn spawn_node_lifecycle_with_options(
             let rx_handle = spawn_rx_data_worker(
                 &format!("{}-rx", thread_name),
                 is_node_b,
+                is_loopback,
+                half_duplex,
+                options.carrier_loss_ds,
                 rx_channel_idx,
                 direction_label,
                 demodulator,
@@ -319,6 +329,7 @@ pub(super) fn spawn_node_lifecycle_with_options(
                 pending_sra_to_peer.clone(),
                 pending_local_tx_profile.clone(),
                 aec_ctrl.clone(),
+                audio_params.clone(),
                 telemetry.clone(),
                 stop.clone(),
             );
@@ -359,7 +370,9 @@ pub(super) fn spawn_node_lifecycle_with_options(
             run_tx_data_loop(
                 is_node_b,
                 role,
+                is_loopback,
                 half_duplex,
+                options.carrier_loss_ds,
                 session_epoch,
                 modulator,
                 rx_packets,
@@ -370,6 +383,8 @@ pub(super) fn spawn_node_lifecycle_with_options(
                 v42_link,
                 pending_sra_to_peer,
                 pending_local_tx_profile,
+                options.hangup_disc_requested,
+                options.disc_sent_ack,
                 audio_params,
                 telemetry,
                 stop,

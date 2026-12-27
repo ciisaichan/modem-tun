@@ -1,6 +1,7 @@
 //! CLI arguments and runtime configuration types for `modem-tun`.
 
 mod preset;
+pub mod profile_store;
 mod profiles;
 
 pub use self::preset::ModemPreset;
@@ -89,6 +90,50 @@ pub struct CliArgs {
     /// Apply a simulated 300–3400 Hz PSTN analog telephone voiceband filter in Virtual Wire mode.
     #[arg(long, default_value_t = false, global = true)]
     pub pstn_filter: bool,
+
+    /// Apply simulated 8 kHz ITU-T G.711 mu-law VoIP codec impairment in Virtual Wire mode.
+    #[arg(long, default_value_t = false, global = true)]
+    pub voip_g711: bool,
+
+    /// Regional PSTN tone homologation preset (`AT+GCI`: usa/B5, china/26, europe/FD, uk/B4, japan/00).
+    #[arg(long, value_enum, default_value_t = RegionCode::Usa, global = true)]
+    pub region: RegionCode,
+
+    /// Use 10 PPS rotary pulse dialing (`ATDP`) instead of DTMF tone dialing (`ATDT`).
+    #[arg(long, default_value_t = false, global = true)]
+    pub pulse_dial: bool,
+
+    /// Local UDP socket address to bind for network PCM audio transport (e.g. `127.0.0.1:19401`).
+    #[arg(long, global = true)]
+    pub audio_udp_bind: Option<String>,
+
+    /// Remote UDP peer socket address for network PCM audio transport (e.g. `127.0.0.1:19402`).
+    #[arg(long, global = true)]
+    pub audio_udp_peer: Option<String>,
+
+    /// Encode UDP audio transport frames using 8 kHz ITU-T G.711 mu-law instead of 48 kHz s16le PCM.
+    #[arg(long, default_value_t = false, global = true)]
+    pub udp_g711: bool,
+
+    /// External helper command bridged over raw 48 kHz s16le PCM stdin/stdout pipes.
+    #[arg(long, global = true)]
+    pub audio_exec: Option<String>,
+
+    /// Record live stereo TX/RX modem audio to a 48 kHz 16-bit WAV file.
+    #[arg(long, global = true)]
+    pub record_wav: Option<PathBuf>,
+
+    /// Listen address for external TCP Hayes AT command bridge (e.g. `127.0.0.1:2323`).
+    #[arg(long, global = true)]
+    pub at_tcp: Option<String>,
+
+    /// Expose a Unix virtual serial PTY symlink (e.g. `/tmp/ttyModem0`) for external AT terminals.
+    #[arg(long, global = true)]
+    pub pty: Option<PathBuf>,
+
+    /// Ignore any saved user profile (`profile.ini`) on startup and use factory/CLI defaults only.
+    #[arg(long, default_value_t = false, global = true)]
+    pub no_profile: bool,
 
     /// Enable simulated multi-tap acoustic room echo in Virtual Wire mono mode (for AEC testing).
     #[arg(long, default_value_t = false, global = true)]
@@ -310,6 +355,84 @@ impl HandshakeStyle {
     }
 }
 
+/// Regional PSTN tone homologation presets mapped to ITU-T T.35 country codes (`AT+GCI`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum RegionCode {
+    /// USA / North America (T.35 `B5`: 350+440 Hz dial tone, 440+480 Hz ringback).
+    #[default]
+    #[value(name = "usa", alias = "us", alias = "b5")]
+    Usa,
+    /// China (T.35 `26`: 450 Hz dial tone and ringback).
+    #[value(name = "china", alias = "cn", alias = "26")]
+    China,
+    /// Europe / ETSI (T.35 `FD`: 425 Hz dial tone and ringback).
+    #[value(name = "europe", alias = "eu", alias = "fd")]
+    Europe,
+    /// United Kingdom (T.35 `B4`: 350+440 Hz dial tone, 400+450 Hz ringback).
+    #[value(name = "uk", alias = "gb", alias = "b4")]
+    Uk,
+    /// Japan (T.35 `00`: 400 Hz dial tone and 16 Hz-modulated ringback).
+    #[value(name = "japan", alias = "jp", alias = "00")]
+    Japan,
+}
+
+impl RegionCode {
+    #[allow(dead_code)]
+    pub const ALL: [RegionCode; 5] = [
+        RegionCode::Usa,
+        RegionCode::China,
+        RegionCode::Europe,
+        RegionCode::Uk,
+        RegionCode::Japan,
+    ];
+
+    /// ITU-T T.35 2-digit uppercase hexadecimal country code used by `AT+GCI`.
+    pub fn code_hex(self) -> &'static str {
+        match self {
+            RegionCode::Usa => "B5",
+            RegionCode::China => "26",
+            RegionCode::Europe => "FD",
+            RegionCode::Uk => "B4",
+            RegionCode::Japan => "00",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RegionCode::Usa => "USA (B5)",
+            RegionCode::China => "China (26)",
+            RegionCode::Europe => "Europe (FD)",
+            RegionCode::Uk => "UK (B4)",
+            RegionCode::Japan => "Japan (00)",
+        }
+    }
+
+    /// Canonical lowercase CLI/profile identifier.
+    pub fn cli_name(self) -> &'static str {
+        match self {
+            RegionCode::Usa => "usa",
+            RegionCode::China => "china",
+            RegionCode::Europe => "europe",
+            RegionCode::Uk => "uk",
+            RegionCode::Japan => "japan",
+        }
+    }
+
+    /// Parse a country name, ISO-like short code, or ITU-T T.35 hex code (`B5`, `26`, `FD`, `B4`, `00`).
+    pub fn from_str_or_hex(s: &str) -> Option<Self> {
+        let norm = s.trim().to_ascii_uppercase();
+        let trimmed = norm.strip_prefix("0X").unwrap_or(&norm);
+        match trimmed {
+            "USA" | "US" | "B5" | "USA (B5)" => Some(RegionCode::Usa),
+            "CHINA" | "CN" | "26" | "CHINA (26)" => Some(RegionCode::China),
+            "EUROPE" | "EU" | "ETSI" | "FD" | "EUROPE (FD)" => Some(RegionCode::Europe),
+            "UK" | "GB" | "B4" | "UK (B4)" => Some(RegionCode::Uk),
+            "JAPAN" | "JP" | "00" | "0" | "JAPAN (00)" => Some(RegionCode::Japan),
+            _ => None,
+        }
+    }
+}
+
 /// Parsed & validated TUN IPv4 / MTU configuration ready for interface creation and Loopback NAT.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedNetworkConfig {
@@ -343,6 +466,7 @@ pub struct AppConfig {
     pub virtual_wire: bool,
     pub snr_db: f32,
     pub pstn_filter: bool,
+    pub voip_g711: bool,
     pub room_echo_enabled: bool,
     pub room_echo_delay_ms: f32,
     pub no_tun: bool,
@@ -355,8 +479,16 @@ pub struct AppConfig {
     pub fallback_font: Option<PathBuf>,
     pub system_font_fallback: bool,
     pub auto_connect: bool,
-    /// Phone number dialed via ITU-T Q.23 DTMF (default `1145141919`, editable via `ATDT`).
+    /// Phone number dialed via ITU-T Q.23 DTMF or 10 PPS pulse dialing (default `1145141919`).
     pub dial_number: String,
+    /// Regional PSTN tone homologation preset (`AT+GCI`).
+    pub region: RegionCode,
+    /// Use 10 PPS rotary pulse dialing (`ATDP`) instead of DTMF (`ATDT`).
+    pub pulse_dial: bool,
+    /// Hayes S8 register: dial pause duration for `,` modifier in seconds (`0..=60`, default `2`).
+    pub s8_pause_secs: u8,
+    /// Hayes S10 register: lost-carrier disconnect delay in tenths of a second (default `14` = 1.4 s; `0` disables).
+    pub carrier_loss_ds: u8,
     /// Hayes S11 register: DTMF tone duration in milliseconds (`40..=200`, default `68`).
     pub dtmf_duration_ms: u32,
     /// Hayes S7 register: wait time for carrier after dialing in seconds (`3..=90`, default `15`).
@@ -367,6 +499,22 @@ pub struct AppConfig {
     pub v42bis_enabled: bool,
     /// Enable V.X2 Dynamic Seamless Rate Adaptation (`AT+SRA=1`).
     pub sra_enabled: bool,
+    /// Optional local bind address for native UDP PCM audio transport.
+    pub audio_udp_bind: Option<String>,
+    /// Optional remote peer address for native UDP PCM audio transport.
+    pub audio_udp_peer: Option<String>,
+    /// Use 8 kHz G.711 mu-law payload encoding over UDP audio transport.
+    pub udp_g711: bool,
+    /// Optional external helper command for raw 48 kHz PCM stdin/stdout audio piping.
+    pub audio_exec: Option<String>,
+    /// Optional output WAV file path for recording stereo TX/RX modem audio.
+    pub record_wav: Option<PathBuf>,
+    /// Optional TCP bind address for external Hayes AT command control.
+    pub at_tcp: Option<String>,
+    /// Optional Unix PTY symlink path for external serial terminal AT control.
+    pub pty_path: Option<PathBuf>,
+    /// Whether to load the persisted user profile (`profile.ini`) on startup (`!cli.no_profile`).
+    pub load_profile: bool,
 }
 
 fn parse_valid_unicast_ipv4(label: &str, raw: &str) -> Result<Ipv4Addr, String> {
@@ -442,7 +590,9 @@ impl AppConfig {
         let explicit_audio_selection = cli.virtual_wire
             || cli.device.is_some()
             || cli.output_device.is_some()
-            || cli.input_device.is_some();
+            || cli.input_device.is_some()
+            || cli.audio_udp_bind.is_some()
+            || cli.audio_exec.is_some();
 
         let preferred_output_device = cli.output_device.or_else(|| cli.device.clone());
         let preferred_input_device = cli.input_device.or(cli.device);
@@ -472,6 +622,7 @@ impl AppConfig {
             virtual_wire: cli.virtual_wire,
             snr_db: cli.snr_db.clamp(0.0, 60.0),
             pstn_filter: cli.pstn_filter,
+            voip_g711: cli.voip_g711,
             room_echo_enabled: cli.room_echo,
             room_echo_delay_ms: cli.room_echo_delay_ms.clamp(0.0, 80.0),
             no_tun: cli.no_tun,
@@ -485,11 +636,23 @@ impl AppConfig {
             system_font_fallback: !cli.no_system_font_fallback || cli.system_font_fallback,
             auto_connect: cli.auto_connect || cli.headless,
             dial_number: cli.dial_number,
+            region: cli.region,
+            pulse_dial: cli.pulse_dial,
+            s8_pause_secs: 2,
+            carrier_loss_ds: 14,
             dtmf_duration_ms: cli.dtmf_ms.clamp(40, 200),
             carrier_wait_secs: cli.carrier_wait_secs.clamp(3, 90),
             v42_enabled: !cli.no_v42,
             v42bis_enabled: !cli.no_v42bis,
             sra_enabled: !cli.no_sra,
+            audio_udp_bind: cli.audio_udp_bind,
+            audio_udp_peer: cli.audio_udp_peer,
+            udp_g711: cli.udp_g711,
+            audio_exec: cli.audio_exec,
+            record_wav: cli.record_wav,
+            at_tcp: cli.at_tcp,
+            pty_path: cli.pty,
+            load_profile: !cli.no_profile,
         }
     }
 
@@ -735,5 +898,88 @@ mod tests {
         let mut high_mtu = base;
         high_mtu.mtu = 1501;
         assert!(high_mtu.validate_network().is_err());
+    }
+
+    #[test]
+    fn region_code_metadata_and_parsing() {
+        assert_eq!(RegionCode::ALL.len(), 5);
+        assert_eq!(RegionCode::Usa.code_hex(), "B5");
+        assert_eq!(RegionCode::Usa.label(), "USA (B5)");
+        assert_eq!(RegionCode::China.code_hex(), "26");
+        assert_eq!(RegionCode::China.label(), "China (26)");
+        assert_eq!(RegionCode::Europe.code_hex(), "FD");
+        assert_eq!(RegionCode::Europe.label(), "Europe (FD)");
+        assert_eq!(RegionCode::Uk.code_hex(), "B4");
+        assert_eq!(RegionCode::Uk.label(), "UK (B4)");
+        assert_eq!(RegionCode::Japan.code_hex(), "00");
+        assert_eq!(RegionCode::Japan.label(), "Japan (00)");
+
+        for &r in &RegionCode::ALL {
+            assert_eq!(RegionCode::from_str_or_hex(r.code_hex()), Some(r));
+            assert_eq!(RegionCode::from_str_or_hex(r.cli_name()), Some(r));
+            assert_eq!(RegionCode::from_str_or_hex(r.label()), Some(r));
+        }
+        assert_eq!(RegionCode::from_str_or_hex("0x26"), Some(RegionCode::China));
+        assert_eq!(RegionCode::from_str_or_hex("eu"), Some(RegionCode::Europe));
+        assert_eq!(RegionCode::from_str_or_hex("jp"), Some(RegionCode::Japan));
+        assert_eq!(RegionCode::from_str_or_hex("ZZ"), None);
+    }
+
+    #[test]
+    fn cli_parses_voip_region_transport_bridge_and_profile_flags() {
+        let default_cfg = AppConfig::from_cli(CliArgs::parse_from(["modem-tun"]));
+        assert!(!default_cfg.voip_g711);
+        assert_eq!(default_cfg.region, RegionCode::Usa);
+        assert!(!default_cfg.pulse_dial);
+        assert_eq!(default_cfg.s8_pause_secs, 2);
+        assert_eq!(default_cfg.carrier_loss_ds, 14);
+        assert!(default_cfg.load_profile);
+        assert!(default_cfg.audio_udp_bind.is_none());
+        assert!(default_cfg.audio_udp_peer.is_none());
+        assert!(!default_cfg.udp_g711);
+        assert!(default_cfg.audio_exec.is_none());
+        assert!(default_cfg.record_wav.is_none());
+        assert!(default_cfg.at_tcp.is_none());
+        assert!(default_cfg.pty_path.is_none());
+
+        let cli = CliArgs::parse_from([
+            "modem-tun",
+            "--voip-g711",
+            "--region",
+            "china",
+            "--pulse-dial",
+            "--audio-udp-bind",
+            "127.0.0.1:19401",
+            "--audio-udp-peer",
+            "127.0.0.1:19402",
+            "--udp-g711",
+            "--record-wav",
+            "/tmp/test_modem.wav",
+            "--at-tcp",
+            "127.0.0.1:19423",
+            "--pty",
+            "/tmp/ttyModemTest",
+            "--no-profile",
+        ]);
+        let cfg = AppConfig::from_cli(cli);
+        assert!(cfg.voip_g711);
+        assert_eq!(cfg.region, RegionCode::China);
+        assert!(cfg.pulse_dial);
+        assert_eq!(cfg.audio_udp_bind.as_deref(), Some("127.0.0.1:19401"));
+        assert_eq!(cfg.audio_udp_peer.as_deref(), Some("127.0.0.1:19402"));
+        assert!(cfg.udp_g711);
+        assert_eq!(cfg.record_wav, Some(PathBuf::from("/tmp/test_modem.wav")));
+        assert_eq!(cfg.at_tcp.as_deref(), Some("127.0.0.1:19423"));
+        assert_eq!(cfg.pty_path, Some(PathBuf::from("/tmp/ttyModemTest")));
+        assert!(!cfg.load_profile);
+        assert!(cfg.explicit_audio_selection);
+
+        let exec_cfg = AppConfig::from_cli(CliArgs::parse_from([
+            "modem-tun",
+            "--audio-exec",
+            "cat",
+        ]));
+        assert_eq!(exec_cfg.audio_exec.as_deref(), Some("cat"));
+        assert!(exec_cfg.explicit_audio_selection);
     }
 }

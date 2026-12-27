@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use imgui::{Drag, ItemHoveredFlags, TabItem, TabItemFlags, Ui};
 
-use crate::config::{DuplexMode, HandshakeStyle, ModemPreset, NodeRole};
+use crate::config::{DuplexMode, HandshakeStyle, ModemPreset, NodeRole, RegionCode};
 use crate::engine::ModemEngine;
 use crate::telemetry::{LinkState, TelemetrySnapshot};
 
@@ -503,23 +503,50 @@ fn render_modem_tab(
             engine.audio_params.set_snr_db(snr);
         }
 
+        let is_mono = engine.config.duplex.is_mono();
+        let mut room_echo = engine.audio_params.get_room_echo_enabled();
         let mut pstn = engine.audio_params.get_pstn_filter();
-        let pstn_lbl = if engine.config.duplex.is_mono() {
-            "PSTN 3.4k##pstn"
+        let pstn_lbl = if is_mono {
+            if room_echo {
+                "PSTN##pstn"
+            } else {
+                "PSTN 3.4k##pstn"
+            }
+        } else if avail_w >= 250.0 {
+            "PSTN 300-3400 Hz##pstn"
         } else {
-            "PSTN 300-3400 Hz Filter##pstn"
+            "PSTN 3.4k##pstn"
         };
         if ui.checkbox(pstn_lbl, &mut pstn) {
             engine.config.pstn_filter = pstn;
             engine.audio_params.set_pstn_filter(pstn);
         }
+        if ui.is_item_hovered() {
+            ui.tooltip_text("Simulated 300-3400 Hz analog PSTN telephone bandpass filter");
+        }
 
-        if engine.config.duplex.is_mono() {
+        ui.same_line();
+        let mut voip_g711 = engine.audio_params.get_voip_g711();
+        let voip_lbl = if is_mono && room_echo && avail_w < 315.0 {
+            "G.711##voip_g711"
+        } else {
+            "G.711 VoIP##voip_g711"
+        };
+        if ui.checkbox(voip_lbl, &mut voip_g711) {
+            engine.set_voip_g711(voip_g711);
+        }
+        if ui.is_item_hovered() {
+            ui.tooltip_text("Simulated ITU-T G.711 mu-law (8 kHz) VoIP codec impairment");
+        }
+
+        if is_mono {
             ui.same_line();
-            let mut room_echo = engine.audio_params.get_room_echo_enabled();
             if ui.checkbox("Echo##room_echo", &mut room_echo) {
                 engine.config.room_echo_enabled = room_echo;
                 engine.audio_params.set_room_echo_enabled(room_echo);
+            }
+            if ui.is_item_hovered() {
+                ui.tooltip_text("Simulated acoustic room echo path with adjustable delay");
             }
             if room_echo {
                 ui.same_line();
@@ -857,28 +884,70 @@ fn render_net_link_tab(
         engine.set_sra_enabled(sra);
     }
 
-    // Editable DTMF dial number (synced live with ATDT <number>).
+    // Editable dial number + Pulse dial (ATDP) toggle + Regional tone preset (AT+GCI) on one row.
     inline_label("Dial#");
-    ui.set_next_item_width(-1.0);
+    let pulse_w = 58.0;
+    let region_w = 54.0;
+    let dial_w = (ui.content_region_avail()[0] - pulse_w - region_w - 12.0).max(58.0);
+    ui.set_next_item_width(dial_w);
     if ui
         .input_text("##dial_num", &mut engine.config.dial_number)
         .chars_decimal(false)
         .build()
     {
-        engine
-            .config
-            .dial_number
-            .retain(|c| c.is_ascii_digit() || c == '*' || c == '#');
+        engine.config.dial_number.retain(|c| {
+            c.is_ascii_digit() || matches!(c, '*' | '#' | ',' | 'A'..='D' | 'a'..='d')
+        });
         if !engine.config.dial_number.is_empty() {
             state.at.last_dialed = engine.config.dial_number.clone();
         }
     }
+    if ui.is_item_hovered() {
+        ui.tooltip_text("Dial number (0-9, *, #, A-D; comma ',' = S8 pause)");
+    }
+    ui.same_line();
+    if ui.checkbox("Pulse##pulse_dial", &mut engine.config.pulse_dial) {
+        engine.telemetry.push_log(format!(
+            "Dial mode: {}",
+            if engine.config.pulse_dial {
+                "Rotary Pulse (ATDP 10 PPS)"
+            } else {
+                "DTMF Tone (ATDT)"
+            }
+        ));
+    }
+    if ui.is_item_hovered() {
+        ui.tooltip_text("10 PPS rotary pulse dialing (ATDP); unchecked = DTMF tones (ATDT)");
+    }
+    ui.same_line();
+    ui.set_next_item_width(-1.0);
+    if let Some(_cb) = ui.begin_combo("##region_gci", region_short_code(engine.config.region)) {
+        for reg in RegionCode::ALL {
+            let selected = reg == engine.config.region;
+            if ui.selectable_config(reg.label()).selected(selected).build() && !selected {
+                engine.set_region(reg);
+            }
+        }
+    }
+    if ui.is_item_hovered() {
+        ui.tooltip_text(format!(
+            "PSTN tone region (AT+GCI): {}",
+            engine.config.region.label()
+        ));
+    }
 
-    // Compact Hayes S11 (DTMF ms) & S7 (Carrier Wait s) drag controls on one row.
+    // Compact Hayes S11 (DTMF ms), S7 (Carrier Wait s), and Save (&W) / Reset (&F) profile buttons.
+    let save_w = 44.0;
+    let reset_w = 46.0;
+    let s7_lbl_w = ui.calc_text_size("S7")[0];
+    let sp_x = ui.clone_style().item_spacing[0];
     ui.align_text_to_frame_padding();
     ui.text_colored(EL_MUTED, "S11");
     ui.same_line();
-    let s11_w = ((ui.content_region_avail()[0] - 28.0 - 12.0) * 0.5).max(60.0);
+    let rem_for_drags =
+        (ui.content_region_avail()[0] - s7_lbl_w - save_w - reset_w - sp_x * 4.0).max(84.0);
+    let s11_w = (rem_for_drags * 0.54).floor().max(46.0);
+    let s7_w = (rem_for_drags - s11_w).floor().max(38.0);
     let mut s11 = engine.config.dtmf_duration_ms.clamp(40, 200) as i32;
     ui.set_next_item_width(s11_w);
     if Drag::new("##s11_ms")
@@ -899,7 +968,7 @@ fn render_net_link_tab(
     ui.text_colored(EL_MUTED, "S7");
     ui.same_line();
     let mut s7 = engine.config.carrier_wait_secs.clamp(3, 90) as i32;
-    ui.set_next_item_width(-1.0);
+    ui.set_next_item_width(s7_w);
     if Drag::new("##s7_sec")
         .range(3, 90)
         .speed(0.5)
@@ -912,6 +981,67 @@ fn render_net_link_tab(
     }
     if ui.is_item_hovered() {
         ui.tooltip_text("Hayes S7: Wait for carrier timeout (3..90 s)");
+    }
+
+    ui.same_line();
+    let saved_toast = state
+        .copied_hint
+        .map(|(k, until)| k == "prof_save" && Instant::now() < until)
+        .unwrap_or(false);
+    let save_lbl = if saved_toast {
+        "OK##prof_save"
+    } else {
+        "Save##prof_save"
+    };
+    if ui.button_with_size(save_lbl, [save_w, 0.0]) {
+        match engine.save_profile() {
+            Ok(_) => {
+                state.last_error_banner = None;
+                state.copied_hint = Some((
+                    "prof_save",
+                    Instant::now() + std::time::Duration::from_millis(1200),
+                ));
+            }
+            Err(e) => {
+                engine
+                    .telemetry
+                    .push_log(format!("Save profile (&W) failed: {}", e));
+                state.last_error_banner = Some(e);
+            }
+        }
+    }
+    if ui.is_item_hovered() {
+        let path_hint = crate::config::profile_store::resolve_profile_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.config/modem-tun/profile.ini".to_string());
+        ui.tooltip_text(format!("Save profile to {} (AT&W)", path_hint));
+    }
+
+    ui.same_line();
+    if ui.button_with_size("Reset##prof_reset", [reset_w, 0.0]) {
+        engine.reset_factory_defaults();
+        state.show_node_b = engine.config.is_loopback;
+        state.fft_voiceband_zoom = !engine.config.preset.is_wideband();
+        state.at.last_dialed = engine.config.dial_number.clone();
+        state.at.s_regs.s11_dtmf_ms = engine.config.dtmf_duration_ms.clamp(40, 200) as u8;
+        state.at.s_regs.s7_carrier_wait_secs =
+            engine.config.carrier_wait_secs.clamp(3, 90) as u8;
+        state.at.s_regs.s8_pause_secs = engine.config.s8_pause_secs.min(60);
+        state.at.s_regs.s10_carrier_loss_ds = engine.config.carrier_loss_ds;
+        state.last_error_banner = None;
+    }
+    if ui.is_item_hovered() {
+        ui.tooltip_text("Restore factory default modem & network settings (AT&F)");
+    }
+}
+
+fn region_short_code(region: RegionCode) -> &'static str {
+    match region {
+        RegionCode::Usa => "USA",
+        RegionCode::China => "CN",
+        RegionCode::Europe => "EU",
+        RegionCode::Uk => "UK",
+        RegionCode::Japan => "JP",
     }
 }
 

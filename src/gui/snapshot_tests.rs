@@ -2,7 +2,7 @@
 
 use super::*;
 use std::path::PathBuf;
-use crate::config::{AppConfig, CliArgs, DuplexMode, ModemPreset, NodeRole};
+use crate::config::{AppConfig, CliArgs, DuplexMode, ModemPreset, NodeRole, RegionCode};
 use clap::Parser;
 use crate::dsp::SAMPLE_RATE;
 use crate::gui::dashboard::{ControlTab, LayoutPreset};
@@ -592,6 +592,45 @@ fn dump_ui_snapshots_when_requested() {
             &dir_path.join("16_net_link_tab_node_answerer.png"),
         );
     }
+
+    // (d) Modem tab with Virtual Wire PSTN 300-3400 Hz + G.711 VoIP both checked (plus XRUN badge check).
+    {
+        let mut voip_engine = build_populated_engine(ModemPreset::V22bis, DuplexMode::StereoSplit);
+        voip_engine.config.virtual_wire = true;
+        voip_engine.config.pstn_filter = true;
+        voip_engine.audio_params.set_pstn_filter(true);
+        voip_engine.set_voip_g711(true);
+        let mut voip_state = DashboardState::default();
+        voip_state.requested_control_tab = Some(ControlTab::Modem);
+        render_dashboard_to_png(
+            &mut voip_engine,
+            &mut voip_state,
+            1420,
+            900,
+            &dir_path.join("17_modem_tab_voip_g711.png"),
+        );
+    }
+
+    // (e) Net & Link tab in Loopback mode showcasing Region (+GCI), Pulse (ATDP), and Save/Reset profile controls.
+    {
+        let mut prof_engine =
+            build_populated_engine(ModemPreset::Vx2HyperOfdm, DuplexMode::StereoSplit);
+        prof_engine.config.virtual_wire = true;
+        prof_engine.config.mtu = 1500;
+        prof_engine.config.pulse_dial = true;
+        prof_engine.set_region(RegionCode::China);
+        prof_engine.telemetry.set_audio_xruns(2, 1);
+        let mut prof_state = DashboardState::default();
+        prof_state.fft_voiceband_zoom = false;
+        prof_state.requested_control_tab = Some(ControlTab::NetAndLink);
+        render_dashboard_to_png(
+            &mut prof_engine,
+            &mut prof_state,
+            1420,
+            900,
+            &dir_path.join("18_net_link_region_pulse_profile.png"),
+        );
+    }
 }
 
 #[test]
@@ -641,22 +680,25 @@ fn measure_window_scrolls(
 #[test]
 fn default_layout_has_no_unintended_scrollbars() {
     let cases = [
-        ("1420x900 RealAudio V29 Stereo", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false, false),
-        ("1420x900 RealAudio VX1 HalfDuplex", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, false, false, false),
-        ("1420x900 VirtualWire V29 Stereo", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false, false),
-        ("1420x900 VirtualWire V29 + AutoNotice", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false, true),
-        ("1420x900 VirtualWire VX1 HalfDuplex+Echo+AutoNotice", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true, true),
-        ("1420x900 VirtualWire V21 FddMono+Echo", 1420, 900, ModemPreset::V21, DuplexMode::FddMono, true, true, false),
-        ("1280x800 RealAudio V29 Stereo (Laptop)", 1280, 800, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false, false),
-        ("1280x800 RealAudio VX1 HalfDuplex (Laptop)", 1280, 800, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, false, false, false),
-        ("1280x800 VirtualWire V29 + AutoNotice (Laptop)", 1280, 800, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false, true),
-        ("1280x800 VirtualWire VX1 HalfDuplex+Echo+AutoNotice (Laptop)", 1280, 800, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true, true),
+        ("1420x900 RealAudio V29 Stereo", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false, false, false),
+        ("1420x900 RealAudio VX1 HalfDuplex", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, false, false, false, false),
+        ("1420x900 VirtualWire V29 Stereo PSTN+G711", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false, false, true),
+        ("1420x900 VirtualWire V29 + AutoNotice + PSTN+G711", 1420, 900, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false, true, true),
+        ("1420x900 VirtualWire VX1 HalfDuplex+PSTN+G711+Echo+AutoNotice", 1420, 900, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true, true, true),
+        ("1420x900 VirtualWire V21 FddMono+PSTN+G711+Echo", 1420, 900, ModemPreset::V21, DuplexMode::FddMono, true, true, false, true),
+        ("1280x800 RealAudio V29 Stereo (Laptop)", 1280, 800, ModemPreset::V29_9600, DuplexMode::StereoSplit, false, false, false, false),
+        ("1280x800 RealAudio VX1 HalfDuplex (Laptop)", 1280, 800, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, false, false, false, false),
+        ("1280x800 VirtualWire V29 + PSTN+G711 + AutoNotice (Laptop)", 1280, 800, ModemPreset::V29_9600, DuplexMode::StereoSplit, true, false, true, true),
+        ("1280x800 VirtualWire VX1 HalfDuplex+PSTN+G711+Echo+AutoNotice (Laptop)", 1280, 800, ModemPreset::Vx1HyperBand, DuplexMode::HalfDuplexMono, true, true, true, true),
     ];
 
     let mut failures = Vec::new();
-    for (label, w, h, preset, duplex, vwire, room_echo, auto_notice) in cases {
+    for (label, w, h, preset, duplex, vwire, room_echo, auto_notice, pstn_voip) in cases {
         let mut engine = build_populated_engine(preset, duplex);
         engine.config.virtual_wire = vwire;
+        engine.config.pstn_filter = pstn_voip;
+        engine.audio_params.set_pstn_filter(pstn_voip);
+        engine.set_voip_g711(pstn_voip);
         engine.config.room_echo_enabled = room_echo;
         engine.audio_params.set_room_echo_enabled(room_echo);
         engine.auto_virtual_wire_notice = if auto_notice {
@@ -789,6 +831,11 @@ fn control_net_link_tab_has_no_unintended_scrollbars() {
         engine.config.virtual_wire = true;
         engine.config.no_tun = true;
         engine.config.handshake_style = crate::config::HandshakeStyle::Off;
+        engine.config.pstn_filter = true;
+        engine.audio_params.set_pstn_filter(true);
+        engine.set_voip_g711(true);
+        engine.config.pulse_dial = true;
+        engine.set_region(RegionCode::China);
         engine.config.room_echo_enabled = true;
         engine.audio_params.set_room_echo_enabled(true);
         engine.auto_virtual_wire_notice = Some(

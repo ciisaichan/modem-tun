@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, TryRecvError};
 
-use crate::at::preset_short_code;
+use crate::at::{preset_short_code, AtProcessor};
 use crate::audio::devices::{list_audio_devices, AudioDeviceInventory};
 use crate::config::{DuplexMode, ModemPreset, NodeRole};
 use crate::engine::ModemEngine;
@@ -310,17 +310,38 @@ pub fn format_startup_banner(engine: &ModemEngine) -> String {
         cfg.handshake_style.label()
     );
 
-    if cfg.virtual_wire {
+    if let (Some(ref bind), Some(ref peer)) = (&cfg.audio_udp_bind, &cfg.audio_udp_peer) {
+        let _ = writeln!(
+            out,
+            "Audio     : UDP PCM (bind={}, peer={}, codec={})",
+            bind,
+            peer,
+            if cfg.udp_g711 {
+                "G.711 mu-law 8kHz"
+            } else {
+                "PCM s16le 48kHz"
+            }
+        );
+    } else if let Some(ref cmd) = cfg.audio_exec {
+        let _ = writeln!(out, "Audio     : Exec Pipe (cmd=\"{}\")", cmd);
+    } else if cfg.virtual_wire {
         let echo_str = if cfg.room_echo_enabled {
             format!("ON ({:.0}ms)", cfg.room_echo_delay_ms)
         } else {
             "OFF".to_string()
         };
+        let vw_tag = if cfg.voip_g711 {
+            "Virtual Wire [G.711]"
+        } else {
+            "Virtual Wire"
+        };
         let _ = writeln!(
             out,
-            "Audio     : Virtual Wire (SNR={:.1}dB, PSTN={}, RoomEcho={}, Monitor={})",
+            "Audio     : {} (SNR={:.1}dB, PSTN={}, G.711={}, RoomEcho={}, Monitor={})",
+            vw_tag,
             cfg.snr_db,
             if cfg.pstn_filter { "ON" } else { "OFF" },
+            if cfg.voip_g711 { "ON" } else { "OFF" },
             echo_str,
             if cfg.monitor_enabled { "ON" } else { "OFF" }
         );
@@ -329,13 +350,30 @@ pub fn format_startup_banner(engine: &ModemEngine) -> String {
         let rx = cfg.preferred_input_device.as_deref().unwrap_or("auto");
         let _ = writeln!(
             out,
-            "Audio     : Host Audio (TX={}, RX={}, Gain={:.2}x, AGC={}, Monitor={})",
+            "Audio     : CoreAudio / Host Audio (TX={}, RX={}, Gain={:.2}x, AGC={}, Monitor={})",
             tx,
             rx,
             cfg.rx_gain,
             if cfg.rx_agc { "ON" } else { "OFF" },
             if cfg.monitor_enabled { "ON" } else { "OFF" }
         );
+    }
+
+    if let Some(ref wav_path) = cfg.record_wav {
+        let _ = writeln!(out, "WAV Rec   : {} (48kHz 16-bit stereo)", wav_path.display());
+    }
+
+    if let Some(bridge_desc) = engine.at_bridge_summary() {
+        let _ = writeln!(out, "AT Bridge : {}", bridge_desc);
+    } else if cfg.at_tcp.is_some() || cfg.pty_path.is_some() {
+        let mut parts = Vec::new();
+        if let Some(ref addr) = cfg.at_tcp {
+            parts.push(format!("TCP={}", addr));
+        }
+        if let Some(ref pty) = cfg.pty_path {
+            parts.push(format!("PTY={}", pty.display()));
+        }
+        let _ = writeln!(out, "AT Bridge : {}", parts.join(", "));
     }
 
     if let Some(ref notice) = engine.auto_virtual_wire_notice {
@@ -376,7 +414,7 @@ pub fn format_startup_banner(engine: &ModemEngine) -> String {
 
     let _ = writeln!(
         out,
-        "Link      : V.42={} | V.42bis={} | SRA={} | Dial#={} (S11={}ms, S7={}s)",
+        "Link      : V.42={} | V.42bis={} | SRA={} | Region={} | Dial{}#={} (S8={}s, S10={}ds, S11={}ms, S7={}s)",
         if cfg.v42_enabled { "ON" } else { "OFF" },
         if cfg.v42_enabled && cfg.v42bis_enabled {
             "ON"
@@ -384,7 +422,11 @@ pub fn format_startup_banner(engine: &ModemEngine) -> String {
             "OFF"
         },
         if cfg.sra_enabled { "ON" } else { "OFF" },
+        cfg.region.label(),
+        if cfg.pulse_dial { "(P)" } else { "" },
         cfg.dial_number,
+        cfg.s8_pause_secs,
+        cfg.carrier_loss_ds,
         cfg.dtmf_duration_ms,
         cfg.carrier_wait_secs
     );
@@ -548,6 +590,18 @@ pub fn format_status_from_snapshot(engine: &ModemEngine, snap: &TelemetrySnapsho
         .virtual_wire
         .then(|| engine.audio_params.get_snr_db());
 
+    let xrun_tx = snap
+        .tx_underruns
+        .max(engine.audio_params.get_tx_underruns());
+    let xrun_rx = snap
+        .rx_overruns
+        .max(engine.audio_params.get_rx_overruns());
+    let xrun_suffix = if xrun_tx > 0 || xrun_rx > 0 {
+        format!(" | xrun={}/{}", xrun_tx, xrun_rx)
+    } else {
+        String::new()
+    };
+
     if let Some(ref nb) = snap.node_b {
         let a_str = format_node_metrics(
             "A",
@@ -568,8 +622,8 @@ pub fn format_status_from_snapshot(engine: &ModemEngine, snap: &TelemetrySnapsho
             vw_snr,
         );
         format!(
-            "STATE={} | {} | tun={} | {} | {}",
-            state_str, profile_str, tun_str, a_str, b_str
+            "STATE={} | {} | tun={} | {} | {}{}",
+            state_str, profile_str, tun_str, a_str, b_str, xrun_suffix
         )
     } else {
         let rx_ch = match engine.config.node_role {
@@ -586,8 +640,8 @@ pub fn format_status_from_snapshot(engine: &ModemEngine, snap: &TelemetrySnapsho
             vw_snr,
         );
         format!(
-            "STATE={} | {} | tun={} | {}",
-            state_str, profile_str, tun_str, n_str
+            "STATE={} | {} | tun={} | {}{}",
+            state_str, profile_str, tun_str, n_str, xrun_suffix
         )
     }
 }
@@ -712,6 +766,16 @@ pub fn run_headless(mut engine: ModemEngine) -> ExitCode {
     }
 
     let mut cmd_rx = engine.config.headless_stdin.then(spawn_stdin_reader);
+    let mut bridge_at = AtProcessor::new(
+        &engine.config.dial_number,
+        engine.config.monitor_enabled,
+        engine.config.monitor_volume,
+    );
+    bridge_at.echo = false;
+    bridge_at.s_regs.s8_pause_secs = engine.config.s8_pause_secs.min(60);
+    bridge_at.s_regs.s10_carrier_loss_ds = engine.config.carrier_loss_ds;
+    bridge_at.s_regs.s11_dtmf_ms = engine.config.dtmf_duration_ms.clamp(40, 200) as u8;
+    bridge_at.s_regs.s7_carrier_wait_secs = engine.config.carrier_wait_secs.clamp(3, 90) as u8;
 
     let mut snap = TelemetrySnapshot::empty();
     let mut wave_ver = [0u64; 2];
@@ -735,6 +799,9 @@ pub fn run_headless(mut engine: ModemEngine) -> ExitCode {
                 "Shutdown signal received; hanging up and releasing TUN/audio...",
             );
         }
+
+        // Drain any external TCP / Unix PTY AT bridge commands without blocking.
+        engine.poll_at_bridge(&mut bridge_at);
 
         // Drain any pending interactive stdin commands without blocking.
         if let Some(ref rx) = cmd_rx {
@@ -818,7 +885,12 @@ pub fn run_headless(mut engine: ModemEngine) -> ExitCode {
             }
         }
 
-        std::thread::sleep(Duration::from_millis(100));
+        let tick = if engine.has_at_bridge() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(100)
+        };
+        std::thread::sleep(tick);
     }
 }
 
@@ -995,6 +1067,16 @@ mod tests {
         assert!(line.contains("comp=40%"), "line={}", line);
         assert!(line.contains("aec=24.3dB"), "line={}", line);
         assert!(line.contains("B("), "line={}", line);
+        assert!(!line.contains("xrun="), "xrun should be hidden when 0/0: {}", line);
+
+        // Non-zero XRUN counters surface cleanly in status output.
+        engine.telemetry.set_audio_xruns(3, 5);
+        let line_xrun = format_status_line(&engine);
+        assert!(
+            line_xrun.contains("xrun=3/5"),
+            "expected xrun=3/5 in status line: {}",
+            line_xrun
+        );
     }
 
     #[test]
@@ -1062,5 +1144,27 @@ mod tests {
         assert!(banner.contains("RoomEcho=ON (20ms)"));
         assert!(banner.contains("No virtual audio cable detected"));
         assert!(banner.contains("ping"));
+
+        // Verify UDP PCM, WAV recording, and AT Bridge display in startup banner.
+        let udp_engine = make_test_engine(&[
+            "modem-tun",
+            "node",
+            "--headless",
+            "--no-tun",
+            "--audio-udp-bind",
+            "127.0.0.1:19401",
+            "--audio-udp-peer",
+            "127.0.0.1:19402",
+            "--udp-g711",
+            "--record-wav",
+            "/tmp/test_modem.wav",
+            "--at-tcp",
+            "127.0.0.1:2323",
+        ]);
+        let udp_banner = format_startup_banner(&udp_engine);
+        assert!(udp_banner.contains("UDP PCM"), "banner={}", udp_banner);
+        assert!(udp_banner.contains("G.711"), "banner={}", udp_banner);
+        assert!(udp_banner.contains("WAV Rec"), "banner={}", udp_banner);
+        assert!(udp_banner.contains("AT Bridge"), "banner={}", udp_banner);
     }
 }

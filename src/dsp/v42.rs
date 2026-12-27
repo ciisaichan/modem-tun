@@ -28,6 +28,18 @@ pub const V42_CTRL_REJ_HINT: u8 = 0x04;
 /// Supervisory S-frame sub-types.
 pub const V42_S_RR: u8 = 0x01;
 pub const V42_S_REJ: u8 = 0x02;
+pub const V42_S_DISC: u8 = 0x03;
+pub const V42_S_KEEPALIVE: u8 = 0x04;
+
+/// Build a 4-byte V.42 `DISC` supervisory control frame (`FLAG_V42_S`) for graceful remote hangup.
+pub fn build_disc_frame() -> (u8, Vec<u8>) {
+    (FLAG_V42_S, vec![V42_S_DISC, 0, 0, 0])
+}
+
+/// Build a 4-byte V.42 `KEEPALIVE` (`T403` idle probe) supervisory frame (`FLAG_V42_S`).
+pub fn build_keepalive_frame(nr: u8) -> (u8, Vec<u8>) {
+    (FLAG_V42_S, vec![V42_S_KEEPALIVE, nr, 0, 0])
+}
 
 /// Maximum retransmission attempts (`N400`) before dropping a permanently unreachable frame.
 const V42_MAX_RETRIES: u8 = 5;
@@ -248,6 +260,8 @@ pub struct V42RxOutcome {
     pub dup_dropped: bool,
     pub is_supervisory: bool,
     pub s_summary: Option<String>,
+    pub peer_disconnected: bool,
+    pub peer_keepalive: bool,
 }
 
 struct InFlightFrame {
@@ -367,6 +381,13 @@ impl V42Link {
     #[allow(dead_code)]
     pub fn in_flight_count(&self) -> usize {
         self.in_flight.len()
+    }
+
+    /// Next expected receive sequence number `N(R)` for building keepalive/supervisory frames.
+    #[inline]
+    #[allow(dead_code)]
+    pub fn rx_expected_nr(&self) -> u8 {
+        self.rx_expected_nr
     }
 
     /// Build the 8-bit selective-ACK bitmap for sequences `rx_expected_nr + 1 ..= rx_expected_nr + 8`.
@@ -581,13 +602,29 @@ impl V42Link {
             let s_type = payload[0];
             let nr = payload[1];
             let sack = payload[2];
-            outcome.acked_frames = self.process_ack(nr, sack, s_type == V42_S_REJ, now);
-            let label = match s_type {
-                V42_S_RR => format!("V.42 RR N(R)={}", nr),
-                V42_S_REJ => format!("V.42 REJ N(R)={} (fast retx)", nr),
-                _ => format!("V.42 S({}) N(R)={}", s_type, nr),
-            };
-            outcome.s_summary = Some(label);
+            match s_type {
+                V42_S_DISC => {
+                    outcome.peer_disconnected = true;
+                    outcome.s_summary = Some("V.42 DISC (remote hangup)".to_string());
+                }
+                V42_S_KEEPALIVE => {
+                    outcome.peer_keepalive = true;
+                    outcome.acked_frames = self.process_ack(nr, sack, false, now);
+                    outcome.s_summary = Some(format!("V.42 KEEPALIVE N(R)={}", nr));
+                }
+                V42_S_RR => {
+                    outcome.acked_frames = self.process_ack(nr, sack, false, now);
+                    outcome.s_summary = Some(format!("V.42 RR N(R)={}", nr));
+                }
+                V42_S_REJ => {
+                    outcome.acked_frames = self.process_ack(nr, sack, true, now);
+                    outcome.s_summary = Some(format!("V.42 REJ N(R)={} (fast retx)", nr));
+                }
+                _ => {
+                    outcome.acked_frames = self.process_ack(nr, sack, false, now);
+                    outcome.s_summary = Some(format!("V.42 S({}) N(R)={}", s_type, nr));
+                }
+            }
             return outcome;
         }
 
@@ -820,5 +857,49 @@ mod tests {
         let dup = b.on_rx_frame(f0.flags, &f0.payload, t_rej + Duration::from_millis(80));
         assert!(dup.delivered.is_empty());
         assert!(dup.dup_dropped);
+    }
+
+    #[test]
+    fn v42_disc_and_keepalive_supervisory_frames_roundtrip() {
+        let mut a = V42Link::new(9600, 576, false, 0, true);
+        let mut b = V42Link::new(9600, 576, false, 0, true);
+        let t0 = Instant::now();
+
+        // A sends seq=0 to B so B advances rx_expected_nr to 1.
+        let f0 = a.enqueue_new_i_frame(FLAG_IPV4, b"Hello keepalive!", t0);
+        let rx0 = b.on_rx_frame(f0.flags, &f0.payload, t0 + Duration::from_millis(20));
+        assert_eq!(rx0.delivered.len(), 1);
+        assert!(!rx0.peer_disconnected);
+        assert!(!rx0.peer_keepalive);
+        assert_eq!(b.rx_expected_nr(), 1);
+
+        // B builds and transmits a KEEPALIVE carrying N(R)=1; A acknowledges seq=0 and flags peer_keepalive.
+        let (ka_flags, ka_payload) = build_keepalive_frame(b.rx_expected_nr());
+        assert_eq!(ka_flags, FLAG_V42_S);
+        assert_eq!(ka_payload.len(), V42_S_LEN);
+        assert_eq!(ka_payload[0], V42_S_KEEPALIVE);
+        assert_eq!(ka_payload[1], 1);
+
+        let ka_out = a.on_rx_frame(ka_flags, &ka_payload, t0 + Duration::from_millis(60));
+        assert!(ka_out.is_supervisory);
+        assert!(ka_out.peer_keepalive);
+        assert!(!ka_out.peer_disconnected);
+        assert_eq!(ka_out.acked_frames, 1);
+        assert_eq!(a.in_flight_count(), 0);
+
+        // A sends another in-flight frame, then B sends DISC -> A must detect peer_disconnected cleanly
+        // without falsely acknowledging A's unacked frame.
+        let _f1 = a.enqueue_new_i_frame(FLAG_IPV4, b"Still in flight", t0 + Duration::from_millis(70));
+        let (disc_flags, disc_payload) = build_disc_frame();
+        assert_eq!(disc_flags, FLAG_V42_S);
+        assert_eq!(disc_payload.len(), V42_S_LEN);
+        assert_eq!(disc_payload[0], V42_S_DISC);
+
+        let disc_out = a.on_rx_frame(disc_flags, &disc_payload, t0 + Duration::from_millis(100));
+        assert!(disc_out.is_supervisory);
+        assert!(disc_out.peer_disconnected);
+        assert!(!disc_out.peer_keepalive);
+        assert_eq!(disc_out.acked_frames, 0);
+        assert_eq!(a.in_flight_count(), 1);
     }
 }

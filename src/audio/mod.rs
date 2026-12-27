@@ -4,12 +4,16 @@
 
 pub mod coreaudio;
 pub mod devices;
+pub mod exec_pipe;
 pub mod resampler;
+pub mod udp_pcm;
 pub mod virtual_wire;
+pub mod wav_recorder;
 
-use ringbuf::traits::Split;
+use ringbuf::traits::{Observer, Producer, Split};
+use ringbuf::wrap::Wrap;
 use ringbuf::{HeapCons, HeapProd, HeapRb};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::dsp::aec::AecControl;
@@ -51,6 +55,12 @@ pub struct LiveAudioParams {
     pub room_echo_delay_ms: Arc<AtomicU32>,
     /// True only while the GUI `Channel Diag` window is open and displaying AEC impulse response.
     pub aec_ir_preview_requested: Arc<AtomicBool>,
+    /// Enable ITU-T G.711 mu-law 8 kHz VoIP impairment in Virtual Wire mode.
+    pub voip_g711_enabled: Arc<AtomicBool>,
+    /// Count of mid-frame TX playback underrun events.
+    pub tx_underruns: Arc<AtomicU64>,
+    /// Count of dropped RX samples due to ring-buffer overrun.
+    pub rx_overruns: Arc<AtomicU64>,
 }
 
 impl LiveAudioParams {
@@ -73,6 +83,9 @@ impl LiveAudioParams {
             room_echo_enabled: Arc::new(AtomicBool::new(false)),
             room_echo_delay_ms: Arc::new(AtomicU32::new(22)),
             aec_ir_preview_requested: Arc::new(AtomicBool::new(false)),
+            voip_g711_enabled: Arc::new(AtomicBool::new(false)),
+            tx_underruns: Arc::new(AtomicU64::new(0)),
+            rx_overruns: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -176,6 +189,352 @@ impl LiveAudioParams {
 
     pub fn set_aec_ir_preview_requested(&self, v: bool) {
         self.aec_ir_preview_requested.store(v, Ordering::Relaxed);
+    }
+
+    pub fn get_voip_g711(&self) -> bool {
+        self.voip_g711_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_voip_g711(&self, v: bool) {
+        self.voip_g711_enabled.store(v, Ordering::Relaxed);
+    }
+
+    pub fn inc_tx_underruns(&self) {
+        self.tx_underruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn get_tx_underruns(&self) -> u64 {
+        self.tx_underruns.load(Ordering::Relaxed)
+    }
+
+    pub fn inc_rx_overruns(&self) {
+        self.rx_overruns.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn get_rx_overruns(&self) -> u64 {
+        self.rx_overruns.load(Ordering::Relaxed)
+    }
+
+    pub fn reset_xruns(&self) {
+        self.tx_underruns.store(0, Ordering::Relaxed);
+        self.rx_overruns.store(0, Ordering::Relaxed);
+    }
+}
+
+/// First-order recursive DC-offset blocker (`~19 Hz` high-pass at `48 kHz`).
+///
+/// Removes hardware microphone / line-in DC bias (`> 40 dB` DC attenuation) while preserving
+/// passband signals (`300 Hz..20 kHz`) within `< 0.02 dB`.
+#[derive(Clone, Debug)]
+pub struct DcBlocker {
+    prev_x: f32,
+    prev_y: f32,
+    r: f32,
+}
+
+impl Default for DcBlocker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DcBlocker {
+    /// Construct a 48 kHz DC blocker (`r = 0.9975`, ~19 Hz cutoff).
+    pub fn new() -> Self {
+        Self {
+            prev_x: 0.0,
+            prev_y: 0.0,
+            r: 0.9975,
+        }
+    }
+
+    /// Filter one sample, flushing denormal IIR tails to zero.
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let mut y = x - self.prev_x + self.r * self.prev_y;
+        if y.abs() < 1e-20 {
+            y = 0.0;
+        }
+        self.prev_x = x;
+        self.prev_y = y;
+        y
+    }
+}
+
+const G711_ULAW_BIAS: i32 = 0x84; // 132 = 33 << 2 (ITU-T G.711 Table 2a/2b scaled to 16-bit)
+const G711_ULAW_CLIP: i32 = 32_635; // 32767 - 132
+
+/// Encode a normalized linear PCM sample (`-1.0..=1.0`) into an 8-bit ITU-T G.711 mu-law codeword.
+#[inline]
+pub fn g711_ulaw_encode(sample: f32) -> u8 {
+    let pcm = (sample.clamp(-1.0, 1.0) * 32_768.0).round() as i32;
+    let (sign, mag) = if pcm < 0 {
+        (0x80u8, (-pcm).min(G711_ULAW_CLIP))
+    } else {
+        (0x00u8, pcm.min(G711_ULAW_CLIP))
+    };
+    let biased = (mag + G711_ULAW_BIAS) as u16;
+    // `biased` lies strictly in `0x0084..=0x7FFF`, so the highest set bit is in `7..=14`.
+    let msb = 15 - biased.leading_zeros();
+    let exponent = (msb - 7) as u8;
+    let mantissa = ((biased >> (exponent + 3)) & 0x0F) as u8;
+    !(sign | (exponent << 4) | mantissa)
+}
+
+/// Decode an 8-bit ITU-T G.711 mu-law codeword back to a normalized linear PCM sample (`-1.0..=1.0`).
+#[inline]
+pub fn g711_ulaw_decode(code: u8) -> f32 {
+    let u = !code;
+    let sign = u & 0x80;
+    let exponent = ((u >> 4) & 0x07) as u32;
+    let mantissa = (u & 0x0F) as i32;
+    let mag = (((mantissa << 3) + G711_ULAW_BIAS) << exponent) - G711_ULAW_BIAS;
+    let pcm = if sign != 0 { -mag } else { mag };
+    pcm as f32 / 32_768.0
+}
+
+/// Linear-phase 121-tap Hamming-windowed sinc anti-alias LPF + exact 6:1 decimator (`48 kHz -> 8 kHz`).
+#[derive(Clone, Debug)]
+pub(crate) struct Decimator48To8 {
+    taps: [f32; Self::TAPS],
+    ring: [f32; Self::TAPS * 2],
+    pos: usize,
+    phase: usize,
+}
+
+impl Decimator48To8 {
+    const TAPS: usize = 121;
+    const CUTOFF_HZ: f64 = 3650.0;
+    const SR_HZ: f64 = 48_000.0;
+
+    pub(crate) fn new() -> Self {
+        let mut raw = [0.0f64; Self::TAPS];
+        let mid = (Self::TAPS - 1) as f64 * 0.5;
+        let fc = Self::CUTOFF_HZ / Self::SR_HZ;
+        let mut sum = 0.0f64;
+        for (i, slot) in raw.iter_mut().enumerate() {
+            let m = i as f64 - mid;
+            let sinc = if m.abs() < 1e-10 {
+                2.0 * fc
+            } else {
+                (std::f64::consts::TAU * fc * m).sin() / (std::f64::consts::PI * m)
+            };
+            let w = 0.54
+                - 0.46
+                    * (std::f64::consts::TAU * i as f64 / (Self::TAPS - 1) as f64).cos();
+            let v = sinc * w;
+            *slot = v;
+            sum += v;
+        }
+        let inv = 1.0 / sum.max(1e-12);
+        let mut taps = [0.0f32; Self::TAPS];
+        for i in 0..Self::TAPS {
+            taps[i] = (raw[i] * inv) as f32;
+        }
+        Self {
+            taps,
+            ring: [0.0; Self::TAPS * 2],
+            pos: 0,
+            phase: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.pos = 0;
+        self.phase = 0;
+    }
+
+    /// Push one 48 kHz sample; returns `Some(sample_8k)` every 6th sample.
+    #[inline]
+    pub(crate) fn push(&mut self, x: f32) -> Option<f32> {
+        self.ring[self.pos] = x;
+        self.ring[self.pos + Self::TAPS] = x;
+        self.pos += 1;
+        if self.pos == Self::TAPS {
+            self.pos = 0;
+        }
+        self.phase += 1;
+        if self.phase < 6 {
+            return None;
+        }
+        self.phase = 0;
+        let slice = &self.ring[self.pos..self.pos + Self::TAPS];
+        let mut acc = 0.0f32;
+        for (s, t) in slice.iter().zip(self.taps.iter()) {
+            acc += s * t;
+        }
+        Some(acc)
+    }
+}
+
+/// Linear-phase 6-phase polyphase Hamming-windowed sinc interpolator (`8 kHz -> 48 kHz`, 120 taps total).
+#[derive(Clone, Debug)]
+pub(crate) struct Interpolator8To48 {
+    /// Reversed polyphase branch coefficients `[phase 0..6][k 0..20]` aligned with oldest->newest ring slice.
+    branches: [[f32; Self::BRANCH_TAPS]; 6],
+    ring: [f32; Self::BRANCH_TAPS * 2],
+    pos: usize,
+}
+
+impl Interpolator8To48 {
+    const BRANCH_TAPS: usize = 20;
+    const TOTAL_TAPS: usize = 6 * Self::BRANCH_TAPS; // 120
+    const CUTOFF_HZ: f64 = 3650.0;
+    const SR_HZ: f64 = 48_000.0;
+
+    pub(crate) fn new() -> Self {
+        let mut proto = [0.0f64; Self::TOTAL_TAPS];
+        let mid = (Self::TOTAL_TAPS - 1) as f64 * 0.5;
+        let fc = Self::CUTOFF_HZ / Self::SR_HZ;
+        for (k, slot) in proto.iter_mut().enumerate() {
+            let m = k as f64 - mid;
+            let sinc = if m.abs() < 1e-10 {
+                2.0 * fc
+            } else {
+                (std::f64::consts::TAU * fc * m).sin() / (std::f64::consts::PI * m)
+            };
+            let w = 0.54
+                - 0.46
+                    * (std::f64::consts::TAU * k as f64 / (Self::TOTAL_TAPS - 1) as f64).cos();
+            *slot = sinc * w;
+        }
+
+        let mut branches = [[0.0f32; Self::BRANCH_TAPS]; 6];
+        for p in 0..6 {
+            let mut sum = 0.0f64;
+            for j in 0..Self::BRANCH_TAPS {
+                sum += proto[6 * j + p];
+            }
+            let inv = 1.0 / sum.max(1e-12);
+            for j in 0..Self::BRANCH_TAPS {
+                // Reverse branch order so oldest sample (`k = 0`) multiplies `h_p[BRANCH_TAPS - 1]`.
+                branches[p][Self::BRANCH_TAPS - 1 - j] = (proto[6 * j + p] * inv) as f32;
+            }
+        }
+
+        Self {
+            branches,
+            ring: [0.0; Self::BRANCH_TAPS * 2],
+            pos: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.pos = 0;
+    }
+
+    /// Push one 8 kHz sample and emit the 6 phase-continuous 48 kHz output samples.
+    #[inline]
+    pub(crate) fn push(&mut self, s8k: f32) -> [f32; 6] {
+        self.ring[self.pos] = s8k;
+        self.ring[self.pos + Self::BRANCH_TAPS] = s8k;
+        self.pos += 1;
+        if self.pos == Self::BRANCH_TAPS {
+            self.pos = 0;
+        }
+        let slice = &self.ring[self.pos..self.pos + Self::BRANCH_TAPS];
+        let mut out = [0.0f32; 6];
+        for (p, dst) in out.iter_mut().enumerate() {
+            let mut acc = 0.0f32;
+            for (s, t) in slice.iter().zip(self.branches[p].iter()) {
+                acc += s * t;
+            }
+            *dst = acc;
+        }
+        out
+    }
+}
+
+/// Detects genuine mid-frame TX ring-buffer underruns without flagging normal idle silence,
+/// clean end-of-frame silence gaps, or ramped handshake tone endings (e.g. 4 ms `edge_envelope`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TxUnderrunDetector {
+    active_samples: u32,
+    burst_env: f32,
+    quiet_tail: u32,
+}
+
+impl TxUnderrunDetector {
+    #[inline]
+    pub(crate) fn on_pop(&mut self, popped: Option<f32>, params: &LiveAudioParams) -> f32 {
+        match popped {
+            Some(v) => {
+                let abs_v = v.abs();
+                let quiet_thresh = (self.burst_env * 0.12).max(0.005);
+                if abs_v > quiet_thresh {
+                    self.active_samples = self.active_samples.saturating_add(1);
+                    self.burst_env = (self.burst_env * 0.9995).max(abs_v);
+                    self.quiet_tail = 0;
+                } else {
+                    self.burst_env *= 0.9995;
+                    self.quiet_tail = self.quiet_tail.saturating_add(1);
+                    if self.quiet_tail >= 64 {
+                        self.active_samples = 0;
+                        self.burst_env = 0.0;
+                    }
+                }
+                v
+            }
+            None => {
+                // Only flag an underrun when the ring emptied abruptly mid-waveform:
+                // clean 4 ms ramp-outs and modulator guard tails stay below 12% peak for >= 12 samples.
+                if self.active_samples >= 32 && self.quiet_tail < 12 {
+                    params.inc_tx_underruns();
+                }
+                self.active_samples = 0;
+                self.burst_env = 0.0;
+                self.quiet_tail = 0;
+                0.0
+            }
+        }
+    }
+}
+
+/// Tracks whether an RX ring channel has a live, active consumer before counting contiguous
+/// `try_push` overflow episodes as overruns (so unused single-node channels and dropped
+/// `NO CARRIER` consumers never generate spurious RX overruns).
+#[derive(Clone, Debug)]
+pub(crate) struct RxOverrunTracker {
+    active: bool,
+    prev_occ: usize,
+    in_overrun: bool,
+}
+
+impl RxOverrunTracker {
+    pub(crate) fn new(initially_active: bool) -> Self {
+        Self {
+            active: initially_active,
+            prev_occ: 0,
+            in_overrun: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(
+        &mut self,
+        prod: &mut HeapProd<f32>,
+        sample: f32,
+        params: &LiveAudioParams,
+    ) {
+        // Once the paired `HeapCons` has been dropped (unused single-node channel or `NO CARRIER`
+        // teardown), there is no live consumer to overrun.
+        if Arc::strong_count(prod.rb_ref()) < 2 {
+            self.in_overrun = false;
+            return;
+        }
+        let occ = prod.occupied_len();
+        if occ < self.prev_occ {
+            self.active = true;
+        }
+        if prod.try_push(sample).is_ok() {
+            self.prev_occ = occ + 1;
+            self.in_overrun = false;
+        } else if self.active && !self.in_overrun {
+            self.in_overrun = true;
+            params.inc_rx_overruns();
+        }
     }
 }
 
@@ -332,6 +691,8 @@ pub(crate) fn allocate_ring_pairs() -> (
 pub enum ActiveAudioHandle {
     CoreAudio(coreaudio::CoreAudioSession),
     VirtualWire(virtual_wire::VirtualWireSession),
+    UdpPcm(udp_pcm::UdpPcmSession),
+    ExecPipe(exec_pipe::ExecPipeSession),
 }
 
 #[cfg(test)]
@@ -419,5 +780,220 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dc_blocker_removes_constant_bias_without_attenuating_voiceband() {
+        let sr = 48_000.0f32;
+        let dc_bias = 0.35f32;
+
+        // 1. Constant DC offset rejection (> 40 dB after settling).
+        let mut dc = DcBlocker::new();
+        let mut last = 0.0f32;
+        for _ in 0..12_000 {
+            last = dc.process(dc_bias);
+        }
+        let dc_atten_db = 20.0 * (dc_bias / last.abs().max(1e-12)).log10();
+        assert!(
+            dc_atten_db > 40.0,
+            "DcBlocker DC attenuation too weak: {:.1} dB (residual={:.6})",
+            dc_atten_db,
+            last
+        );
+
+        // 2. Passband preservation across 300 Hz..20 kHz (< 0.1 dB deviation) even with DC bias present.
+        for &freq_hz in &[300.0f32, 1_800.0, 10_000.0, 20_000.0] {
+            let mut blk = DcBlocker::new();
+            let amp = 0.4f32;
+            let total = 24_000usize;
+            let settle = 12_000usize;
+            let mut in_sq = 0.0f64;
+            let mut out_sq = 0.0f64;
+            let mut out_mean = 0.0f64;
+            for n in 0..total {
+                let tone = amp * (std::f32::consts::TAU * freq_hz * n as f32 / sr).sin();
+                let y = blk.process(dc_bias + tone);
+                if n >= settle {
+                    in_sq += (tone as f64) * (tone as f64);
+                    out_sq += (y as f64) * (y as f64);
+                    out_mean += y as f64;
+                }
+            }
+            let count = (total - settle) as f64;
+            let in_rms = (in_sq / count).sqrt();
+            let out_rms = (out_sq / count).sqrt();
+            let gain_err_db = (20.0 * (out_rms / in_rms).log10()).abs();
+            let residual_dc = (out_mean / count).abs();
+            assert!(
+                gain_err_db < 0.1,
+                "DcBlocker gain error at {} Hz: {:.4} dB",
+                freq_hz,
+                gain_err_db
+            );
+            assert!(
+                residual_dc < 1e-3,
+                "DcBlocker left residual DC {:.5} at {} Hz",
+                residual_dc,
+                freq_hz
+            );
+        }
+    }
+
+    #[test]
+    fn g711_ulaw_encode_decode_roundtrip_and_snr() {
+        // Canonical ITU-T G.711 mu-law codepoints.
+        assert_eq!(g711_ulaw_encode(0.0), 0xFF);
+        assert_eq!(g711_ulaw_encode(1.0), 0x80);
+        assert_eq!(g711_ulaw_encode(-1.0), 0x00);
+        assert_eq!(g711_ulaw_decode(0xFF), 0.0);
+        assert_eq!(g711_ulaw_decode(0x7F), 0.0);
+
+        // Exact idempotence across all 256 codewords (except -0 -> +0 equivalence).
+        for c in 0u8..=255 {
+            let decoded = g711_ulaw_decode(c);
+            let reencoded = g711_ulaw_encode(decoded);
+            if c == 0x7F {
+                assert_eq!(reencoded, 0xFF);
+            } else {
+                assert_eq!(
+                    reencoded, c,
+                    "G.711 codeword 0x{:02X} decoded to {} and re-encoded to 0x{:02X}",
+                    c, decoded, reencoded
+                );
+            }
+        }
+
+        // Roundtrip SNR > 33 dB across wide sine-wave dynamic range.
+        for &amp in &[0.05f32, 0.20, 0.50, 0.90] {
+            let mut sig_pow = 0.0f64;
+            let mut err_pow = 0.0f64;
+            for n in 0..8_000 {
+                let x = amp * (std::f32::consts::TAU * 1_004.0 * n as f32 / 8_000.0).sin();
+                let y = g711_ulaw_decode(g711_ulaw_encode(x));
+                let e = (x - y) as f64;
+                sig_pow += (x as f64) * (x as f64);
+                err_pow += e * e;
+            }
+            let snr_db = 10.0 * (sig_pow / err_pow.max(1e-15)).log10();
+            assert!(
+                snr_db > 33.0,
+                "G.711 mu-law SNR too low at amp {}: {:.2} dB",
+                amp,
+                snr_db
+            );
+        }
+    }
+
+    #[test]
+    fn xrun_detectors_ignore_idle_and_track_real_events() {
+        let params = LiveAudioParams::new(false, 0.0, 55.0, false);
+
+        // 1. TX underrun detector: idle silence & clean end-of-frame gap produce 0 underruns.
+        let mut tx_det = TxUnderrunDetector::default();
+        for _ in 0..500 {
+            let _ = tx_det.on_pop(None, &params);
+        }
+        assert_eq!(params.get_tx_underruns(), 0);
+        for n in 0..200 {
+            let s = 0.5 * (n as f32 * 0.2).sin();
+            let _ = tx_det.on_pop(Some(s), &params);
+        }
+        for _ in 0..480 {
+            let _ = tx_det.on_pop(Some(0.0), &params);
+        }
+        for _ in 0..200 {
+            let _ = tx_det.on_pop(None, &params);
+        }
+        assert_eq!(params.get_tx_underruns(), 0);
+
+        // 4 ms `edge_envelope`-ramped handshake tones (single tone, ANSam-like AM, multi-tone comb)
+        // plus raw FSK/QAM modulated frames ending directly into `None` must produce 0 underruns.
+        let tone_len = 4_800usize; // 100 ms at 48 kHz
+        let ramp = 192usize; // 4 ms linear edge_envelope
+        for n in 0..tone_len {
+            let env = if n < ramp {
+                n as f32 / ramp as f32
+            } else if n >= tone_len - ramp {
+                (tone_len - 1 - n) as f32 / ramp as f32
+            } else {
+                1.0
+            };
+            let t = n as f32 / 48_000.0;
+            let am = 0.8 + 0.2 * (std::f32::consts::TAU * 15.0 * t).sin();
+            let s = 0.55 * am * env * (std::f32::consts::TAU * 2_100.0 * t).sin();
+            let _ = tx_det.on_pop(Some(s), &params);
+        }
+        for _ in 0..200 {
+            let _ = tx_det.on_pop(None, &params);
+        }
+        for &preset in &[ModemPreset::Bell202, ModemPreset::V29_9600, ModemPreset::V32_9600] {
+            let (mut tx_mod, _) = build_tx_rx_modems(preset, NodeRole::Caller);
+            let frame = tx_mod.modulate_frame(FLAG_IPV4, b"clean frame end check");
+            for &s in &frame {
+                let _ = tx_det.on_pop(Some(s), &params);
+            }
+            for _ in 0..200 {
+                let _ = tx_det.on_pop(None, &params);
+            }
+        }
+        assert_eq!(
+            params.get_tx_underruns(),
+            0,
+            "4 ms edge_envelope ramp-out and clean modulated frames must not false-trigger TX underrun"
+        );
+
+        // Mid-frame abrupt starvation triggers exactly 1 underrun event.
+        for n in 0..200 {
+            let s = 0.5 * (n as f32 * 0.25).sin();
+            let _ = tx_det.on_pop(Some(s), &params);
+        }
+        for _ in 0..100 {
+            let _ = tx_det.on_pop(None, &params);
+        }
+        assert_eq!(params.get_tx_underruns(), 1);
+
+        // 2. RX overrun tracker ignores unconsumed single-node channel, counts contiguous
+        //    overrun episodes while consumer is alive, and stops once consumer is dropped (`NO CARRIER`).
+        let (mut unused_p, _unused_c) = HeapRb::<f32>::new(16).split();
+        let mut tr_unused = RxOverrunTracker::new(false);
+        for _ in 0..32 {
+            tr_unused.push(&mut unused_p, 0.1, &params);
+        }
+        assert_eq!(params.get_rx_overruns(), 0);
+
+        let (mut active_p, mut active_c) = HeapRb::<f32>::new(16).split();
+        let mut tr_active = RxOverrunTracker::new(false);
+        for _ in 0..8 {
+            tr_active.push(&mut active_p, 0.1, &params);
+        }
+        let _ = ringbuf::traits::Consumer::try_pop(&mut active_c);
+        // Fill past capacity continuously: contiguous overflow counts as 1 episode (not per-sample).
+        for _ in 0..64 {
+            tr_active.push(&mut active_p, 0.1, &params);
+        }
+        assert_eq!(params.get_rx_overruns(), 1);
+
+        // Once consumer recovers and then overflows again, counts a second episode.
+        let _ = ringbuf::traits::Consumer::try_pop(&mut active_c);
+        tr_active.push(&mut active_p, 0.1, &params);
+        for _ in 0..16 {
+            tr_active.push(&mut active_p, 0.1, &params);
+        }
+        assert_eq!(params.get_rx_overruns(), 2);
+
+        // Dropping consumer (e.g. `NO CARRIER` / `V.42 DISC`) must stop counting overruns immediately.
+        drop(active_c);
+        for _ in 0..500 {
+            tr_active.push(&mut active_p, 0.1, &params);
+        }
+        assert_eq!(
+            params.get_rx_overruns(),
+            2,
+            "Dropped RX consumer must never increment rx_overruns"
+        );
+
+        params.reset_xruns();
+        assert_eq!(params.get_tx_underruns(), 0);
+        assert_eq!(params.get_rx_overruns(), 0);
     }
 }

@@ -376,5 +376,20 @@ pub(super) fn render_main_menu_bar(
             EL_MUTED,
             format!("{} | {}", rate_str, snap.active_backend),
         );
+        if snap.tx_underruns > 0 || snap.rx_overruns > 0 {
+            ui.same_line();
+            ui.text_colored(EL_MUTED, "|");
+            ui.same_line();
+            ui.text_colored(
+                EL_ORANGE,
+                format!("XRUN: {}/{}", snap.tx_underruns, snap.rx_overruns),
+            );
+            if ui.is_item_hovered() {
+                ui.tooltip_text(format!(
+                    "Audio buffer XRUNs — TX underruns: {}, RX overruns: {}",
+                    snap.tx_underruns, snap.rx_overruns
+                ));
+            }
+        }
     });
 }

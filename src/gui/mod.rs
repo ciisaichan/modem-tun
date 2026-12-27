@@ -140,6 +140,8 @@ impl ModemGuiApp {
         dashboard.at.s_regs.s11_dtmf_ms = engine.config.dtmf_duration_ms.clamp(40, 200) as u8;
         dashboard.at.s_regs.s7_carrier_wait_secs =
             engine.config.carrier_wait_secs.clamp(3, 90) as u8;
+        dashboard.at.s_regs.s8_pause_secs = engine.config.s8_pause_secs.min(60);
+        dashboard.at.s_regs.s10_carrier_loss_ds = engine.config.carrier_loss_ds;
         dashboard.show_node_b = engine.config.is_loopback;
         if engine.config.preset.is_wideband() {
             dashboard.fft_voiceband_zoom = false;
@@ -311,7 +313,20 @@ impl ModemGuiApp {
         })
     }
 
+    /// Drain any queued external `--at-tcp` / `--pty` AT commands and immediately wake frame pacing.
+    fn poll_external_at_bridge(&mut self) -> bool {
+        if self.engine.poll_at_bridge(&mut self.dashboard.at) {
+            self.dashboard.at_scroll_to_bottom = true;
+            self.last_input_at = Instant::now();
+            self.needs_immediate_redraw = true;
+            true
+        } else {
+            false
+        }
+    }
+
     fn render_frame(&mut self) {
+        self.poll_external_at_bridge();
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -474,6 +489,7 @@ impl ApplicationHandler for ModemGuiApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_external_at_bridge();
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
@@ -488,7 +504,12 @@ impl ApplicationHandler for ModemGuiApp {
             // Schedule next wake in case the OS throttles or coalesces redraws.
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + interval));
         } else {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_redraw_at));
+            let wake_at = if self.engine.has_at_bridge() {
+                self.next_redraw_at.min(now + Duration::from_millis(25))
+            } else {
+                self.next_redraw_at
+            };
+            event_loop.set_control_flow(ControlFlow::WaitUntil(wake_at));
         }
     }
 }

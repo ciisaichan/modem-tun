@@ -3,7 +3,7 @@
 use std::f32::consts::TAU;
 use std::f64::consts::TAU as TAU64;
 
-use crate::config::{ModemPreset, NodeRole, Vx1Tier, Vx2Profile};
+use crate::config::{ModemPreset, NodeRole, RegionCode, Vx1Tier, Vx2Profile};
 use crate::dsp::framing::FLAG_CTRL;
 use crate::dsp::modem::build_tx_rx_modems_for_session;
 use crate::dsp::SAMPLE_RATE;
@@ -17,23 +17,206 @@ use super::{
 // ITU-T & Bell Signal Generators (48 kHz Mono PCM)
 // ============================================================================
 
-/// Standard ITU-T Q.23 DTMF `(row_hz, col_hz)` tone pairs.
+/// Regional dialing & telephony options for Caller handshake synthesis (`AT+GCI`, `ATDP`, `ATS8`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DialOptions {
+    pub region: RegionCode,
+    pub pulse_dial: bool,
+    pub s8_pause_secs: u8,
+}
+
+impl Default for DialOptions {
+    fn default() -> Self {
+        Self {
+            region: RegionCode::Usa,
+            pulse_dial: false,
+            s8_pause_secs: 2,
+        }
+    }
+}
+
+/// Standard ITU-T Q.23 DTMF `(row_hz, col_hz)` tone pairs including extended `A`–`D` (1633 Hz).
 fn dtmf_freqs(digit: char) -> Option<(f32, f32)> {
     match digit {
         '1' => Some((697.0, 1209.0)),
         '2' => Some((697.0, 1336.0)),
         '3' => Some((697.0, 1477.0)),
+        'A' | 'a' => Some((697.0, 1633.0)),
         '4' => Some((770.0, 1209.0)),
         '5' => Some((770.0, 1336.0)),
         '6' => Some((770.0, 1477.0)),
+        'B' | 'b' => Some((770.0, 1633.0)),
         '7' => Some((852.0, 1209.0)),
         '8' => Some((852.0, 1336.0)),
         '9' => Some((852.0, 1477.0)),
+        'C' | 'c' => Some((852.0, 1633.0)),
         '*' => Some((941.0, 1209.0)),
         '0' => Some((941.0, 1336.0)),
         '#' => Some((941.0, 1477.0)),
+        'D' | 'd' => Some((941.0, 1633.0)),
         _ => None,
     }
+}
+
+/// Synthesize a standard North American (`350 + 440 Hz`) dial tone.
+#[allow(dead_code)]
+pub fn gen_dial_tone(duration_sec: f32, amp: f32) -> Vec<f32> {
+    gen_dial_tone_for_region(RegionCode::Usa, duration_sec, amp)
+}
+
+/// Synthesize a regional PSTN dial tone per ITU-T E.180 / national standards:
+/// - USA (`B5`): `350 + 440 Hz`
+/// - China (`26`): `450 Hz`
+/// - Europe (`FD`): `425 Hz`
+/// - UK (`B4`): `350 + 440 Hz`
+/// - Japan (`00`): `400 Hz`
+pub fn gen_dial_tone_for_region(region: RegionCode, duration_sec: f32, amp: f32) -> Vec<f32> {
+    let dur = duration_sec.max(0.0);
+    match region {
+        RegionCode::Usa | RegionCode::Uk => gen_dual_tone(350.0, 440.0, dur, amp),
+        RegionCode::China => gen_single_tone(450.0, dur, amp),
+        RegionCode::Europe => gen_single_tone(425.0, dur, amp),
+        RegionCode::Japan => gen_single_tone(400.0, dur, amp),
+    }
+}
+
+/// Synthesize a regional PSTN ringback tone per ITU-T E.180 / national standards:
+/// - USA (`B5`): `440 + 480 Hz`
+/// - China (`26`): `450 Hz`
+/// - Europe (`FD`): `425 Hz`
+/// - UK (`B4`): `400 + 450 Hz`
+/// - Japan (`00`): `400 Hz` with `16 Hz` amplitude modulation
+pub fn gen_ringback_for_region(region: RegionCode, duration_sec: f32, amp: f32) -> Vec<f32> {
+    let dur = duration_sec.max(0.0);
+    match region {
+        RegionCode::Usa => gen_dual_tone(440.0, 480.0, dur, amp),
+        RegionCode::China => gen_single_tone(450.0, dur, amp),
+        RegionCode::Europe => gen_single_tone(425.0, dur, amp),
+        RegionCode::Uk => gen_dual_tone(400.0, 450.0, dur, amp),
+        RegionCode::Japan => {
+            let sr = SAMPLE_RATE as f32;
+            let count = (dur * sr) as usize;
+            let ramp = (0.004 * sr) as usize;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let t = i as f32 / sr;
+                let am = 0.78 + 0.22 * (TAU * 16.0 * t).sin();
+                let env = edge_envelope(i, count, ramp);
+                out.push((TAU * 400.0 * t).sin() * amp * am * env);
+            }
+            out
+        }
+    }
+}
+
+/// Synthesize ITU-T Q.23 DTMF digits (`0-9`, `*`, `#`, `A-D`) with `,` comma-pause modifier (`S8`).
+pub fn gen_dtmf_string_with_modifiers(
+    digits: &str,
+    tone_ms: u32,
+    gap_ms: u32,
+    pause_secs: u8,
+    amp: f32,
+) -> Vec<f32> {
+    let sr = SAMPLE_RATE as f32;
+    let tone_secs = (tone_ms.clamp(40, 200) as f32) / 1000.0;
+    let gap_secs = (gap_ms.clamp(20, 200) as f32) / 1000.0;
+    let pause_dur = pause_secs.min(60) as f32;
+    let mut out = Vec::new();
+    for ch in digits.chars() {
+        if ch == ',' {
+            append_silence(&mut out, pause_dur, sr);
+        } else if let Some((f1, f2)) = dtmf_freqs(ch) {
+            append_dual_tone(&mut out, f1, f2, tone_secs, amp, sr);
+            append_silence(&mut out, gap_secs, sr);
+        }
+    }
+    out
+}
+
+/// Synthesize ITU-T Q.23 DTMF digits (`0-9`, `*`, `#`, `A-D`) using the default 2-second `,` pause.
+#[allow(dead_code)]
+pub fn gen_dtmf_string(digits: &str, tone_ms: u32, gap_ms: u32, amp: f32) -> Vec<f32> {
+    gen_dtmf_string_with_modifiers(digits, tone_ms, gap_ms, 2, amp)
+}
+
+/// Synthesize authentic 10 PPS rotary pulse-dialing (`ATDP`) click-train audio:
+/// - Each pulse is `100 ms` (`60 ms` break + `40 ms` make, 60/40 break-make ratio) with damped
+///   mechanical relay open/close transients.
+/// - Digits `'1'..='9'` emit `1..=9` pulses; `'0'` emits `10` pulses.
+/// - Inter-digit pause is `150 ms`; `,` inserts `pause_secs` seconds of silence (`S8`).
+pub fn gen_pulse_dial_string(digits: &str, pause_secs: u8, amp: f32) -> Vec<f32> {
+    let sr = SAMPLE_RATE as f32;
+    let break_samples = (0.060 * sr) as usize; // 2880 samples (60 ms)
+    let make_samples = (0.040 * sr) as usize; // 1920 samples (40 ms)
+    let inter_digit_secs = 0.150f32;
+    let pause_dur = pause_secs.min(60) as f32;
+    let gain = amp.clamp(0.0, 1.0);
+    let mut out = Vec::new();
+
+    for ch in digits.chars() {
+        if ch == ',' {
+            append_silence(&mut out, pause_dur, sr);
+            continue;
+        }
+        let pulses = match ch {
+            '1'..='9' => (ch as u8 - b'0') as usize,
+            '0' => 10usize,
+            _ => continue,
+        };
+        for _ in 0..pulses {
+            // 60 ms loop-break phase: sharp relay-opening click transient followed by open-line silence.
+            for i in 0..break_samples {
+                let t = i as f32 / sr;
+                let s = if t < 0.012 {
+                    let decay = (-t / 0.0014).exp();
+                    let click =
+                        0.65 * (TAU * 1350.0 * t).sin() + 0.35 * (TAU * 2700.0 * t).sin();
+                    (click * decay * gain).clamp(-gain, gain)
+                } else {
+                    0.0
+                };
+                out.push(s);
+            }
+            // 40 ms loop-make phase: softer relay-closing click followed by quiet closed-line hold.
+            for i in 0..make_samples {
+                let t = i as f32 / sr;
+                let s = if t < 0.010 {
+                    let decay = (-t / 0.0011).exp();
+                    let click =
+                        0.60 * (TAU * 950.0 * t).sin() + 0.40 * (TAU * 2100.0 * t).sin();
+                    (click * decay * 0.72 * gain).clamp(-gain, gain)
+                } else {
+                    0.0
+                };
+                out.push(s);
+            }
+        }
+        append_silence(&mut out, inter_digit_secs, sr);
+    }
+    out
+}
+
+/// Generate a complete regional dial tone + dialing audio sequence (`ATDT` DTMF or `ATDP` pulse).
+pub fn gen_dial_sequence(number: &str, dtmf_ms: u32, opts: DialOptions) -> Vec<f32> {
+    let sr = SAMPLE_RATE as f32;
+    let mut out = Vec::with_capacity(SAMPLE_RATE as usize * 2);
+    out.extend_from_slice(&gen_dial_tone_for_region(opts.region, 0.28, 0.42));
+    append_silence(&mut out, 0.06, sr);
+    if opts.pulse_dial {
+        out.extend_from_slice(&gen_pulse_dial_string(number, opts.s8_pause_secs, 0.55));
+    } else {
+        let tone_ms = dtmf_ms.clamp(40, 200);
+        let gap_ms = ((tone_ms as f32) * 0.52).round().clamp(28.0, 80.0) as u32;
+        out.extend_from_slice(&gen_dtmf_string_with_modifiers(
+            number,
+            tone_ms,
+            gap_ms,
+            opts.s8_pause_secs,
+            0.46,
+        ));
+    }
+    append_silence(&mut out, 0.10, sr);
+    out
 }
 
 #[allow(dead_code)]
@@ -44,27 +227,12 @@ pub fn gen_dial_tone_and_dtmf(number: &str) -> Vec<f32> {
 /// Generate ITU-T Q.23 dial tone (`350 + 440 Hz`) followed by DTMF digits with configurable
 /// tone duration `dtmf_ms` (Hayes `S11` register, `40..=200 ms`).
 pub fn gen_dial_tone_and_dtmf_with_duration(number: &str, dtmf_ms: u32) -> Vec<f32> {
-    let sr = SAMPLE_RATE as f32;
-    let tone_secs = (dtmf_ms.clamp(40, 200) as f32) / 1000.0;
-    let gap_secs = (tone_secs * 0.52).clamp(0.028, 0.080);
-    let mut out = Vec::with_capacity(SAMPLE_RATE as usize * 2);
-    append_dual_tone(&mut out, 350.0, 440.0, 0.28, 0.42, sr);
-    append_silence(&mut out, 0.06, sr);
-    for ch in number.chars() {
-        if let Some((f1, f2)) = dtmf_freqs(ch) {
-            append_dual_tone(&mut out, f1, f2, tone_secs, 0.46, sr);
-            append_silence(&mut out, gap_secs, sr);
-        }
-    }
-    append_silence(&mut out, 0.10, sr);
-    out
+    gen_dial_sequence(number, dtmf_ms, DialOptions::default())
 }
 
 pub fn gen_ringback() -> Vec<f32> {
-    let sr = SAMPLE_RATE as f32;
-    let mut out = Vec::new();
-    append_dual_tone(&mut out, 440.0, 480.0, 0.42, 0.38, sr);
-    append_silence(&mut out, 0.12, sr);
+    let mut out = gen_ringback_for_region(RegionCode::Usa, 0.42, 0.38);
+    append_silence(&mut out, 0.12, SAMPLE_RATE as f32);
     out
 }
 
@@ -359,5 +527,128 @@ fn edge_envelope(idx: usize, total: usize, ramp: usize) -> f32 {
         (total - 1 - idx) as f32 / r as f32
     } else {
         1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dsp::handshake::detectors::{block_matches_dual_tone, block_matches_single_tone};
+
+    #[test]
+    fn regional_dial_tones_and_ringback_match_itu_frequencies() {
+        let mid = 4800..4800 + 2400;
+
+        // Dial tones: USA/UK 350+440 Hz, China 450 Hz, Europe 425 Hz, Japan 400 Hz.
+        let default_dt = gen_dial_tone(0.30, 0.42);
+        assert!(block_matches_dual_tone(&default_dt[mid.clone()], 350.0, 440.0, 0.35));
+
+        let usa_dt = gen_dial_tone_for_region(RegionCode::Usa, 0.30, 0.42);
+        assert!(block_matches_dual_tone(&usa_dt[mid.clone()], 350.0, 440.0, 0.35));
+
+        let uk_dt = gen_dial_tone_for_region(RegionCode::Uk, 0.30, 0.42);
+        assert!(block_matches_dual_tone(&uk_dt[mid.clone()], 350.0, 440.0, 0.35));
+
+        let cn_dt = gen_dial_tone_for_region(RegionCode::China, 0.30, 0.42);
+        assert!(block_matches_single_tone(&cn_dt[mid.clone()], 450.0, 0.85));
+        assert!(!block_matches_single_tone(&cn_dt[mid.clone()], 350.0, 0.25));
+
+        let eu_dt = gen_dial_tone_for_region(RegionCode::Europe, 0.30, 0.42);
+        assert!(block_matches_single_tone(&eu_dt[mid.clone()], 425.0, 0.85));
+
+        let jp_dt = gen_dial_tone_for_region(RegionCode::Japan, 0.30, 0.42);
+        assert!(block_matches_single_tone(&jp_dt[mid.clone()], 400.0, 0.85));
+
+        // Ringback tones: USA 440+480 Hz, China 450 Hz, Europe 425 Hz, UK 400+450 Hz, Japan 400 Hz AM.
+        let usa_rb = gen_ringback_for_region(RegionCode::Usa, 0.30, 0.40);
+        assert!(block_matches_dual_tone(&usa_rb[mid.clone()], 440.0, 480.0, 0.35));
+
+        let cn_rb = gen_ringback_for_region(RegionCode::China, 0.30, 0.40);
+        assert!(block_matches_single_tone(&cn_rb[mid.clone()], 450.0, 0.85));
+
+        let eu_rb = gen_ringback_for_region(RegionCode::Europe, 0.30, 0.40);
+        assert!(block_matches_single_tone(&eu_rb[mid.clone()], 425.0, 0.85));
+
+        let uk_rb = gen_ringback_for_region(RegionCode::Uk, 0.30, 0.40);
+        assert!(block_matches_dual_tone(&uk_rb[mid.clone()], 400.0, 450.0, 0.35));
+
+        let jp_rb = gen_ringback_for_region(RegionCode::Japan, 0.30, 0.40);
+        assert!(block_matches_single_tone(&jp_rb[mid], 400.0, 0.80));
+    }
+
+    #[test]
+    fn dtmf_modifiers_support_extended_a_to_d_and_comma_pause() {
+        // Test A, B, C, D tones (column 4 = 1633 Hz) and 1-second comma pause.
+        let samples = gen_dtmf_string_with_modifiers("A,D", 80, 40, 1, 0.46);
+        let tone_n = (0.080 * SAMPLE_RATE as f32) as usize; // 3840
+        let gap_n = (0.040 * SAMPLE_RATE as f32) as usize; // 1920
+        let pause_n = SAMPLE_RATE as usize; // 48000
+
+        assert_eq!(samples.len(), (tone_n + gap_n) * 2 + pause_n);
+
+        // Digit 'A' = 697 + 1633 Hz.
+        assert!(block_matches_dual_tone(&samples[480..480 + 1920], 697.0, 1633.0, 0.35));
+
+        // Comma pause region must be silent.
+        let pause_start = tone_n + gap_n;
+        let pause_energy: f32 = samples[pause_start..pause_start + pause_n]
+            .iter()
+            .map(|s| s * s)
+            .sum();
+        assert_eq!(pause_energy, 0.0);
+
+        // Digit 'D' = 941 + 1633 Hz right after comma pause.
+        let d_start = pause_start + pause_n;
+        assert!(block_matches_dual_tone(
+            &samples[d_start + 480..d_start + 480 + 1920],
+            941.0,
+            1633.0,
+            0.35
+        ));
+
+        // Verify B (770+1633) and C (852+1633) lowercase as well.
+        let bc = gen_dtmf_string("bc", 80, 40, 0.46);
+        assert!(block_matches_dual_tone(&bc[480..480 + 1920], 770.0, 1633.0, 0.35));
+        let c_start = tone_n + gap_n;
+        assert!(block_matches_dual_tone(
+            &bc[c_start + 480..c_start + 480 + 1920],
+            852.0,
+            1633.0,
+            0.35
+        ));
+    }
+
+    #[test]
+    fn pulse_dial_synthesizes_10pps_60_40_clicks_zero_as_10_and_comma_pause() {
+        let pulse_samples = (0.100 * SAMPLE_RATE as f32) as usize; // 4800
+        let break_samples = (0.060 * SAMPLE_RATE as f32) as usize; // 2880
+        let inter_digit = (0.150 * SAMPLE_RATE as f32) as usize; // 7200
+
+        // Digit '3' => 3 pulses at 10 PPS + 150 ms inter-digit gap.
+        let d3 = gen_pulse_dial_string("3", 2, 0.55);
+        assert_eq!(d3.len(), 3 * pulse_samples + inter_digit);
+
+        // Each of the 3 pulses must have break click at offset 0 and make click at offset 60 ms,
+        // with silence in the middle of the 60 ms break.
+        for p in 0..3 {
+            let base = p * pulse_samples;
+            let break_peak = d3[base..base + 480]
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0f32, f32::max);
+            let break_mid_e: f32 = d3[base + 1200..base + 2400].iter().map(|s| s * s).sum();
+            let make_peak = d3[base + break_samples..base + break_samples + 480]
+                .iter()
+                .map(|s| s.abs())
+                .fold(0.0f32, f32::max);
+            assert!(break_peak > 0.20, "pulse {} break click too weak: {}", p, break_peak);
+            assert_eq!(break_mid_e, 0.0, "pulse {} break middle must be silent", p);
+            assert!(make_peak > 0.12, "pulse {} make click too weak: {}", p, make_peak);
+        }
+
+        // Digit '0' => 10 pulses; ',' inserts 1s pause.
+        let d0_comma_1 = gen_pulse_dial_string("0,1", 1, 0.50);
+        let expected = 10 * pulse_samples + inter_digit + SAMPLE_RATE as usize + pulse_samples + inter_digit;
+        assert_eq!(d0_comma_1.len(), expected);
     }
 }

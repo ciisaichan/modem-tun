@@ -14,8 +14,10 @@ use cpal::{SampleFormat, Stream};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::HeapRb;
 
+use crate::audio::wav_recorder::WavTap;
 use crate::audio::{
-    allocate_ring_pairs, AudioEndpoints, LiveAudioParams, SoftAgc, AUDIO_RING_CAPACITY,
+    allocate_ring_pairs, AudioEndpoints, DcBlocker, LiveAudioParams, RxOverrunTracker, SoftAgc,
+    TxUnderrunDetector, AUDIO_RING_CAPACITY,
 };
 use crate::config::DuplexMode;
 use crate::dsp::aec::{AcousticEchoCanceller, AecConfig, AecControl};
@@ -41,12 +43,32 @@ pub struct CoreAudioSession {
 
 /// Start full-duplex cross-platform host audio streams with independent TX/RX device selection,
 /// automatic sample-rate conversion, and optional speaker monitoring.
+#[allow(dead_code)]
 pub fn start_coreaudio(
     preferred_output: Option<&str>,
     preferred_input: Option<&str>,
     duplex: DuplexMode,
     is_loopback: bool,
     params: LiveAudioParams,
+) -> Result<(CoreAudioSession, AudioEndpoints), String> {
+    start_coreaudio_with_tap(
+        preferred_output,
+        preferred_input,
+        duplex,
+        is_loopback,
+        params,
+        None,
+    )
+}
+
+/// Start full-duplex cross-platform host audio streams with an optional lock-free stereo WAV tap.
+pub fn start_coreaudio_with_tap(
+    preferred_output: Option<&str>,
+    preferred_input: Option<&str>,
+    duplex: DuplexMode,
+    is_loopback: bool,
+    params: LiveAudioParams,
+    wav_tap: Option<WavTap>,
 ) -> Result<(CoreAudioSession, AudioEndpoints), String> {
     let (out_dev, out_name) = find_output_device(preferred_output, is_loopback)
         .ok_or_else(|| "No audio output device found".to_string())?;
@@ -86,35 +108,61 @@ pub fn start_coreaudio(
     let is_mono = duplex.is_mono();
     let mut resamp_out0 = (out_sr != SAMPLE_RATE).then(|| StreamingResampler::new(SAMPLE_RATE, out_sr));
     let mut resamp_out1 = (out_sr != SAMPLE_RATE).then(|| StreamingResampler::new(SAMPLE_RATE, out_sr));
+    let mut tx_det0 = TxUnderrunDetector::default();
+    let mut tx_det1 = TxUnderrunDetector::default();
+    let (mut tap_tx0_p, mut tap_tx0_c) = if wav_tap.is_some() {
+        let (p, c) = HeapRb::<f32>::new(8_192).split();
+        (Some(p), Some(c))
+    } else {
+        (None, None)
+    };
+    let (mut tap_tx1_p, mut tap_tx1_c) = if wav_tap.is_some() {
+        let (p, c) = HeapRb::<f32>::new(8_192).split();
+        (Some(p), Some(c))
+    } else {
+        (None, None)
+    };
 
     let mut produce_out_frame = move || -> (f32, f32) {
         let s0 = if let Some(ref mut rs) = resamp_out0 {
             rs.next_dst(|| {
-                let v = tx0_c.try_pop().unwrap_or(0.0);
+                let v = tx_det0.on_pop(tx0_c.try_pop(), &params_out);
                 if use_aec {
                     let _ = aec_ref0_p.try_push(v);
+                }
+                if let Some(ref mut p) = tap_tx0_p {
+                    let _ = p.try_push(v);
                 }
                 v
             })
         } else {
-            let v = tx0_c.try_pop().unwrap_or(0.0);
+            let v = tx_det0.on_pop(tx0_c.try_pop(), &params_out);
             if use_aec {
                 let _ = aec_ref0_p.try_push(v);
+            }
+            if let Some(ref mut p) = tap_tx0_p {
+                let _ = p.try_push(v);
             }
             v
         };
         let s1 = if let Some(ref mut rs) = resamp_out1 {
             rs.next_dst(|| {
-                let v = tx1_c.try_pop().unwrap_or(0.0);
+                let v = tx_det1.on_pop(tx1_c.try_pop(), &params_out);
                 if use_aec {
                     let _ = aec_ref1_p.try_push(v);
+                }
+                if let Some(ref mut p) = tap_tx1_p {
+                    let _ = p.try_push(v);
                 }
                 v
             })
         } else {
-            let v = tx1_c.try_pop().unwrap_or(0.0);
+            let v = tx_det1.on_pop(tx1_c.try_pop(), &params_out);
             if use_aec {
                 let _ = aec_ref1_p.try_push(v);
+            }
+            if let Some(ref mut p) = tap_tx1_p {
+                let _ = p.try_push(v);
             }
             v
         };
@@ -192,6 +240,10 @@ pub fn start_coreaudio(
     .map_err(|e| format!("Failed to build output stream on '{}' ({} Hz): {}", out_name, out_sr, e))?;
 
     let params_in = params.clone();
+    let mut dc_rx0 = DcBlocker::new();
+    let mut dc_rx1 = DcBlocker::new();
+    let mut ov0 = RxOverrunTracker::new(is_loopback);
+    let mut ov1 = RxOverrunTracker::new(is_loopback);
     let mut agc0 = SoftAgc::default();
     let mut agc1 = SoftAgc::default();
     let mut aec_caller = if use_aec {
@@ -208,6 +260,10 @@ pub fn start_coreaudio(
     let mut resamp_in1 = (in_sr != SAMPLE_RATE && !is_mono && in_channels > 1)
         .then(|| StreamingResampler::new(in_sr, SAMPLE_RATE));
     let mut vu_tick: usize = 0;
+    let mut tap_buf0 = [0.0f32; 256];
+    let mut tap_buf1 = [0.0f32; 256];
+    let mut tap_len0: usize = 0;
+    let mut tap_len1: usize = 0;
 
     let mut consume_in_frame = move |raw0: f32, raw1: f32| {
         let user_gain = params_in.get_rx_gain();
@@ -221,7 +277,41 @@ pub fn start_coreaudio(
             } else {
                 raw0
             };
-            let mut emit_mono = |s: f32| {
+            let mut emit_mono = |raw_s: f32| {
+                // Remove hardware mic / line-in DC bias strictly before VU, AGC, AEC, and RX rings.
+                let s = dc_rx0.process(raw_s);
+
+                if wav_tap.is_some() {
+                    if let Some(ref mut c0) = tap_tx0_c {
+                        while c0.occupied_len() > 4_096 {
+                            let _ = c0.try_pop();
+                        }
+                    }
+                    if let Some(ref mut c1) = tap_tx1_c {
+                        while c1.occupied_len() > 4_096 {
+                            let _ = c1.try_pop();
+                        }
+                    }
+                    let t0 = tap_tx0_c.as_mut().and_then(|c| c.try_pop()).unwrap_or(0.0);
+                    let t1 = tap_tx1_c.as_mut().and_then(|c| c.try_pop()).unwrap_or(0.0);
+                    let local_tx = if is_loopback {
+                        ((t0 + t1) * 0.5).clamp(-1.0, 1.0)
+                    } else {
+                        (t0 + t1).clamp(-1.0, 1.0)
+                    };
+                    if tap_len0 < tap_buf0.len() {
+                        tap_buf0[tap_len0] = local_tx;
+                        tap_buf1[tap_len0] = s;
+                        tap_len0 += 1;
+                    }
+                    if tap_len0 >= 240 {
+                        if let Some(ref tap) = wav_tap {
+                            tap.push_stereo(&tap_buf0[..tap_len0], &tap_buf1[..tap_len0]);
+                        }
+                        tap_len0 = 0;
+                    }
+                }
+
                 if use_aec {
                     if update_vu {
                         if let (Some(ctrl), Some(dsp)) = (&aec_caller_ctrl, &mut aec_caller) {
@@ -281,8 +371,8 @@ pub fn start_coreaudio(
 
                     let (out0, rms0) = agc0.process(clean_ans, user_gain, agc_on);
                     let (out1, rms1) = agc1.process(clean_cal, user_gain, agc_on);
-                    let _ = rx0_p.try_push(out0);
-                    let _ = rx1_p.try_push(out1);
+                    ov0.push(&mut rx0_p, out0, &params_in);
+                    ov1.push(&mut rx1_p, out1, &params_in);
                     if update_vu {
                         params_in.set_rx_rms(0, rms0);
                         params_in.set_rx_rms(1, rms1);
@@ -305,8 +395,8 @@ pub fn start_coreaudio(
                     }
                 } else {
                     let (out, rms) = agc0.process(s, user_gain, agc_on);
-                    let _ = rx0_p.try_push(out);
-                    let _ = rx1_p.try_push(out);
+                    ov0.push(&mut rx0_p, out, &params_in);
+                    ov1.push(&mut rx1_p, out, &params_in);
                     if update_vu {
                         params_in.set_rx_rms(0, rms);
                         params_in.set_rx_rms(1, rms);
@@ -319,16 +409,51 @@ pub fn start_coreaudio(
                 emit_mono(mono_in);
             }
         } else {
-            let mut emit0 = |s: f32| {
+            let has_tap = wav_tap.is_some();
+            let mut emit0 = |raw_s: f32| {
+                let s = dc_rx0.process(raw_s);
+                if has_tap && tap_len0 < tap_buf0.len() {
+                    let t0 = if is_loopback {
+                        0.0
+                    } else {
+                        if let Some(ref mut c0) = tap_tx0_c {
+                            while c0.occupied_len() > 4_096 {
+                                let _ = c0.try_pop();
+                            }
+                            c0.try_pop().unwrap_or(0.0)
+                        } else {
+                            0.0
+                        }
+                    };
+                    tap_buf0[tap_len0] = (s + t0).clamp(-1.0, 1.0);
+                    tap_len0 += 1;
+                }
                 let (out, rms) = agc0.process(s, user_gain, agc_on);
-                let _ = rx0_p.try_push(out);
+                ov0.push(&mut rx0_p, out, &params_in);
                 if update_vu {
                     params_in.set_rx_rms(0, rms);
                 }
             };
-            let mut emit1 = |s: f32| {
+            let mut emit1 = |raw_s: f32| {
+                let s = dc_rx1.process(raw_s);
+                if has_tap && tap_len1 < tap_buf1.len() {
+                    let t1 = if is_loopback {
+                        0.0
+                    } else {
+                        if let Some(ref mut c1) = tap_tx1_c {
+                            while c1.occupied_len() > 4_096 {
+                                let _ = c1.try_pop();
+                            }
+                            c1.try_pop().unwrap_or(0.0)
+                        } else {
+                            0.0
+                        }
+                    };
+                    tap_buf1[tap_len1] = (s + t1).clamp(-1.0, 1.0);
+                    tap_len1 += 1;
+                }
                 let (out, rms) = agc1.process(s, user_gain, agc_on);
-                let _ = rx1_p.try_push(out);
+                ov1.push(&mut rx1_p, out, &params_in);
                 if update_vu {
                     params_in.set_rx_rms(1, rms);
                 }
@@ -342,6 +467,20 @@ pub fn start_coreaudio(
                 rs.push_src(raw1, emit1);
             } else {
                 emit1(raw1);
+            }
+            let ready = tap_len0.min(tap_len1);
+            if ready >= 240 {
+                if let Some(ref tap) = wav_tap {
+                    tap.push_stereo(&tap_buf0[..ready], &tap_buf1[..ready]);
+                }
+                if tap_len0 > ready {
+                    tap_buf0.copy_within(ready..tap_len0, 0);
+                }
+                if tap_len1 > ready {
+                    tap_buf1.copy_within(ready..tap_len1, 0);
+                }
+                tap_len0 -= ready;
+                tap_len1 -= ready;
             }
         }
     };
