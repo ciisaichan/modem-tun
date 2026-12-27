@@ -34,12 +34,14 @@ const FLAG_STEREO: u8 = 0x02;
 const BLOCK_48K: usize = 240;
 /// 5 ms frame size at 8 kHz (`<= 88 B` stereo G.711 mu-law including header).
 const BLOCK_8K: usize = 40;
-/// Target jitter cushion (`5 * 5 ms = 25 ms`).
-const JITTER_TARGET_FRAMES: usize = 5;
-/// Hard jitter queue upper bound (`24 * 5 ms = 120 ms`).
-const JITTER_MAX_FRAMES: usize = 24;
-/// Backlog trim threshold (`14 * 5 ms = 70 ms`) to absorb minor host clock skew.
-const JITTER_TRIM_THRESHOLD: usize = 14;
+/// Target jitter cushion (`10 * 5 ms = 50 ms`) to absorb OS/VM timer coalescing without frame drops.
+const JITTER_TARGET_FRAMES: usize = 10;
+/// Maximum time to wait for initial jitter priming before starting playout (`55 ms`).
+const JITTER_PRIME_TIMEOUT: Duration = Duration::from_millis(55);
+/// Hard jitter queue upper bound (`64 * 5 ms = 320 ms`).
+const JITTER_MAX_FRAMES: usize = 64;
+/// Silence-aware backlog trim threshold (`40 * 5 ms = 200 ms`) to absorb host clock skew safely.
+const JITTER_TRIM_THRESHOLD: usize = 40;
 /// Maximum UDP packet payload size (`8 + 240 * 2 * 2 = 968 bytes`).
 const MAX_UDP_PKT_LEN: usize = PKT_HDR_LEN + BLOCK_48K * 4;
 
@@ -53,6 +55,28 @@ enum RxPayload {
         ch0: [u8; BLOCK_8K],
         ch1: [u8; BLOCK_8K],
     },
+}
+
+impl RxPayload {
+    /// True when this 5 ms frame carries only near-silence (`peak < 2e-3`), making it safe to
+    /// drop during clock-skew trimming without slicing an active FSK/QAM/OFDM modem frame.
+    fn is_near_silent(&self) -> bool {
+        const SILENCE_THRESH: f32 = 2e-3;
+        match self {
+            RxPayload::Pcm48k { stereo, channels } => {
+                let (ch0, ch1) = &**channels;
+                ch0.iter().all(|&s| s.abs() < SILENCE_THRESH)
+                    && (!*stereo || ch1.iter().all(|&s| s.abs() < SILENCE_THRESH))
+            }
+            RxPayload::G711 { stereo, ch0, ch1 } => {
+                ch0.iter().all(|&c| g711_ulaw_decode(c).abs() < SILENCE_THRESH)
+                    && (!*stereo
+                        || ch1
+                            .iter()
+                            .all(|&c| g711_ulaw_decode(c).abs() < SILENCE_THRESH))
+            }
+        }
+    }
 }
 
 struct JitterBuffer {
@@ -131,7 +155,7 @@ impl JitterBuffer {
             let ready_timeout = !self.frames.is_empty()
                 && self
                     .first_arrival
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(25));
+                    .is_some_and(|t| t.elapsed() >= JITTER_PRIME_TIMEOUT);
             if ready_count || ready_timeout {
                 self.primed = true;
                 if let Some(&first_key) = self.frames.keys().next() {
@@ -143,7 +167,14 @@ impl JitterBuffer {
             }
         }
 
-        if self.frames.len() > JITTER_TRIM_THRESHOLD {
+        // Only trim excess backlog on near-silent frames (inter-packet gaps) so clock-skew
+        // adjustment never slices an active modem carrier/frame mid-transmission.
+        if self.frames.len() > JITTER_TRIM_THRESHOLD
+            && self
+                .frames
+                .get(&self.next_seq)
+                .is_some_and(RxPayload::is_near_silent)
+        {
             self.frames.remove(&self.next_seq);
             self.next_seq += 1;
         }
@@ -699,10 +730,10 @@ mod tests {
                 let _ = eps_b.tx_ch1.try_push(s_b);
             }
 
-            // Collect RX samples over ~400 ms on both sides.
+            // Collect RX samples over ~650 ms on both sides (accounts for 50 ms jitter cushion).
             let mut rx_on_b = Vec::with_capacity(20_000);
             let mut rx_on_a = Vec::with_capacity(20_000);
-            let deadline = Instant::now() + Duration::from_millis(450);
+            let deadline = Instant::now() + Duration::from_millis(650);
             while Instant::now() < deadline {
                 while let Some(s) = eps_b.rx_ch0.try_pop() {
                     rx_on_b.push(s);
@@ -830,7 +861,7 @@ mod tests {
                 false,
                 &tel_b,
                 &stop_b,
-                Duration::from_secs(12),
+                Duration::from_secs(18),
             );
             // Drop `rx_b` on exit to simulate `NO CARRIER` teardown while UDP transport stays alive.
             drop(rx_b);
@@ -849,7 +880,7 @@ mod tests {
             1,
             &tel_a,
             &stop,
-            Duration::from_secs(12),
+            Duration::from_secs(18),
         );
         let res_b = h_b.join().expect("answerer thread panicked");
         assert!(res_a.is_ok(), "Caller V.29 UDP handshake failed: {:?}", res_a);
@@ -879,6 +910,51 @@ mod tests {
             params_b.get_rx_overruns(),
             0,
             "Answerer had unexpected RX overruns after consumer drop"
+        );
+    }
+
+    #[test]
+    fn jitter_buffer_trims_only_silent_backlog_and_preserves_active_frames() {
+        let mut jb = JitterBuffer::new();
+        // Insert 45 active (non-silent) frames (> JITTER_TRIM_THRESHOLD = 40, < JITTER_MAX_FRAMES = 64).
+        for seq in 0..45u32 {
+            let mut ch0 = [0.0f32; BLOCK_48K];
+            ch0.fill(0.25);
+            jb.insert(
+                seq,
+                RxPayload::Pcm48k {
+                    stereo: false,
+                    channels: Box::new((ch0, ch0)),
+                },
+            );
+        }
+        // Every active frame must be delivered in exact order without being trimmed mid-burst.
+        let mut popped_active = 0usize;
+        while jb.pop_next().is_some() {
+            popped_active += 1;
+        }
+        assert_eq!(popped_active, 45);
+
+        // Now verify silent backlog exceeding JITTER_TRIM_THRESHOLD is trimmed cleanly.
+        let mut jb_silent = JitterBuffer::new();
+        for seq in 0..45u32 {
+            let ch0 = [0.0f32; BLOCK_48K];
+            jb_silent.insert(
+                seq,
+                RxPayload::Pcm48k {
+                    stereo: false,
+                    channels: Box::new((ch0, ch0)),
+                },
+            );
+        }
+        let mut popped_silent = 0usize;
+        while jb_silent.pop_next().is_some() {
+            popped_silent += 1;
+        }
+        assert!(
+            popped_silent < 45,
+            "Expected silent backlog above trim threshold to be trimmed, popped {}",
+            popped_silent
         );
     }
 }

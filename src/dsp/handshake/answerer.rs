@@ -182,11 +182,12 @@ pub fn run_answerer_handshake(
             // Phase 2: Demodulate Caller's real V.8 CM (V.21 300 bps low band) and reply with JM!
             let mut v21_rx = FskDemodulator::new(FskProfile::for_standard(ModemPreset::V21, false));
             let mut v21_tx = FskModulator::new(FskProfile::for_standard(ModemPreset::V21, true));
+            // Allow full headroom for Caller's initial V.8 CM (~1.1 s) + 4.4 s wait + retry (~1.1 s).
             let cm = io
                 .recv_ctrl_frame(
                     &mut v21_rx,
                     "A -> B",
-                    Duration::from_millis(5500 + io.echo_blank_ms * 2),
+                    Duration::from_millis(8500 + io.echo_blank_ms * 2),
                 )
                 .map_err(|_| "Timed out waiting for V.8 CM (V.21 300 bps)".to_string())?;
             telemetry.push_log(format!("Answerer: RX {}", cm));
